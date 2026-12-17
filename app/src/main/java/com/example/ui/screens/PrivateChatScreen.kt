@@ -35,13 +35,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -66,6 +72,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.aistudio.tellme.kqmtxz.R
 import com.example.data.AttachmentType
+import com.example.data.ChatAttachment
+import com.example.data.ForwardPayload
 import com.example.data.PrivateMessage
 import com.example.data.TellmeUser
 import com.example.ui.components.AttachmentPickerSheet
@@ -75,19 +83,12 @@ import com.example.ui.components.TellmeUserAvatar
 import com.example.ui.components.VoiceNoteRecorderState
 import com.example.ui.components.WhatsAppBubbleItem
 import com.example.ui.components.WhatsAppWallpaperCanvas
-import com.example.ui.theme.TellmeChatWallpaper
-import com.example.ui.theme.TellmeDarkGreen
 import com.example.ui.theme.TellmeErrorRed
-import com.example.ui.theme.TellmeGlassBorderGreen
-import com.example.ui.theme.TellmeGlassCard
 import com.example.ui.theme.TellmeGlassHighlight
-import com.example.ui.theme.TellmeGlossyHeaderBrush
 import com.example.ui.theme.TellmeMintOnline
 import com.example.ui.theme.TellmeOfflineGray
-import com.example.ui.theme.TellmeSoftMintBg
 import com.example.ui.theme.TellmeTealGreen
-import com.example.ui.theme.TellmeTextPrimary
-import com.example.ui.theme.TellmeTextSecondary
+import com.example.ui.theme.TellmeThemeColors
 import kotlinx.coroutines.delay
 import java.io.File
 
@@ -117,6 +118,12 @@ fun PrivateChatScreen(
     onSendClick: () -> Unit,
     onSendMediaAttachment: (Uri, AttachmentType) -> Unit,
     onSendVoiceNote: (File, Int) -> Unit,
+    onSaveAttachment: (String, ChatAttachment) -> Unit,
+    onForwardMessage: (ForwardPayload) -> Unit,
+    onDeleteMessage: (String) -> Unit,
+    onInspectFriendProfile: (TellmeUser) -> Unit,
+    onStartVoiceCall: (TellmeUser) -> Unit,
+    onBlockFriend: (TellmeUser) -> Unit,
     onDismissError: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -130,6 +137,7 @@ fun PrivateChatScreen(
     var showAttachSheet by remember { mutableStateOf(false) }
     var isRecordingVoice by remember { mutableStateOf(false) }
     var recordingSeconds by remember { mutableIntStateOf(0) }
+    var showBlockDialog by remember { mutableStateOf(false) }
     val recorder = remember { VoiceNoteRecorderState(context) }
 
     val imagePicker = rememberLauncherForActivityResult(
@@ -150,6 +158,14 @@ fun PrivateChatScreen(
         if (granted && recorder.startRecording()) {
             recordingSeconds = 0
             isRecordingVoice = true
+        }
+    }
+
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onStartVoiceCall(friend)
         }
     }
 
@@ -181,7 +197,7 @@ fun PrivateChatScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(TellmeChatWallpaper)
+            .background(TellmeThemeColors.canvasBg)
             .imePadding()
     ) {
         // Glossy Green Glass Header for 1-on-1 Private Chat
@@ -190,14 +206,14 @@ fun PrivateChatScreen(
             shadowElevation = 6.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .background(TellmeGlossyHeaderBrush)
+                .background(TellmeThemeColors.headerBrush)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
-                        .padding(start = 4.dp, end = 12.dp, top = 6.dp, bottom = 8.dp),
+                        .padding(start = 4.dp, end = 6.dp, top = 6.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
@@ -211,50 +227,92 @@ fun PrivateChatScreen(
                         )
                     }
 
-                    TellmeUserAvatar(
-                        photoUrl = friend.foto,
-                        displayName = friend.username.ifBlank { friend.nama },
-                        size = 40.dp,
-                        containerColor = TellmeTealGreen,
-                        textColor = Color.White
-                    )
-
-                    Spacer(modifier = Modifier.width(12.dp))
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = friend.username.ifBlank { friend.nama },
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold
-                            ),
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onInspectFriendProfile(friend) }
+                            .padding(vertical = 2.dp, horizontal = 4.dp)
+                            .testTag("private_chat_header_profile")
+                    ) {
+                        TellmeUserAvatar(
+                            photoUrl = friend.foto,
+                            displayName = friend.username.ifBlank { friend.nama },
+                            size = 40.dp,
+                            containerColor = TellmeTealGreen,
+                            textColor = Color.White
                         )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            val friendOnline = friend.isVisibleOnline
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (friendOnline) TellmeMintOnline else TellmeOfflineGray
-                                    )
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
+
+                        Spacer(modifier = Modifier.width(10.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (friendOnline) {
-                                    "${friend.nama.ifBlank { "Teman" }} • Online"
-                                } else {
-                                    "${friend.nama.ifBlank { "Teman" }} • Offline"
-                                },
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
-                                color = Color.White.copy(alpha = 0.9f),
+                                text = friend.username.ifBlank { friend.nama },
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = Color.White,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                val friendOnline = friend.isVisibleOnline
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (friendOnline) TellmeMintOnline else TellmeOfflineGray
+                                        )
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (friendOnline) {
+                                        "${friend.nama.ifBlank { "Teman" }} • Online"
+                                    } else {
+                                        "${friend.nama.ifBlank { "Teman" }} • Offline"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
+                                    color = Color.White.copy(alpha = 0.9f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
+                    }
+
+                    IconButton(
+                        onClick = {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                onStartVoiceCall(friend)
+                            } else {
+                                callPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        modifier = Modifier.testTag("private_voip_call_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Call,
+                            contentDescription = stringResource(id = R.string.voip_call_cd),
+                            tint = Color.White
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { showBlockDialog = true },
+                        modifier = Modifier.testTag("private_block_user_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Block,
+                            contentDescription = stringResource(id = R.string.block_user_action),
+                            tint = Color.White
+                        )
                     }
                 }
                 Box(
@@ -286,19 +344,19 @@ fun PrivateChatScreen(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center
                         ) {
-                            CircularProgressIndicator(color = TellmeDarkGreen)
+                            CircularProgressIndicator(color = TellmeThemeColors.accentDarkOrMint)
                         }
                     }
 
                     messages.isEmpty() -> {
                         Surface(
                             shape = RoundedCornerShape(22.dp),
-                            color = TellmeGlassCard,
+                            color = TellmeThemeColors.glassCard,
                             shadowElevation = 3.dp,
                             modifier = Modifier
                                 .align(Alignment.Center)
                                 .padding(horizontal = 32.dp)
-                                .border(1.dp, TellmeGlassBorderGreen, RoundedCornerShape(22.dp))
+                                .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
                         ) {
                             Column(
                                 modifier = Modifier.padding(22.dp),
@@ -306,14 +364,14 @@ fun PrivateChatScreen(
                             ) {
                                 Surface(
                                     shape = CircleShape,
-                                    color = TellmeSoftMintBg,
+                                    color = TellmeThemeColors.softMint,
                                     modifier = Modifier.size(48.dp)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
                                             imageVector = Icons.Rounded.Lock,
                                             contentDescription = null,
-                                            tint = TellmeDarkGreen,
+                                            tint = TellmeThemeColors.accentDarkOrMint,
                                             modifier = Modifier.size(22.dp)
                                         )
                                     }
@@ -322,14 +380,14 @@ fun PrivateChatScreen(
                                 Text(
                                     text = "Chat Pribadi dengan ${friend.username}",
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = TellmeTextPrimary,
+                                    color = TellmeThemeColors.textPrimary,
                                     textAlign = TextAlign.Center
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = "Pesan hanya dapat dilihat oleh Anda berdua.",
+                                    text = "Percakapan terenkripsi AES-256 dan hanya dapat dilihat Anda berdua.",
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = TellmeTextSecondary,
+                                    color = TellmeThemeColors.textSecondary,
                                     textAlign = TextAlign.Center
                                 )
                             }
@@ -354,11 +412,11 @@ fun PrivateChatScreen(
                                 ) {
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
-                                        color = TellmeGlassCard,
+                                        color = TellmeThemeColors.glassCard,
                                         shadowElevation = 1.dp,
                                         modifier = Modifier.border(
                                             1.dp,
-                                            TellmeGlassBorderGreen,
+                                            TellmeThemeColors.borderGreen,
                                             RoundedCornerShape(12.dp)
                                         )
                                     ) {
@@ -382,7 +440,7 @@ fun PrivateChatScreen(
                                                     fontWeight = FontWeight.SemiBold,
                                                     letterSpacing = 0.4.sp
                                                 ),
-                                                color = TellmeTextSecondary
+                                                color = TellmeThemeColors.textSecondary
                                             )
                                         }
                                     }
@@ -406,7 +464,11 @@ fun PrivateChatScreen(
                                     isMine = isMine,
                                     isPending = msg.isPending,
                                     showSenderName = false,
-                                    attachment = msg.attachment
+                                    attachment = msg.attachment,
+                                    canDelete = true,
+                                    onSaveAttachment = onSaveAttachment,
+                                    onForwardMessage = onForwardMessage,
+                                    onDeleteMessage = onDeleteMessage
                                 )
                             }
                         }
@@ -438,7 +500,6 @@ fun PrivateChatScreen(
             }
         }
 
-        // Rich Input Bar + Emoji Picker
         TellmeRichInputBar(
             value = messageInput,
             isSending = isSending,
@@ -509,6 +570,34 @@ fun PrivateChatScreen(
             },
             onPickOfficeDocument = {
                 officeDocPicker.launch(OFFICE_MIME_TYPES)
+            }
+        )
+    }
+
+    if (showBlockDialog) {
+        AlertDialog(
+            onDismissRequest = { showBlockDialog = false },
+            title = { Text("Blokir ${friend.username}?") },
+            text = {
+                Text(
+                    "Pengguna ini akan dihapus dari daftar teman dan tidak dapat mengirim pesan atau menelepon Anda."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showBlockDialog = false
+                        onBlockFriend(friend)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TellmeErrorRed)
+                ) {
+                    Text("Blokir", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBlockDialog = false }) {
+                    Text("Batal")
+                }
             }
         )
     }

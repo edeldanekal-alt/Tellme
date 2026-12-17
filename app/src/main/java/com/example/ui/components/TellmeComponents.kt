@@ -8,9 +8,11 @@ import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,34 +27,51 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Forward
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SentimentSatisfiedAlt
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -88,23 +107,21 @@ import coil.compose.SubcomposeAsyncImage
 import com.aistudio.tellme.kqmtxz.R
 import com.example.data.AttachmentType
 import com.example.data.ChatAttachment
+import com.example.data.ForwardPayload
 import com.example.data.MediaAttachmentHelper
+import com.example.data.TellmeUser
 import com.example.ui.theme.SenderNamePalette
 import com.example.ui.theme.TellmeDarkGreen
 import com.example.ui.theme.TellmeErrorRed
 import com.example.ui.theme.TellmeGlassBorderGreen
 import com.example.ui.theme.TellmeGlassBorderLight
-import com.example.ui.theme.TellmeGlassCard
 import com.example.ui.theme.TellmeGlassHighlight
 import com.example.ui.theme.TellmeGlossyActionBrush
-import com.example.ui.theme.TellmeGlossyBubbleMineBrush
-import com.example.ui.theme.TellmeIncomingBubble
 import com.example.ui.theme.TellmeReadTickBlue
 import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeSoftMintBg
 import com.example.ui.theme.TellmeTealGreen
-import com.example.ui.theme.TellmeTextPrimary
-import com.example.ui.theme.TellmeTextSecondary
+import com.example.ui.theme.TellmeThemeColors
 import com.example.ui.theme.TellmeWallpaperGlowBottom
 import com.example.ui.theme.TellmeWallpaperGlowTop
 import com.example.ui.theme.TellmeWallpaperPattern
@@ -188,6 +205,7 @@ private fun InitialAvatarBox(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun WhatsAppBubbleItem(
     messageId: String,
@@ -197,10 +215,15 @@ fun WhatsAppBubbleItem(
     isMine: Boolean,
     isPending: Boolean,
     showSenderName: Boolean,
-    attachment: ChatAttachment? = null
+    attachment: ChatAttachment? = null,
+    canDelete: Boolean = isMine,
+    onSaveAttachment: ((String, ChatAttachment) -> Unit)? = null,
+    onForwardMessage: ((ForwardPayload) -> Unit)? = null,
+    onDeleteMessage: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     var previewImageBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var showActionMenu by remember { mutableStateOf(false) }
 
     val bubbleShape = if (isMine) {
         RoundedCornerShape(
@@ -223,177 +246,266 @@ fun WhatsAppBubbleItem(
         SenderNamePalette[index]
     }
 
+    val hasActions = !isPending && (
+        (attachment != null && onSaveAttachment != null) ||
+            onForwardMessage != null ||
+            (canDelete && onDeleteMessage != null)
+        )
+
     Box(
         modifier = Modifier.fillMaxWidth(),
         contentAlignment = if (isMine) Alignment.CenterEnd else Alignment.CenterStart
     ) {
-        Surface(
-            shape = bubbleShape,
-            color = Color.Transparent,
-            shadowElevation = 2.dp,
-            modifier = Modifier
-                .padding(
-                    start = if (isMine) 52.dp else 0.dp,
-                    end = if (isMine) 0.dp else 52.dp
-                )
-                .widthIn(min = 96.dp, max = 316.dp)
-                .clip(bubbleShape)
-                .then(
-                    if (isMine) {
-                        Modifier
-                            .background(TellmeGlossyBubbleMineBrush, bubbleShape)
-                            .border(1.dp, TellmeGlassBorderGreen, bubbleShape)
-                    } else {
-                        Modifier
-                            .background(TellmeIncomingBubble, bubbleShape)
-                            .border(1.dp, TellmeGlassBorderLight, bubbleShape)
-                    }
-                )
-        ) {
-            Column(
-                modifier = Modifier.padding(
-                    start = 11.dp,
-                    end = 10.dp,
-                    top = 7.dp,
-                    bottom = 6.dp
-                )
-            ) {
-                if (showSenderName && !isMine) {
-                    Text(
-                        text = sender,
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.5.sp
-                        ),
-                        color = senderColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+        Box {
+            Surface(
+                shape = bubbleShape,
+                color = Color.Transparent,
+                shadowElevation = 2.dp,
+                modifier = Modifier
+                    .padding(
+                        start = if (isMine) 52.dp else 0.dp,
+                        end = if (isMine) 0.dp else 52.dp
                     )
-                    Spacer(modifier = Modifier.height(3.dp))
-                }
+                    .widthIn(min = 96.dp, max = 316.dp)
+                    .clip(bubbleShape)
+                    .then(
+                        if (isMine) {
+                            Modifier
+                                .background(TellmeThemeColors.mineBubbleBrush, bubbleShape)
+                                .border(1.dp, TellmeThemeColors.borderGreen, bubbleShape)
+                        } else {
+                            Modifier
+                                .background(TellmeThemeColors.incomingBubble, bubbleShape)
+                                .border(1.dp, TellmeGlassBorderLight, bubbleShape)
+                        }
+                    )
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClick = { if (hasActions) showActionMenu = true }
+                    )
+            ) {
+                Column(
+                    modifier = Modifier.padding(
+                        start = 11.dp,
+                        end = 10.dp,
+                        top = 7.dp,
+                        bottom = 6.dp
+                    )
+                ) {
+                    if (showSenderName && !isMine) {
+                        Text(
+                            text = sender,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp
+                            ),
+                            color = senderColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                    }
 
-                if (attachment != null && attachment.type != AttachmentType.NONE) {
-                    when (attachment.type) {
-                        AttachmentType.IMAGE -> {
-                            val bytes = remember(attachment.dataBase64) {
-                                MediaAttachmentHelper.decodeBase64Bytes(attachment.dataBase64)
+                    if (attachment != null && attachment.type != AttachmentType.NONE) {
+                        when (attachment.type) {
+                            AttachmentType.IMAGE -> {
+                                val bytes = remember(attachment.dataBase64) {
+                                    MediaAttachmentHelper.decodeBase64Bytes(attachment.dataBase64)
+                                }
+                                if (bytes != null) {
+                                    SubcomposeAsyncImage(
+                                        model = bytes,
+                                        contentDescription = attachment.fileName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 140.dp, max = 230.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .combinedClickable(
+                                                onClick = { previewImageBytes = bytes },
+                                                onLongClick = { if (hasActions) showActionMenu = true }
+                                            )
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                }
                             }
-                            if (bytes != null) {
-                                SubcomposeAsyncImage(
-                                    model = bytes,
-                                    contentDescription = attachment.fileName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 140.dp, max = 230.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .clickable { previewImageBytes = bytes }
+
+                            AttachmentType.VOICE -> {
+                                VoiceNoteBubblePlayer(
+                                    messageId = messageId,
+                                    attachment = attachment
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                            }
+
+                            AttachmentType.VIDEO -> {
+                                AttachmentFileCard(
+                                    icon = Icons.Rounded.Videocam,
+                                    badgeText = "VIDEO",
+                                    badgeColor = TellmeDarkGreen,
+                                    fileName = attachment.fileName.ifBlank { "Video" },
+                                    sizeBytes = attachment.sizeBytes,
+                                    onClick = {
+                                        MediaAttachmentHelper.openAttachmentWithViewer(
+                                            context,
+                                            messageId,
+                                            attachment
+                                        )
+                                    }
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                             }
-                        }
 
-                        AttachmentType.VOICE -> {
-                            VoiceNoteBubblePlayer(
-                                messageId = messageId,
-                                attachment = attachment
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                        }
-
-                        AttachmentType.VIDEO -> {
-                            AttachmentFileCard(
-                                icon = Icons.Rounded.Videocam,
-                                badgeText = "VIDEO",
-                                badgeColor = TellmeDarkGreen,
-                                fileName = attachment.fileName.ifBlank { "Video" },
-                                sizeBytes = attachment.sizeBytes,
-                                onClick = {
-                                    MediaAttachmentHelper.openAttachmentWithViewer(
-                                        context,
-                                        messageId,
-                                        attachment
-                                    )
+                            AttachmentType.OFFICE -> {
+                                val ext = attachment.fileName.substringAfterLast('.', "").uppercase()
+                                val badgeColor = when (ext) {
+                                    "DOC", "DOCX" -> Color(0xFF2563EB)
+                                    "XLS", "XLSX" -> Color(0xFF16A34A)
+                                    "PPT", "PPTX" -> Color(0xFFEA580C)
+                                    "PDF" -> Color(0xFFDC2626)
+                                    else -> TellmeTealGreen
                                 }
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                        }
-
-                        AttachmentType.OFFICE -> {
-                            val ext = attachment.fileName.substringAfterLast('.', "").uppercase()
-                            val badgeColor = when (ext) {
-                                "DOC", "DOCX" -> Color(0xFF2563EB)
-                                "XLS", "XLSX" -> Color(0xFF16A34A)
-                                "PPT", "PPTX" -> Color(0xFFEA580C)
-                                "PDF" -> Color(0xFFDC2626)
-                                else -> TellmeTealGreen
+                                AttachmentFileCard(
+                                    icon = Icons.Rounded.Description,
+                                    badgeText = ext.ifBlank { "DOC" },
+                                    badgeColor = badgeColor,
+                                    fileName = attachment.fileName.ifBlank { "Dokumen Office" },
+                                    sizeBytes = attachment.sizeBytes,
+                                    onClick = {
+                                        MediaAttachmentHelper.openAttachmentWithViewer(
+                                            context,
+                                            messageId,
+                                            attachment
+                                        )
+                                    }
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
                             }
-                            AttachmentFileCard(
-                                icon = Icons.Rounded.Description,
-                                badgeText = ext.ifBlank { "DOC" },
-                                badgeColor = badgeColor,
-                                fileName = attachment.fileName.ifBlank { "Dokumen Office" },
-                                sizeBytes = attachment.sizeBytes,
-                                onClick = {
-                                    MediaAttachmentHelper.openAttachmentWithViewer(
-                                        context,
-                                        messageId,
-                                        attachment
-                                    )
-                                }
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
+
+                            AttachmentType.NONE -> Unit
                         }
-
-                        AttachmentType.NONE -> Unit
                     }
-                }
 
-                // Show text unless it's just the auto-summary of a voice/image card
-                val showTextLine = text.isNotBlank() && !(
-                    attachment?.type == AttachmentType.VOICE && text.startsWith("🎤")
-                    ) && !(
-                    attachment?.type == AttachmentType.IMAGE && text == "📷 Gambar"
-                    ) && !(
-                    attachment?.type == AttachmentType.VIDEO && text == "🎬 Video"
-                    ) && !(
-                    attachment?.type == AttachmentType.OFFICE && text.startsWith("📄 ")
-                    )
-
-                if (showTextLine) {
-                    Text(
-                        text = text,
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            fontSize = 15.sp,
-                            lineHeight = 20.sp
-                        ),
-                        color = TellmeTextPrimary
-                    )
-                    Spacer(modifier = Modifier.height(3.dp))
-                }
-
-                Row(
-                    modifier = Modifier.align(Alignment.End),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = formattedTime,
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                        color = TellmeTextSecondary
-                    )
-                    if (isMine) {
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Icon(
-                            imageVector = if (isPending) {
-                                Icons.Rounded.Schedule
-                            } else {
-                                Icons.Rounded.DoneAll
-                            },
-                            contentDescription = null,
-                            tint = if (isPending) TellmeTextSecondary else TellmeReadTickBlue,
-                            modifier = Modifier.size(15.dp)
+                    val showTextLine = text.isNotBlank() && !(
+                        attachment?.type == AttachmentType.VOICE && text.startsWith("🎤")
+                        ) && !(
+                        attachment?.type == AttachmentType.IMAGE && text == "📷 Gambar"
+                        ) && !(
+                        attachment?.type == AttachmentType.VIDEO && text == "🎬 Video"
+                        ) && !(
+                        attachment?.type == AttachmentType.OFFICE && text.startsWith("📄 ")
                         )
+
+                    if (showTextLine) {
+                        Text(
+                            text = text,
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                fontSize = 15.sp,
+                                lineHeight = 20.sp
+                            ),
+                            color = TellmeThemeColors.textPrimary
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
                     }
+
+                    Row(
+                        modifier = Modifier.align(Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (hasActions) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = "Opsi pesan",
+                                tint = TellmeThemeColors.textSecondary,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(16.dp)
+                                    .clickable { showActionMenu = true }
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = formattedTime,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                            color = TellmeThemeColors.textSecondary
+                        )
+                        if (isMine) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = if (isPending) {
+                                    Icons.Rounded.Schedule
+                                } else {
+                                    Icons.Rounded.DoneAll
+                                },
+                                contentDescription = null,
+                                tint = if (isPending) {
+                                    TellmeThemeColors.textSecondary
+                                } else {
+                                    TellmeReadTickBlue
+                                },
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            DropdownMenu(
+                expanded = showActionMenu,
+                onDismissRequest = { showActionMenu = false }
+            ) {
+                if (attachment != null && onSaveAttachment != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(id = R.string.action_save_device)) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                tint = TellmeSendGreen
+                            )
+                        },
+                        onClick = {
+                            showActionMenu = false
+                            onSaveAttachment(messageId, attachment)
+                        }
+                    )
+                }
+                if (onForwardMessage != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(id = R.string.action_forward)) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Forward,
+                                contentDescription = null,
+                                tint = TellmeTealGreen
+                            )
+                        },
+                        onClick = {
+                            showActionMenu = false
+                            onForwardMessage(ForwardPayload(text = text, attachment = attachment))
+                        }
+                    )
+                }
+                if (canDelete && onDeleteMessage != null) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = stringResource(id = R.string.action_delete),
+                                color = TellmeErrorRed
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Delete,
+                                contentDescription = null,
+                                tint = TellmeErrorRed
+                            )
+                        },
+                        onClick = {
+                            showActionMenu = false
+                            onDeleteMessage(messageId)
+                        }
+                    )
                 }
             }
         }
@@ -407,7 +519,7 @@ fun WhatsAppBubbleItem(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.92f))
+                    .background(Color.Black.copy(alpha = 0.94f))
                     .clickable { previewImageBytes = null }
             ) {
                 SubcomposeAsyncImage(
@@ -418,20 +530,373 @@ fun WhatsAppBubbleItem(
                         .fillMaxSize()
                         .padding(16.dp)
                 )
-                IconButton(
-                    onClick = { previewImageBytes = null },
+                Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(16.dp)
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Tutup",
-                        tint = Color.White
-                    )
+                    if (attachment != null && onSaveAttachment != null) {
+                        IconButton(
+                            onClick = { onSaveAttachment(messageId, attachment) }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = stringResource(id = R.string.action_save_device),
+                                tint = Color.White
+                            )
+                        }
+                    }
+                    if (onForwardMessage != null) {
+                        IconButton(
+                            onClick = {
+                                previewImageBytes = null
+                                onForwardMessage(ForwardPayload(text = text, attachment = attachment))
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Forward,
+                                contentDescription = stringResource(id = R.string.action_forward),
+                                tint = Color.White
+                            )
+                        }
+                    }
+                    IconButton(onClick = { previewImageBytes = null }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Tutup",
+                            tint = Color.White
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+fun ForwardMessageDialog(
+    friends: List<TellmeUser>,
+    onDismiss: () -> Unit,
+    onForwardToPublic: () -> Unit,
+    onForwardToFriend: (TellmeUser) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Teruskan Pesan ke…",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+        },
+        text = {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 340.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item(key = "forward_public") {
+                    Surface(
+                        onClick = onForwardToPublic,
+                        shape = RoundedCornerShape(14.dp),
+                        color = TellmeThemeColors.softMint,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(14.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Public,
+                                contentDescription = null,
+                                tint = TellmeSendGreen
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                text = "Chat Umum Tellme",
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
+                                color = TellmeThemeColors.textPrimary
+                            )
+                        }
+                    }
+                }
+                items(items = friends, key = { "fwd_${it.uid}" }) { friend ->
+                    Surface(
+                        onClick = { onForwardToFriend(friend) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = TellmeThemeColors.glassCard,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(14.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TellmeUserAvatar(
+                                photoUrl = friend.foto,
+                                displayName = friend.username.ifBlank { friend.nama },
+                                size = 38.dp
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = friend.username,
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = TellmeThemeColors.textPrimary
+                                )
+                                Text(
+                                    text = friend.nama,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TellmeThemeColors.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Batal")
+            }
+        }
+    )
+}
+
+@Composable
+fun FriendProfilePhotoDialog(
+    friend: TellmeUser,
+    onDismiss: () -> Unit,
+    onBlockUser: (TellmeUser) -> Unit,
+    onOpenChat: ((TellmeUser) -> Unit)? = null
+) {
+    val context = LocalContext.current
+    var copied by remember { mutableStateOf(false) }
+    var confirmBlock by remember { mutableStateOf(false) }
+    val model = remember(friend.foto) {
+        MediaAttachmentHelper.toCoilImageModel(friend.foto)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.88f))
+                .clickable(onClick = onDismiss)
+                .padding(20.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(26.dp),
+                color = TellmeThemeColors.glassCard,
+                shadowElevation = 10.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 420.dp)
+                    .clickable(enabled = false) {}
+                    .border(1.5.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(26.dp))
+                    .testTag("friend_photo_modal")
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = friend.nama.ifBlank { friend.username },
+                                style = MaterialTheme.typography.titleLarge.copy(
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = TellmeThemeColors.textPrimary
+                            )
+                            Text(
+                                text = "@${friend.username}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TellmeTealGreen
+                            )
+                        }
+                        IconButton(onClick = onDismiss) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Tutup",
+                                tint = TellmeThemeColors.textPrimary
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = TellmeThemeColors.softMint,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 240.dp, max = 320.dp)
+                            .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(20.dp))
+                    ) {
+                        if (model != null) {
+                            SubcomposeAsyncImage(
+                                model = model,
+                                contentDescription = friend.username,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = friend.username.firstOrNull()?.uppercaseChar()?.toString() ?: "T",
+                                    style = MaterialTheme.typography.displayLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = TellmeThemeColors.accentDarkOrMint
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // PIN number displayed below full photo
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = TellmeThemeColors.softMint,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(16.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column {
+                                Text(
+                                    text = stringResource(id = R.string.my_profile_label_pin),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TellmeThemeColors.textSecondary
+                                )
+                                Text(
+                                    text = friend.pin.ifBlank { "-" },
+                                    style = MaterialTheme.typography.headlineSmall.copy(
+                                        fontWeight = FontWeight.ExtraBold,
+                                        letterSpacing = 4.sp
+                                    ),
+                                    color = TellmeThemeColors.accentDarkOrMint,
+                                    modifier = Modifier.testTag("friend_modal_pin_text")
+                                )
+                                if (copied) {
+                                    Text(
+                                        text = stringResource(id = R.string.pin_copied_message),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TellmeSendGreen
+                                    )
+                                }
+                            }
+                            if (friend.pin.isNotBlank()) {
+                                IconButton(
+                                    onClick = {
+                                        copyPinToClipboard(context, friend.pin)
+                                        copied = true
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentCopy,
+                                        contentDescription = "Salin PIN",
+                                        tint = TellmeThemeColors.accentDarkOrMint
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { confirmBlock = true },
+                            shape = RoundedCornerShape(22.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = TellmeErrorRed
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("friend_modal_block_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Block,
+                                contentDescription = null,
+                                tint = TellmeErrorRed,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Blokir", fontWeight = FontWeight.Bold)
+                        }
+                        if (onOpenChat != null) {
+                            Button(
+                                onClick = {
+                                    onDismiss()
+                                    onOpenChat(friend)
+                                },
+                                shape = RoundedCornerShape(22.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = TellmeSendGreen,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                            ) {
+                                Text("Chat", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirmBlock) {
+        AlertDialog(
+            onDismissRequest = { confirmBlock = false },
+            title = { Text("Blokir ${friend.username}?") },
+            text = {
+                Text(
+                    "Pengguna ini akan dihapus dari daftar teman dan tidak dapat mengirim pesan atau menelepon Anda."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmBlock = false
+                        onDismiss()
+                        onBlockUser(friend)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TellmeErrorRed)
+                ) {
+                    Text("Blokir", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBlock = false }) {
+                    Text("Batal")
+                }
+            }
+        )
     }
 }
 
@@ -480,6 +945,7 @@ private fun VoiceNoteBubblePlayer(
             shape = CircleShape,
             color = TellmeSendGreen,
             modifier = Modifier
+                .minimumInteractiveComponentSize()
                 .size(40.dp)
                 .clip(CircleShape)
                 .clickable {
@@ -533,8 +999,8 @@ private fun VoiceNoteBubblePlayer(
         Column(modifier = Modifier.weight(1f)) {
             LinearProgressIndicator(
                 progress = { progress },
-                color = TellmeDarkGreen,
-                trackColor = TellmeDarkGreen.copy(alpha = 0.2f),
+                color = TellmeThemeColors.accentDarkOrMint,
+                trackColor = TellmeThemeColors.accentDarkOrMint.copy(alpha = 0.2f),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(4.dp)
@@ -548,12 +1014,12 @@ private fun VoiceNoteBubblePlayer(
                 Text(
                     text = "Voice Note",
                     style = MaterialTheme.typography.labelSmall,
-                    color = TellmeTextSecondary
+                    color = TellmeThemeColors.textSecondary
                 )
                 Text(
                     text = durationText,
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = TellmeDarkGreen
+                    color = TellmeThemeColors.accentDarkOrMint
                 )
             }
         }
@@ -571,10 +1037,10 @@ private fun AttachmentFileCard(
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = Color.White.copy(alpha = 0.72f),
+        color = TellmeThemeColors.glassCard.copy(alpha = 0.85f),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, TellmeGlassBorderGreen.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+            .border(1.dp, TellmeThemeColors.borderGreen.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
     ) {
@@ -614,7 +1080,7 @@ private fun AttachmentFileCard(
                     style = MaterialTheme.typography.labelMedium.copy(
                         fontWeight = FontWeight.Bold
                     ),
-                    color = TellmeTextPrimary,
+                    color = TellmeThemeColors.textPrimary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -623,7 +1089,7 @@ private fun AttachmentFileCard(
                     Text(
                         text = "$sizeLabel • Ketuk untuk buka",
                         style = MaterialTheme.typography.labelSmall,
-                        color = TellmeTextSecondary
+                        color = TellmeThemeColors.textSecondary
                     )
                 }
             }
@@ -729,7 +1195,7 @@ fun TellmeRichInputBar(
             if (isRecordingVoice) {
                 Surface(
                     shape = RoundedCornerShape(26.dp),
-                    color = TellmeGlassCard,
+                    color = TellmeThemeColors.glassCard,
                     shadowElevation = 3.dp,
                     modifier = Modifier
                         .weight(1f)
@@ -768,7 +1234,7 @@ fun TellmeRichInputBar(
                             style = MaterialTheme.typography.bodyMedium.copy(
                                 fontWeight = FontWeight.SemiBold
                             ),
-                            color = TellmeTextPrimary,
+                            color = TellmeThemeColors.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -797,11 +1263,11 @@ fun TellmeRichInputBar(
             } else {
                 Surface(
                     shape = RoundedCornerShape(26.dp),
-                    color = TellmeGlassCard,
+                    color = TellmeThemeColors.glassCard,
                     shadowElevation = 3.dp,
                     modifier = Modifier
                         .weight(1f)
-                        .border(1.dp, TellmeGlassBorderGreen, RoundedCornerShape(26.dp))
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(26.dp))
                 ) {
                     Row(
                         modifier = Modifier
@@ -820,7 +1286,7 @@ fun TellmeRichInputBar(
                                     Icons.Rounded.SentimentSatisfiedAlt
                                 },
                                 contentDescription = stringResource(id = R.string.chat_emoji_cd),
-                                tint = TellmeDarkGreen
+                                tint = TellmeThemeColors.accentDarkOrMint
                             )
                         }
 
@@ -834,16 +1300,16 @@ fun TellmeRichInputBar(
                                 Text(
                                     text = stringResource(id = R.string.chat_input_placeholder),
                                     style = MaterialTheme.typography.bodyLarge,
-                                    color = TellmeTextSecondary
+                                    color = TellmeThemeColors.textSecondary
                                 )
                             }
                             BasicTextField(
                                 value = value,
                                 onValueChange = onValueChange,
                                 textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                    color = TellmeTextPrimary
+                                    color = TellmeThemeColors.textPrimary
                                 ),
-                                cursorBrush = SolidColor(TellmeDarkGreen),
+                                cursorBrush = SolidColor(TellmeThemeColors.accentDarkOrMint),
                                 maxLines = 4,
                                 keyboardOptions = KeyboardOptions(
                                     capitalization = KeyboardCapitalization.Sentences
@@ -862,7 +1328,7 @@ fun TellmeRichInputBar(
                             Icon(
                                 imageVector = Icons.Rounded.AttachFile,
                                 contentDescription = stringResource(id = R.string.chat_attach_cd),
-                                tint = TellmeDarkGreen
+                                tint = TellmeThemeColors.accentDarkOrMint
                             )
                         }
                     }
@@ -923,7 +1389,7 @@ fun AttachmentPickerSheet(
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFFF6FBF8)
+        containerColor = TellmeThemeColors.glassCard
     ) {
         Column(
             modifier = Modifier
@@ -935,7 +1401,7 @@ fun AttachmentPickerSheet(
             Text(
                 text = stringResource(id = R.string.attach_sheet_title),
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                color = TellmeDarkGreen
+                color = TellmeThemeColors.accentDarkOrMint
             )
             Spacer(modifier = Modifier.height(20.dp))
             Row(
@@ -1014,15 +1480,15 @@ private fun AttachOptionTile(
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-            color = TellmeTextPrimary
+            color = TellmeThemeColors.textPrimary
         )
     }
 }
 
 @Composable
 fun WhatsAppWallpaperCanvas(modifier: Modifier = Modifier) {
+    val isDark = TellmeThemeColors.isDark
     Canvas(modifier = modifier) {
-        // Modern Glass Glossy Green luminous ambient glows
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(TellmeWallpaperGlowTop, Color.Transparent),
@@ -1042,7 +1508,11 @@ fun WhatsAppWallpaperCanvas(modifier: Modifier = Modifier) {
             center = Offset(size.width * 0.85f, size.height * 0.8f)
         )
 
-        val patternColor = TellmeWallpaperPattern.copy(alpha = 0.06f)
+        val patternColor = if (isDark) {
+            Color(0xFF34D399).copy(alpha = 0.07f)
+        } else {
+            TellmeWallpaperPattern.copy(alpha = 0.06f)
+        }
         val stepX = 88.dp.toPx()
         val stepY = 88.dp.toPx()
         val stroke = Stroke(width = 1.4.dp.toPx())

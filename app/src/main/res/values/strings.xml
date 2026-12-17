@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">Tellme</string>
     <string name="splash_subtitle">Pesan Cepat &amp; Ringan</string>
-    <string name="splash_footer">from Tellme</string>
+    <string name="splash_footer">Dev: inCorp</string>
     <string name="status_online">Online</string>
     <string name="status_offline">Offline</string>
     <string name="status_stealth_self">Stealth Aktif (Tampak Offline)</string>
@@ -80,4 +80,35 @@
     <string name="voice_recording_label">Merekam suara…</string>
     <string name="notif_channel_name">Pesan Tellme</string>
     <string name="notif_channel_desc">Notifikasi real-time saat ada pesan baru masuk di Tellme</string>
+
+    <!-- Settings & About -->
+    <string name="settings_title">Setting</string>
+    <string name="settings_ringtone_title">Ringtone Pesan Masuk</string>
+    <string name="settings_ringtone_desc">Pilih nada notifikasi real-time di atas layar ponsel</string>
+    <string name="settings_theme_title">Tema Tampilan</string>
+    <string name="settings_theme_default">Default (Glass Glossy Green)</string>
+    <string name="settings_theme_dark">Dark (Mode Gelap)</string>
+    <string name="settings_about_title">About</string>
+    <string name="settings_about_body">Tellme - Faster and closer to your friends, family, beloved one or your community. Author : indra.nightsky - Copyright: inCorp@2026</string>
+
+    <!-- Profile Edit, Friend Requests, Block, Media Actions & VoIP -->
+    <string name="my_profile_edit_name">Ubah Nama</string>
+    <string name="friend_requests_title">Permintaan Pertemanan Masuk</string>
+    <string name="friend_request_accept">Terima</string>
+    <string name="friend_request_decline">Tolak</string>
+    <string name="blocked_users_title">Pengguna Diblokir</string>
+    <string name="block_user_action">Blokir Pengguna</string>
+    <string name="unblock_user_action">Buka Blokir</string>
+    <string name="action_save_device">Simpan ke Perangkat</string>
+    <string name="action_forward">Teruskan</string>
+    <string name="action_delete">Hapus Pesan</string>
+    <string name="voip_call_cd">Panggilan Suara (VoIP)</string>
+    <string name="voip_incoming_title">Panggilan Suara Masuk</string>
+    <string name="voip_outgoing_status">Memanggil…</string>
+    <string name="voip_connected_status">Terhubung (Terenkripsi)</string>
+    <string name="voip_accept">Terima</string>
+    <string name="voip_decline">Tolak</string>
+    <string name="voip_end_call">Akhiri</string>
+    <string name="voip_mute">Bisukan</string>
+    <string name="voip_speaker">Speaker</string>
 </resources>

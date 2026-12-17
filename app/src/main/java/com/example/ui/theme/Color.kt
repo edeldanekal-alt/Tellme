@@ -36,12 +36,32 @@ val TellmeDivider = Color(0xFFD1E7DC)
 val TellmeErrorRed = Color(0xFFDC2626)
 val TellmeOfflineGray = Color(0xFF94A3B8)
 
+// Dark Emerald Glass Mode Tokens
+val TellmeDarkBg = Color(0xFF091410)
+val TellmeDarkSurface = Color(0xFF11211B)
+val TellmeDarkCard = Color(0xE6162B23)
+val TellmeDarkSoftMint = Color(0xFF18362B)
+val TellmeDarkIncomingBubble = Color(0xEB1A3028)
+val TellmeDarkBorder = Color(0x662DD4BF)
+val TellmeDarkDivider = Color(0xFF213C32)
+val TellmeDarkTextPrimary = Color(0xFFEAF7F1)
+val TellmeDarkTextSecondary = Color(0xFF9BBBAE)
+val TellmeDarkAccentGreen = Color(0xFF34D399)
+
 // Glossy Gradient Brushes
 val TellmeGlossyHeaderBrush = Brush.verticalGradient(
     colors = listOf(
         Color(0xFF054736),
         Color(0xFF065F46),
         Color(0xFF0D9488)
+    )
+)
+
+val TellmeDarkHeaderBrush = Brush.verticalGradient(
+    colors = listOf(
+        Color(0xFF032C21),
+        Color(0xFF054232),
+        Color(0xFF085C53)
     )
 )
 
@@ -57,6 +77,13 @@ val TellmeGlossyBubbleMineBrush = Brush.verticalGradient(
     colors = listOf(
         Color(0xFFD9FDE5),
         Color(0xFFBDF7CE)
+    )
+)
+
+val TellmeDarkBubbleMineBrush = Brush.verticalGradient(
+    colors = listOf(
+        Color(0xFF0E5A42),
+        Color(0xFF0A4734)
     )
 )
 

@@ -7,29 +7,61 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import com.example.MainActivity
 import com.aistudio.tellme.kqmtxz.R
+import com.example.MainActivity
+import com.example.data.TellmeRingtone
 
 object TellmeNotificationHelper {
-    private const val CHANNEL_ID = "tellme_messages_channel"
+    private const val CALL_CHANNEL_ID = "tellme_voip_calls_v2"
 
-    fun ensureChannel(context: Context) {
+    private fun channelIdFor(ringtone: TellmeRingtone): String =
+        "tellme_messages_${ringtone.id}_v2"
+
+    fun ensureChannels(context: Context, ringtone: TellmeRingtone = TellmeRingtone.CHIME) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+
+            val msgChannelId = channelIdFor(ringtone)
+            if (manager.getNotificationChannel(msgChannelId) == null) {
+                val audioAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+
+                val soundUri = TellmeSoundPlayer.ringtoneUri(context, ringtone)
                 val channel = NotificationChannel(
-                    CHANNEL_ID,
-                    context.getString(R.string.notif_channel_name),
+                    msgChannelId,
+                    "${context.getString(R.string.notif_channel_name)} (${ringtone.label})",
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
                     description = context.getString(R.string.notif_channel_desc)
                     enableVibration(true)
+                    setSound(soundUri, audioAttrs)
+                    lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
                 }
                 manager.createNotificationChannel(channel)
+            }
+
+            if (manager.getNotificationChannel(CALL_CHANNEL_ID) == null) {
+                val callAudioAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                val callChannel = NotificationChannel(
+                    CALL_CHANNEL_ID,
+                    "Panggilan Suara Tellme",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Notifikasi panggilan suara VoIP masuk"
+                    enableVibration(true)
+                    setSound(TellmeSoundPlayer.ringtoneUri(context, TellmeRingtone.CHIME), callAudioAttrs)
+                }
+                manager.createNotificationChannel(callChannel)
             }
         }
     }
@@ -38,7 +70,8 @@ object TellmeNotificationHelper {
         context: Context,
         title: String,
         body: String,
-        notificationId: Int
+        notificationId: Int,
+        ringtone: TellmeRingtone = TellmeRingtone.CHIME
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -48,7 +81,7 @@ object TellmeNotificationHelper {
             if (!granted) return
         }
 
-        ensureChannel(context)
+        ensureChannels(context, ringtone)
 
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -60,18 +93,73 @@ object TellmeNotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(context, channelIdFor(ringtone))
             .setSmallIcon(R.drawable.ic_dove_logo)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+
+        val soundUri = TellmeSoundPlayer.ringtoneUri(context, ringtone)
+        if (soundUri != null) {
+            builder.setSound(soundUri)
+            builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE)
+        } else {
+            builder.setSilent(true)
+        }
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        }
+    }
+
+    fun showIncomingCallNotification(
+        context: Context,
+        callerName: String,
+        notificationId: Int = 9001
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+
+        ensureChannels(context, TellmeRingtone.CHIME)
+
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            notificationId,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(context, CALL_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_dove_logo)
+            .setContentTitle("Panggilan Suara Masuk")
+            .setContentText("$callerName sedang memanggil Anda di Tellme")
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .build()
 
         runCatching {
             NotificationManagerCompat.from(context).notify(notificationId, notification)
+        }
+    }
+
+    fun cancelNotification(context: Context, notificationId: Int) {
+        runCatching {
+            NotificationManagerCompat.from(context).cancel(notificationId)
         }
     }
 }

@@ -38,10 +38,14 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -51,6 +55,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -59,6 +64,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -70,7 +76,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -86,6 +91,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.aistudio.tellme.kqmtxz.R
 import com.example.data.AttachmentType
+import com.example.data.ChatAttachment
+import com.example.data.ForwardPayload
+import com.example.data.FriendRequest
 import com.example.data.TellmeUser
 import com.example.ui.MainTab
 import com.example.ui.TellmeUiState
@@ -98,22 +106,16 @@ import com.example.ui.components.WhatsAppBubbleItem
 import com.example.ui.components.WhatsAppWallpaperCanvas
 import com.example.ui.components.copyPinToClipboard
 import com.example.ui.components.sharePinIntent
-import com.example.ui.theme.TellmeChatWallpaper
 import com.example.ui.theme.TellmeDarkGreen
-import com.example.ui.theme.TellmeDivider
 import com.example.ui.theme.TellmeErrorRed
-import com.example.ui.theme.TellmeGlassBorderGreen
-import com.example.ui.theme.TellmeGlassCard
 import com.example.ui.theme.TellmeGlassHighlight
 import com.example.ui.theme.TellmeGlossyActionBrush
-import com.example.ui.theme.TellmeGlossyHeaderBrush
 import com.example.ui.theme.TellmeMintOnline
 import com.example.ui.theme.TellmeOfflineGray
 import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeSoftMintBg
 import com.example.ui.theme.TellmeTealGreen
-import com.example.ui.theme.TellmeTextPrimary
-import com.example.ui.theme.TellmeTextSecondary
+import com.example.ui.theme.TellmeThemeColors
 import kotlinx.coroutines.delay
 import java.io.File
 
@@ -132,15 +134,23 @@ fun HomeScreen(
     uiState: TellmeUiState,
     onSelectTab: (MainTab) -> Unit,
     onOpenMyProfile: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenPrivateChat: (TellmeUser) -> Unit,
+    onInspectFriendProfile: (TellmeUser) -> Unit,
     onAddFriendInputChanged: (String) -> Unit,
     onAddFriendClick: () -> Unit,
+    onAcceptFriendRequest: (FriendRequest) -> Unit,
+    onDeclineFriendRequest: (FriendRequest) -> Unit,
+    onUnblockUser: (TellmeUser) -> Unit,
     onPublicMessageInputChanged: (String) -> Unit,
     onAppendPublicEmoji: (String) -> Unit,
     onBackspacePublicEmoji: () -> Unit,
     onSendPublicClick: () -> Unit,
     onSendPublicMediaAttachment: (Uri, AttachmentType) -> Unit,
     onSendPublicVoiceNote: (File, Int) -> Unit,
+    onSaveAttachment: (String, ChatAttachment) -> Unit,
+    onForwardMessage: (ForwardPayload) -> Unit,
+    onDeletePublicMessage: (String) -> Unit,
     onDismissPublicError: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -149,7 +159,7 @@ fun HomeScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.White)
+            .background(TellmeThemeColors.surfaceScreenBg)
             .imePadding()
     ) {
         // Sticky Glossy Dark Green Header
@@ -158,7 +168,7 @@ fun HomeScreen(
             shadowElevation = 6.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .background(TellmeGlossyHeaderBrush)
+                .background(TellmeThemeColors.headerBrush)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -253,94 +263,138 @@ fun HomeScreen(
                     }
                 }
 
-                // Tabs: Chat | Chat Umum | Teman
+                // Tabs: Chat | Chat Umum | Teman + Setting button right next to Teman
                 val selectedIndex = uiState.selectedTab.ordinal
-                TabRow(
-                    selectedTabIndex = selectedIndex,
-                    containerColor = Color.Transparent,
-                    contentColor = Color.White,
-                    indicator = { tabPositions ->
-                        if (selectedIndex < tabPositions.size) {
-                            TabRowDefaults.SecondaryIndicator(
-                                modifier = Modifier.tabIndicatorOffset(tabPositions[selectedIndex]),
-                                height = 3.dp,
-                                color = Color.White
-                            )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TabRow(
+                        selectedTabIndex = selectedIndex,
+                        containerColor = Color.Transparent,
+                        contentColor = Color.White,
+                        modifier = Modifier.weight(1f),
+                        indicator = { tabPositions ->
+                            if (selectedIndex < tabPositions.size) {
+                                TabRowDefaults.SecondaryIndicator(
+                                    modifier = Modifier.tabIndicatorOffset(tabPositions[selectedIndex]),
+                                    height = 3.dp,
+                                    color = Color.White
+                                )
+                            }
+                        },
+                        divider = {}
+                    ) {
+                        Tab(
+                            selected = uiState.selectedTab == MainTab.CHATS,
+                            onClick = { onSelectTab(MainTab.CHATS) },
+                            modifier = Modifier.testTag("tab_chats"),
+                            text = {
+                                Text(
+                                    text = stringResource(id = R.string.tab_chats),
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontSize = 13.5.sp,
+                                        fontWeight = if (uiState.selectedTab == MainTab.CHATS) {
+                                            FontWeight.Bold
+                                        } else {
+                                            FontWeight.Medium
+                                        }
+                                    ),
+                                    color = Color.White.copy(
+                                        alpha = if (uiState.selectedTab == MainTab.CHATS) 1f else 0.75f
+                                    ),
+                                    maxLines = 1
+                                )
+                            }
+                        )
+                        Tab(
+                            selected = uiState.selectedTab == MainTab.PUBLIC_CHAT,
+                            onClick = { onSelectTab(MainTab.PUBLIC_CHAT) },
+                            modifier = Modifier.testTag("tab_public_chat"),
+                            text = {
+                                Text(
+                                    text = stringResource(id = R.string.tab_public_chat),
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontSize = 13.5.sp,
+                                        fontWeight = if (uiState.selectedTab == MainTab.PUBLIC_CHAT) {
+                                            FontWeight.Bold
+                                        } else {
+                                            FontWeight.Medium
+                                        }
+                                    ),
+                                    color = Color.White.copy(
+                                        alpha = if (uiState.selectedTab == MainTab.PUBLIC_CHAT) 1f else 0.75f
+                                    ),
+                                    maxLines = 1
+                                )
+                            }
+                        )
+                        val reqCount = uiState.incomingFriendRequests.size
+                        val friendsLabel = if (reqCount > 0) {
+                            "${stringResource(id = R.string.tab_friends)} ($reqCount)"
+                        } else {
+                            stringResource(id = R.string.tab_friends)
                         }
-                    },
-                    divider = {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(1.dp)
-                                .background(TellmeGlassHighlight)
+                        Tab(
+                            selected = uiState.selectedTab == MainTab.FRIENDS,
+                            onClick = { onSelectTab(MainTab.FRIENDS) },
+                            modifier = Modifier.testTag("tab_friends"),
+                            text = {
+                                Text(
+                                    text = friendsLabel,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontSize = 13.5.sp,
+                                        fontWeight = if (uiState.selectedTab == MainTab.FRIENDS) {
+                                            FontWeight.Bold
+                                        } else {
+                                            FontWeight.Medium
+                                        }
+                                    ),
+                                    color = Color.White.copy(
+                                        alpha = if (uiState.selectedTab == MainTab.FRIENDS) 1f else 0.75f
+                                    ),
+                                    maxLines = 1
+                                )
+                            }
                         )
                     }
-                ) {
-                    Tab(
-                        selected = uiState.selectedTab == MainTab.CHATS,
-                        onClick = { onSelectTab(MainTab.CHATS) },
-                        modifier = Modifier.testTag("tab_chats"),
-                        text = {
-                            Text(
-                                text = stringResource(id = R.string.tab_chats),
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontSize = 14.sp,
-                                    fontWeight = if (uiState.selectedTab == MainTab.CHATS) {
-                                        FontWeight.Bold
-                                    } else {
-                                        FontWeight.Medium
-                                    }
-                                ),
-                                color = Color.White.copy(
-                                    alpha = if (uiState.selectedTab == MainTab.CHATS) 1f else 0.75f
-                                )
-                            )
-                        }
-                    )
-                    Tab(
-                        selected = uiState.selectedTab == MainTab.PUBLIC_CHAT,
-                        onClick = { onSelectTab(MainTab.PUBLIC_CHAT) },
-                        modifier = Modifier.testTag("tab_public_chat"),
-                        text = {
-                            Text(
-                                text = stringResource(id = R.string.tab_public_chat),
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontSize = 14.sp,
-                                    fontWeight = if (uiState.selectedTab == MainTab.PUBLIC_CHAT) {
-                                        FontWeight.Bold
-                                    } else {
-                                        FontWeight.Medium
-                                    }
-                                ),
-                                color = Color.White.copy(
-                                    alpha = if (uiState.selectedTab == MainTab.PUBLIC_CHAT) 1f else 0.75f
-                                )
-                            )
-                        }
-                    )
-                    Tab(
-                        selected = uiState.selectedTab == MainTab.FRIENDS,
-                        onClick = { onSelectTab(MainTab.FRIENDS) },
-                        modifier = Modifier.testTag("tab_friends"),
-                        text = {
-                            Text(
-                                text = stringResource(id = R.string.tab_friends),
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontSize = 14.sp,
-                                    fontWeight = if (uiState.selectedTab == MainTab.FRIENDS) {
-                                        FontWeight.Bold
-                                    } else {
-                                        FontWeight.Medium
-                                    }
-                                ),
-                                color = Color.White.copy(
-                                    alpha = if (uiState.selectedTab == MainTab.FRIENDS) 1f else 0.75f
-                                )
-                            )
-                        }
-                    )
+
+                    // Setting option directly next to Teman on frontpage top bar
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .padding(end = 8.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .clickable(onClick = onOpenSettings)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("top_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = stringResource(id = R.string.settings_title),
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(id = R.string.settings_title),
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp
+                            ),
+                            color = Color.White,
+                            maxLines = 1
+                        )
+                    }
                 }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(TellmeGlassHighlight)
+                )
             }
         }
 
@@ -356,7 +410,8 @@ fun HomeScreen(
                     isLoadingFriends = uiState.isLoadingFriends,
                     onOpenPublicChat = { onSelectTab(MainTab.PUBLIC_CHAT) },
                     onOpenFriendsTab = { onSelectTab(MainTab.FRIENDS) },
-                    onFriendClick = onOpenPrivateChat
+                    onFriendClick = onOpenPrivateChat,
+                    onInspectFriendProfile = onInspectFriendProfile
                 )
 
                 MainTab.PUBLIC_CHAT -> PublicChatTabContent(
@@ -368,19 +423,28 @@ fun HomeScreen(
                     onSendClick = onSendPublicClick,
                     onSendMediaAttachment = onSendPublicMediaAttachment,
                     onSendVoiceNote = onSendPublicVoiceNote,
+                    onSaveAttachment = onSaveAttachment,
+                    onForwardMessage = onForwardMessage,
+                    onDeleteMessage = onDeletePublicMessage,
                     onDismissError = onDismissPublicError
                 )
 
                 MainTab.FRIENDS -> FriendsTabContent(
                     currentUser = currentUser,
                     friends = uiState.friends,
+                    incomingRequests = uiState.incomingFriendRequests,
+                    blockedUsers = uiState.blockedUsers,
                     addFriendInput = uiState.addFriendInput,
                     isAddingFriend = uiState.isAddingFriend,
                     addFriendFeedback = uiState.addFriendFeedback,
                     addFriendIsError = uiState.addFriendIsError,
                     onInputChanged = onAddFriendInputChanged,
                     onAddFriendClick = onAddFriendClick,
-                    onFriendClick = onOpenPrivateChat
+                    onAcceptRequest = onAcceptFriendRequest,
+                    onDeclineRequest = onDeclineFriendRequest,
+                    onUnblockUser = onUnblockUser,
+                    onFriendClick = onOpenPrivateChat,
+                    onInspectFriendProfile = onInspectFriendProfile
                 )
             }
         }
@@ -393,16 +457,13 @@ private fun ChatsTabContent(
     isLoadingFriends: Boolean,
     onOpenPublicChat: () -> Unit,
     onOpenFriendsTab: () -> Unit,
-    onFriendClick: (TellmeUser) -> Unit
+    onFriendClick: (TellmeUser) -> Unit,
+    onInspectFriendProfile: (TellmeUser) -> Unit
 ) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(TellmeChatWallpaper.copy(alpha = 0.45f), Color.White)
-                )
-            )
+            .background(TellmeThemeColors.listBgBrush)
             .navigationBarsPadding()
             .testTag("chats_list"),
         contentPadding = PaddingValues(vertical = 8.dp)
@@ -410,12 +471,12 @@ private fun ChatsTabContent(
         item(key = "pinned_public_chat") {
             Surface(
                 shape = RoundedCornerShape(18.dp),
-                color = TellmeGlassCard,
+                color = TellmeThemeColors.glassCard,
                 shadowElevation = 2.dp,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 6.dp)
-                    .border(1.dp, TellmeGlassBorderGreen, RoundedCornerShape(18.dp))
+                    .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(18.dp))
                     .clip(RoundedCornerShape(18.dp))
                     .clickable(onClick = onOpenPublicChat)
             ) {
@@ -450,18 +511,18 @@ private fun ChatsTabContent(
                                 style = MaterialTheme.typography.titleMedium.copy(
                                     fontWeight = FontWeight.Bold
                                 ),
-                                color = TellmeTextPrimary
+                                color = TellmeThemeColors.textPrimary
                             )
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
-                                color = TellmeSoftMintBg
+                                color = TellmeThemeColors.softMint
                             ) {
                                 Text(
                                     text = "Grup Umum",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontWeight = FontWeight.SemiBold
                                     ),
-                                    color = TellmeDarkGreen,
+                                    color = TellmeThemeColors.accentDarkOrMint,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
                             }
@@ -470,7 +531,7 @@ private fun ChatsTabContent(
                         Text(
                             text = stringResource(id = R.string.public_room_subtitle),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = TellmeTextSecondary,
+                            color = TellmeThemeColors.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -500,7 +561,7 @@ private fun ChatsTabContent(
                             .padding(32.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        CircularProgressIndicator(color = TellmeDarkGreen)
+                        CircularProgressIndicator(color = TellmeThemeColors.accentDarkOrMint)
                     }
                 }
             }
@@ -515,14 +576,14 @@ private fun ChatsTabContent(
                     ) {
                         Surface(
                             shape = CircleShape,
-                            color = TellmeSoftMintBg,
+                            color = TellmeThemeColors.softMint,
                             modifier = Modifier.size(64.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Rounded.PersonAdd,
                                     contentDescription = null,
-                                    tint = TellmeDarkGreen,
+                                    tint = TellmeThemeColors.accentDarkOrMint,
                                     modifier = Modifier.size(30.dp)
                                 )
                             }
@@ -531,14 +592,14 @@ private fun ChatsTabContent(
                         Text(
                             text = stringResource(id = R.string.friends_empty_title),
                             style = MaterialTheme.typography.titleMedium,
-                            color = TellmeTextPrimary,
+                            color = TellmeThemeColors.textPrimary,
                             textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = stringResource(id = R.string.friends_empty_subtitle),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = TellmeTextSecondary,
+                            color = TellmeThemeColors.textSecondary,
                             textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(16.dp))
@@ -564,10 +625,11 @@ private fun ChatsTabContent(
                 items(items = friends, key = { it.uid }) { friend ->
                     FriendChatListRow(
                         friend = friend,
-                        onClick = { onFriendClick(friend) }
+                        onClick = { onFriendClick(friend) },
+                        onAvatarClick = { onInspectFriendProfile(friend) }
                     )
                     HorizontalDivider(
-                        color = TellmeDivider,
+                        color = TellmeThemeColors.divider,
                         modifier = Modifier.padding(start = 80.dp)
                     )
                 }
@@ -579,7 +641,8 @@ private fun ChatsTabContent(
 @Composable
 private fun FriendChatListRow(
     friend: TellmeUser,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onAvatarClick: () -> Unit
 ) {
     val friendOnline = friend.isVisibleOnline
     Row(
@@ -590,7 +653,13 @@ private fun FriendChatListRow(
             .testTag("friend_row_${friend.username}"),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(contentAlignment = Alignment.BottomEnd) {
+        Box(
+            contentAlignment = Alignment.BottomEnd,
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(onClick = onAvatarClick)
+                .testTag("friend_avatar_${friend.username}")
+        ) {
             TellmeUserAvatar(
                 photoUrl = friend.foto,
                 displayName = friend.username.ifBlank { friend.nama },
@@ -611,7 +680,7 @@ private fun FriendChatListRow(
                 style = MaterialTheme.typography.titleMedium.copy(
                     fontWeight = FontWeight.Bold
                 ),
-                color = TellmeTextPrimary,
+                color = TellmeThemeColors.textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -619,7 +688,7 @@ private fun FriendChatListRow(
             Text(
                 text = "${friend.nama.ifBlank { friend.username }} • ${if (friendOnline) "Online" else "Offline"}",
                 style = MaterialTheme.typography.bodyMedium,
-                color = if (friendOnline) TellmeTealGreen else TellmeTextSecondary,
+                color = if (friendOnline) TellmeTealGreen else TellmeThemeColors.textSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -643,13 +712,28 @@ private fun PublicChatTabContent(
     onSendClick: () -> Unit,
     onSendMediaAttachment: (Uri, AttachmentType) -> Unit,
     onSendVoiceNote: (File, Int) -> Unit,
+    onSaveAttachment: (String, ChatAttachment) -> Unit,
+    onForwardMessage: (ForwardPayload) -> Unit,
+    onDeleteMessage: (String) -> Unit,
     onDismissError: () -> Unit
 ) {
     val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
-    val lastId = uiState.publicMessages.lastOrNull()?.id
-    val count = uiState.publicMessages.size
+
+    val blockedUsernames = remember(uiState.blockedUsers) {
+        uiState.blockedUsers.map { it.username.lowercase() }.toSet()
+    }
+    val visibleMessages = remember(uiState.publicMessages, blockedUsernames) {
+        if (blockedUsernames.isEmpty()) {
+            uiState.publicMessages
+        } else {
+            uiState.publicMessages.filterNot { it.sender.lowercase() in blockedUsernames }
+        }
+    }
+
+    val lastId = visibleMessages.lastOrNull()?.id
+    val count = visibleMessages.size
 
     var isEmojiOpen by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
@@ -702,7 +786,7 @@ private fun PublicChatTabContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(TellmeChatWallpaper)
+            .background(TellmeThemeColors.canvasBg)
     ) {
         Box(
             modifier = Modifier
@@ -718,24 +802,24 @@ private fun PublicChatTabContent(
                     .align(Alignment.Center)
             ) {
                 when {
-                    uiState.isInitialPublicLoading && uiState.publicMessages.isEmpty() -> {
+                    uiState.isInitialPublicLoading && visibleMessages.isEmpty() -> {
                         Box(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center
                         ) {
-                            CircularProgressIndicator(color = TellmeDarkGreen)
+                            CircularProgressIndicator(color = TellmeThemeColors.accentDarkOrMint)
                         }
                     }
 
-                    uiState.publicMessages.isEmpty() -> {
+                    visibleMessages.isEmpty() -> {
                         Surface(
                             shape = RoundedCornerShape(22.dp),
-                            color = TellmeGlassCard,
+                            color = TellmeThemeColors.glassCard,
                             shadowElevation = 3.dp,
                             modifier = Modifier
                                 .align(Alignment.Center)
                                 .padding(horizontal = 32.dp)
-                                .border(1.dp, TellmeGlassBorderGreen, RoundedCornerShape(22.dp))
+                                .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
                         ) {
                             Column(
                                 modifier = Modifier.padding(22.dp),
@@ -744,13 +828,13 @@ private fun PublicChatTabContent(
                                 Text(
                                     text = stringResource(id = R.string.chat_empty_title),
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = TellmeTextPrimary
+                                    color = TellmeThemeColors.textPrimary
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = stringResource(id = R.string.chat_empty_subtitle),
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = TellmeTextSecondary,
+                                    color = TellmeThemeColors.textSecondary,
                                     textAlign = TextAlign.Center
                                 )
                             }
@@ -775,11 +859,11 @@ private fun PublicChatTabContent(
                                 ) {
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
-                                        color = TellmeGlassCard,
+                                        color = TellmeThemeColors.glassCard,
                                         shadowElevation = 1.dp,
                                         modifier = Modifier.border(
                                             1.dp,
-                                            TellmeGlassBorderGreen,
+                                            TellmeThemeColors.borderGreen,
                                             RoundedCornerShape(12.dp)
                                         )
                                     ) {
@@ -789,7 +873,7 @@ private fun PublicChatTabContent(
                                                 fontWeight = FontWeight.SemiBold,
                                                 letterSpacing = 0.4.sp
                                             ),
-                                            color = TellmeTextSecondary,
+                                            color = TellmeThemeColors.textSecondary,
                                             modifier = Modifier.padding(
                                                 horizontal = 12.dp,
                                                 vertical = 5.dp
@@ -800,7 +884,7 @@ private fun PublicChatTabContent(
                             }
 
                             items(
-                                items = uiState.publicMessages,
+                                items = visibleMessages,
                                 key = { it.id }
                             ) { msg ->
                                 val isMine = msg.sender.equals(currentUsername, ignoreCase = true)
@@ -812,7 +896,11 @@ private fun PublicChatTabContent(
                                     isMine = isMine,
                                     isPending = msg.isPending,
                                     showSenderName = true,
-                                    attachment = msg.attachment
+                                    attachment = msg.attachment,
+                                    canDelete = isMine,
+                                    onSaveAttachment = onSaveAttachment,
+                                    onForwardMessage = onForwardMessage,
+                                    onDeleteMessage = onDeleteMessage
                                 )
                             }
                         }
@@ -923,13 +1011,19 @@ private fun PublicChatTabContent(
 private fun FriendsTabContent(
     currentUser: TellmeUser,
     friends: List<TellmeUser>,
+    incomingRequests: List<FriendRequest>,
+    blockedUsers: List<TellmeUser>,
     addFriendInput: String,
     isAddingFriend: Boolean,
     addFriendFeedback: String?,
     addFriendIsError: Boolean,
     onInputChanged: (String) -> Unit,
     onAddFriendClick: () -> Unit,
-    onFriendClick: (TellmeUser) -> Unit
+    onAcceptRequest: (FriendRequest) -> Unit,
+    onDeclineRequest: (FriendRequest) -> Unit,
+    onUnblockUser: (TellmeUser) -> Unit,
+    onFriendClick: (TellmeUser) -> Unit,
+    onInspectFriendProfile: (TellmeUser) -> Unit
 ) {
     val context = LocalContext.current
     var copiedBanner by remember { mutableStateOf(false) }
@@ -937,11 +1031,7 @@ private fun FriendsTabContent(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(TellmeChatWallpaper.copy(alpha = 0.65f), Color.White)
-                )
-            )
+            .background(TellmeThemeColors.listBgBrush)
             .navigationBarsPadding(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -954,7 +1044,7 @@ private fun FriendsTabContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(22.dp))
-                    .background(TellmeGlossyHeaderBrush)
+                    .background(TellmeThemeColors.headerBrush)
                     .border(1.dp, TellmeGlassHighlight, RoundedCornerShape(22.dp))
             ) {
                 Row(
@@ -1017,11 +1107,11 @@ private fun FriendsTabContent(
         item(key = "add_friend_card") {
             Surface(
                 shape = RoundedCornerShape(22.dp),
-                color = TellmeGlassCard,
+                color = TellmeThemeColors.glassCard,
                 shadowElevation = 3.dp,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .border(1.dp, TellmeGlassBorderGreen, RoundedCornerShape(22.dp))
+                    .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
             ) {
                 Column(modifier = Modifier.padding(18.dp)) {
                     Text(
@@ -1029,7 +1119,7 @@ private fun FriendsTabContent(
                         style = MaterialTheme.typography.titleMedium.copy(
                             fontWeight = FontWeight.Bold
                         ),
-                        color = TellmeDarkGreen
+                        color = TellmeThemeColors.accentDarkOrMint
                     )
                     Spacer(modifier = Modifier.height(10.dp))
 
@@ -1047,8 +1137,8 @@ private fun FriendsTabContent(
                         ),
                         shape = RoundedCornerShape(14.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = TellmeDarkGreen,
-                            cursorColor = TellmeDarkGreen
+                            focusedBorderColor = TellmeThemeColors.accentDarkOrMint,
+                            cursorColor = TellmeThemeColors.accentDarkOrMint
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1083,7 +1173,7 @@ private fun FriendsTabContent(
                                         modifier = Modifier.size(20.dp)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Mencari…", color = Color.White)
+                                    Text("Mengirim Permintaan…", color = Color.White)
                                 }
                             } else {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1113,7 +1203,7 @@ private fun FriendsTabContent(
                             color = if (addFriendIsError) {
                                 TellmeErrorRed.copy(alpha = 0.1f)
                             } else {
-                                TellmeSoftMintBg
+                                TellmeThemeColors.softMint
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -1135,7 +1225,114 @@ private fun FriendsTabContent(
                                 Text(
                                     text = addFriendFeedback,
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = if (addFriendIsError) TellmeErrorRed else TellmeDarkGreen
+                                    color = if (addFriendIsError) {
+                                        TellmeErrorRed
+                                    } else {
+                                        TellmeThemeColors.accentDarkOrMint
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Incoming Friend Requests requiring Recipient Approval
+        if (incomingRequests.isNotEmpty()) {
+            item(key = "friend_requests_label") {
+                Text(
+                    text = "${stringResource(id = R.string.friend_requests_title)} (${incomingRequests.size})",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.5.sp
+                    ),
+                    color = TellmeSendGreen,
+                    modifier = Modifier.padding(top = 4.dp, start = 4.dp)
+                )
+            }
+
+            items(items = incomingRequests, key = { "req_${it.fromUid}" }) { req ->
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = TellmeThemeColors.glassCard,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, TellmeSendGreen.copy(alpha = 0.5f), RoundedCornerShape(18.dp))
+                        .testTag("friend_request_card_${req.fromUsername}")
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TellmeUserAvatar(
+                                photoUrl = req.fromFoto,
+                                displayName = req.fromUsername.ifBlank { req.fromNama },
+                                size = 44.dp
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = req.fromUsername,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = TellmeThemeColors.textPrimary
+                                )
+                                Text(
+                                    text = "${req.fromNama} • PIN: ${req.fromPin}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TellmeThemeColors.textSecondary
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { onDeclineRequest(req) },
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("decline_req_${req.fromUsername}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = null,
+                                    tint = TellmeErrorRed,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = stringResource(id = R.string.friend_request_decline),
+                                    color = TellmeErrorRed,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Button(
+                                onClick = { onAcceptRequest(req) },
+                                shape = RoundedCornerShape(20.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = TellmeSendGreen,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("accept_req_${req.fromUsername}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = stringResource(id = R.string.friend_request_accept),
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
                         }
@@ -1161,11 +1358,11 @@ private fun FriendsTabContent(
                 val friendOnline = friend.isVisibleOnline
                 Surface(
                     shape = RoundedCornerShape(18.dp),
-                    color = TellmeGlassCard,
+                    color = TellmeThemeColors.glassCard,
                     shadowElevation = 2.dp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, TellmeGlassBorderGreen, RoundedCornerShape(18.dp))
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(18.dp))
                         .clip(RoundedCornerShape(18.dp))
                         .clickable { onFriendClick(friend) }
                 ) {
@@ -1173,7 +1370,12 @@ private fun FriendsTabContent(
                         modifier = Modifier.padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(contentAlignment = Alignment.BottomEnd) {
+                        Box(
+                            contentAlignment = Alignment.BottomEnd,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { onInspectFriendProfile(friend) }
+                        ) {
                             TellmeUserAvatar(
                                 photoUrl = friend.foto,
                                 displayName = friend.username.ifBlank { friend.nama },
@@ -1196,25 +1398,86 @@ private fun FriendsTabContent(
                                 style = MaterialTheme.typography.titleMedium.copy(
                                     fontWeight = FontWeight.Bold
                                 ),
-                                color = TellmeTextPrimary
+                                color = TellmeThemeColors.textPrimary
                             )
                             Text(
                                 text = "${friend.nama} • PIN: ${friend.pin} • ${if (friendOnline) "Online" else "Offline"}",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (friendOnline) TellmeTealGreen else TellmeTextSecondary
+                                color = if (friendOnline) TellmeTealGreen else TellmeThemeColors.textSecondary
                             )
                         }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = TellmeSoftMintBg
+                            color = TellmeThemeColors.softMint
                         ) {
                             Text(
                                 text = "Chat",
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontWeight = FontWeight.Bold
                                 ),
-                                color = TellmeDarkGreen,
+                                color = TellmeThemeColors.accentDarkOrMint,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Blocked Users Management
+        if (blockedUsers.isNotEmpty()) {
+            item(key = "blocked_users_label") {
+                Text(
+                    text = "${stringResource(id = R.string.blocked_users_title)} (${blockedUsers.size})",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.5.sp
+                    ),
+                    color = TellmeErrorRed,
+                    modifier = Modifier.padding(top = 6.dp, start = 4.dp)
+                )
+            }
+
+            items(items = blockedUsers, key = { "blocked_${it.uid}" }) { blocked ->
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = TellmeThemeColors.glassCard,
+                    shadowElevation = 1.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, TellmeErrorRed.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Block,
+                            contentDescription = null,
+                            tint = TellmeErrorRed,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = blocked.username.ifBlank { blocked.nama },
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = TellmeThemeColors.textPrimary
+                            )
+                            Text(
+                                text = "Diblokir",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TellmeErrorRed
+                            )
+                        }
+                        TextButton(
+                            onClick = { onUnblockUser(blocked) },
+                            modifier = Modifier.testTag("unblock_${blocked.username}")
+                        ) {
+                            Text(
+                                text = stringResource(id = R.string.unblock_user_action),
+                                color = TellmeSendGreen,
+                                fontWeight = FontWeight.Bold
                             )
                         }
                     }

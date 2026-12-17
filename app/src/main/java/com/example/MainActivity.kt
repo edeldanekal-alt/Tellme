@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -47,18 +48,23 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aistudio.tellme.kqmtxz.R
 import com.example.auth.GoogleAuthHelper
+import com.example.data.AppThemeMode
 import com.example.ui.ChatViewModel
+import com.example.ui.components.ForwardMessageDialog
+import com.example.ui.components.FriendProfilePhotoDialog
 import com.example.ui.screens.CreateProfileScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LoginScreen
 import com.example.ui.screens.MyProfileScreen
 import com.example.ui.screens.PrivateChatScreen
 import com.example.ui.screens.ProfileCreatedScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SplashScreen
+import com.example.ui.screens.VoiceCallScreen
 import com.example.ui.theme.TellmeDarkGreen
 import com.example.ui.theme.TellmeSendGreen
-import com.example.ui.theme.TellmeTextSecondary
 import com.example.ui.theme.TellmeTheme
+import com.example.ui.theme.TellmeThemeColors
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -75,17 +81,37 @@ class MainActivity : ComponentActivity() {
         )
 
         setContent {
-            TellmeTheme {
+            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+            val isDarkMode = uiState.themeMode == AppThemeMode.DARK
+
+            TellmeTheme(darkTheme = isDarkMode) {
                 val context = LocalContext.current
                 val view = LocalView.current
                 val scope = rememberCoroutineScope()
-                val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
                 var firebaseUser by remember { mutableStateOf(Firebase.auth.currentUser) }
 
                 val notifPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
                 ) { _ -> }
+
+                val voipAcceptMicLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    if (granted) {
+                        viewModel.acceptIncomingCall()
+                    } else {
+                        viewModel.declineIncomingCall()
+                    }
+                }
+
+                LaunchedEffect(uiState.toastFeedback) {
+                    val msg = uiState.toastFeedback
+                    if (!msg.isNullOrBlank()) {
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        viewModel.clearToastFeedback()
+                    }
+                }
 
                 DisposableEffect(Unit) {
                     val listener = FirebaseAuth.AuthStateListener { auth ->
@@ -128,6 +154,8 @@ class MainActivity : ComponentActivity() {
                     uiState.profileLoadError != null -> "profile_error"
                     uiState.currentUser == null -> "create_profile"
                     uiState.showProfileCreatedBanner -> "profile_created"
+                    uiState.activeCall != null -> "voice_call"
+                    uiState.showSettings -> "settings"
                     uiState.showMyProfile -> "my_profile"
                     uiState.activePrivateFriend != null -> "private_chat"
                     else -> "home"
@@ -138,7 +166,7 @@ class MainActivity : ComponentActivity() {
                     if (window != null) {
                         val controller = WindowCompat.getInsetsController(window, view)
                         controller.isAppearanceLightStatusBars =
-                            (screenKey == "splash" || screenKey == "loading_profile" || screenKey == "profile_error")
+                            !isDarkMode && (screenKey == "splash" || screenKey == "loading_profile" || screenKey == "profile_error")
                     }
                 }
 
@@ -161,7 +189,7 @@ class MainActivity : ComponentActivity() {
                             "loading_profile" -> Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(androidx.compose.ui.graphics.Color.White),
+                                    .background(TellmeThemeColors.surfaceScreenBg),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -170,7 +198,7 @@ class MainActivity : ComponentActivity() {
                                     Text(
                                         text = stringResource(id = R.string.login_checking_profile),
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = TellmeTextSecondary
+                                        color = TellmeThemeColors.textSecondary
                                     )
                                 }
                             }
@@ -178,7 +206,7 @@ class MainActivity : ComponentActivity() {
                             "profile_error" -> Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(androidx.compose.ui.graphics.Color.White)
+                                    .background(TellmeThemeColors.surfaceScreenBg)
                                     .padding(24.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -189,7 +217,7 @@ class MainActivity : ComponentActivity() {
                                     Text(
                                         text = uiState.profileLoadError ?: "Gagal memuat profil",
                                         style = MaterialTheme.typography.bodyLarge,
-                                        color = TellmeTextSecondary,
+                                        color = TellmeThemeColors.textSecondary,
                                         textAlign = TextAlign.Center
                                     )
                                     Spacer(modifier = Modifier.height(16.dp))
@@ -241,19 +269,55 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
 
+                            "voice_call" -> {
+                                val call = uiState.activeCall
+                                val me = uiState.currentUser
+                                if (call != null && me != null) {
+                                    VoiceCallScreen(
+                                        session = call,
+                                        myUid = me.uid,
+                                        isMuted = uiState.isCallMuted,
+                                        isSpeakerOn = uiState.isCallSpeakerOn,
+                                        onAcceptCall = {
+                                            val micGranted = ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.RECORD_AUDIO
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (micGranted) {
+                                                viewModel.acceptIncomingCall()
+                                            } else {
+                                                voipAcceptMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            }
+                                        },
+                                        onDeclineCall = viewModel::declineIncomingCall,
+                                        onEndCall = viewModel::endActiveCall,
+                                        onToggleMute = viewModel::toggleCallMute,
+                                        onToggleSpeaker = viewModel::toggleCallSpeaker
+                                    )
+                                }
+                            }
+
+                            "settings" -> SettingsScreen(
+                                selectedRingtone = uiState.selectedRingtone,
+                                themeMode = uiState.themeMode,
+                                onSelectRingtone = viewModel::selectRingtone,
+                                onSelectThemeMode = viewModel::selectThemeMode,
+                                onBackClick = viewModel::closeSettings
+                            )
+
                             "my_profile" -> {
                                 val profile = uiState.currentUser
                                 if (profile != null) {
                                     MyProfileScreen(
                                         user = profile,
-                                        isRegeneratingPin = uiState.isRegeneratingPin,
+                                        isUpdatingName = uiState.isUpdatingName,
                                         isUpdatingPhoto = uiState.isUpdatingPhoto,
                                         isUpdatingStealth = uiState.isUpdatingStealth,
                                         actionMessage = uiState.profileActionMessage,
                                         onBackClick = viewModel::closeMyProfile,
+                                        onUpdateName = viewModel::updateProfileName,
                                         onChangePhoto = viewModel::updateProfilePhoto,
                                         onToggleStealth = viewModel::toggleStealthMode,
-                                        onRegeneratePin = viewModel::regeneratePin,
                                         onLogoutClick = {
                                             scope.launch {
                                                 viewModel.markOfflineBeforeSignOut()
@@ -290,6 +354,12 @@ class MainActivity : ComponentActivity() {
                                         onSendClick = { viewModel.sendPrivateMessage() },
                                         onSendMediaAttachment = viewModel::sendPrivateMediaAttachment,
                                         onSendVoiceNote = viewModel::sendPrivateVoiceNote,
+                                        onSaveAttachment = viewModel::saveAttachmentToDevice,
+                                        onForwardMessage = viewModel::openForwardPicker,
+                                        onDeleteMessage = viewModel::deletePrivateMessage,
+                                        onInspectFriendProfile = viewModel::inspectFriendProfile,
+                                        onStartVoiceCall = viewModel::startVoiceCall,
+                                        onBlockFriend = viewModel::blockUser,
                                         onDismissError = viewModel::clearPrivateChatError
                                     )
                                 }
@@ -299,16 +369,49 @@ class MainActivity : ComponentActivity() {
                                 uiState = uiState,
                                 onSelectTab = viewModel::selectTab,
                                 onOpenMyProfile = viewModel::openMyProfile,
+                                onOpenSettings = viewModel::openSettings,
                                 onOpenPrivateChat = viewModel::openPrivateChat,
+                                onInspectFriendProfile = viewModel::inspectFriendProfile,
                                 onAddFriendInputChanged = viewModel::onAddFriendInputChanged,
                                 onAddFriendClick = viewModel::addFriend,
+                                onAcceptFriendRequest = viewModel::acceptFriendRequest,
+                                onDeclineFriendRequest = viewModel::declineFriendRequest,
+                                onUnblockUser = viewModel::unblockUser,
                                 onPublicMessageInputChanged = viewModel::onPublicMessageInputChanged,
                                 onAppendPublicEmoji = viewModel::appendEmojiToPublicInput,
                                 onBackspacePublicEmoji = viewModel::backspacePublicInput,
                                 onSendPublicClick = { viewModel.sendPublicMessage() },
                                 onSendPublicMediaAttachment = viewModel::sendPublicMediaAttachment,
                                 onSendPublicVoiceNote = viewModel::sendPublicVoiceNote,
+                                onSaveAttachment = viewModel::saveAttachmentToDevice,
+                                onForwardMessage = viewModel::openForwardPicker,
+                                onDeletePublicMessage = viewModel::deletePublicMessage,
                                 onDismissPublicError = viewModel::clearPublicChatError
+                            )
+                        }
+
+                        // Friend Full Photo + PIN Dialog
+                        val inspected = uiState.inspectedFriendProfile
+                        if (inspected != null) {
+                            FriendProfilePhotoDialog(
+                                friend = inspected,
+                                onDismiss = viewModel::dismissInspectedFriendProfile,
+                                onBlockUser = viewModel::blockUser,
+                                onOpenChat = if (uiState.activePrivateFriend?.uid != inspected.uid) {
+                                    viewModel::openPrivateChat
+                                } else {
+                                    null
+                                }
+                            )
+                        }
+
+                        // Forward Target Picker Dialog
+                        if (uiState.pendingForwardPayload != null) {
+                            ForwardMessageDialog(
+                                friends = uiState.friends,
+                                onDismiss = viewModel::dismissForwardPicker,
+                                onForwardToPublic = viewModel::forwardToPublic,
+                                onForwardToFriend = viewModel::forwardToFriend
                             )
                         }
                     }

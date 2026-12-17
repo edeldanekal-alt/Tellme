@@ -22,6 +22,46 @@ data class TellmeUser(
         get() = isOnline && !stealthMode
 }
 
+data class FriendRequest(
+    val fromUid: String,
+    val fromUsername: String,
+    val fromNama: String,
+    val fromFoto: String,
+    val fromPin: String,
+    val createdAt: Long = 0L
+)
+
+enum class VoipCallStatus {
+    NONE,
+    RINGING,
+    CONNECTED,
+    DECLINED,
+    ENDED;
+
+    companion object {
+        fun fromWire(value: String?): VoipCallStatus {
+            return entries.firstOrNull { it.name.equals(value?.trim(), ignoreCase = true) } ?: NONE
+        }
+    }
+}
+
+data class VoipCallSession(
+    val callId: String = "",
+    val roomId: String = "",
+    val callerUid: String = "",
+    val callerName: String = "",
+    val callerFoto: String = "",
+    val calleeUid: String = "",
+    val calleeName: String = "",
+    val calleeFoto: String = "",
+    val status: VoipCallStatus = VoipCallStatus.NONE,
+    val createdAt: Long = 0L
+) {
+    fun peerUid(myUid: String): String = if (myUid == callerUid) calleeUid else callerUid
+    fun peerName(myUid: String): String = if (myUid == callerUid) calleeName else callerName
+    fun peerFoto(myUid: String): String = if (myUid == callerUid) calleeFoto else callerFoto
+}
+
 data class PrivateMessage(
     val id: String,
     val senderUid: String,

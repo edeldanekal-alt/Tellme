@@ -32,3 +32,8 @@ data class ChatMessage(
     val isPending: Boolean = false,
     val attachment: ChatAttachment? = null
 )
+
+data class ForwardPayload(
+    val text: String,
+    val attachment: ChatAttachment? = null
+)

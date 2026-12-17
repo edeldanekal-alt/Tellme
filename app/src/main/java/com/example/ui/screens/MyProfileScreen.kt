@@ -33,10 +33,12 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -45,10 +47,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,7 +61,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -70,36 +73,31 @@ import com.aistudio.tellme.kqmtxz.R
 import com.example.data.TellmeUser
 import com.example.ui.components.TellmeUserAvatar
 import com.example.ui.components.copyPinToClipboard
-import com.example.ui.theme.TellmeChatWallpaper
-import com.example.ui.theme.TellmeDarkGreen
-import com.example.ui.theme.TellmeDivider
+import com.example.ui.components.sharePinIntent
 import com.example.ui.theme.TellmeErrorRed
-import com.example.ui.theme.TellmeGlassBorderGreen
-import com.example.ui.theme.TellmeGlassCard
 import com.example.ui.theme.TellmeGlassHighlight
-import com.example.ui.theme.TellmeGlossyHeaderBrush
 import com.example.ui.theme.TellmeSendGreen
-import com.example.ui.theme.TellmeSoftMintBg
 import com.example.ui.theme.TellmeTealGreen
-import com.example.ui.theme.TellmeTextPrimary
-import com.example.ui.theme.TellmeTextSecondary
+import com.example.ui.theme.TellmeThemeColors
 
 @Composable
 fun MyProfileScreen(
     user: TellmeUser,
-    isRegeneratingPin: Boolean,
+    isUpdatingName: Boolean,
     isUpdatingPhoto: Boolean,
     isUpdatingStealth: Boolean,
     actionMessage: String?,
     onBackClick: () -> Unit,
+    onUpdateName: (String) -> Unit,
     onChangePhoto: (Uri) -> Unit,
     onToggleStealth: (Boolean) -> Unit,
-    onRegeneratePin: () -> Unit,
     onLogoutClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var localCopied by remember { mutableStateOf(false) }
+    var showEditNameDialog by remember { mutableStateOf(false) }
+    var editedName by remember(user.nama) { mutableStateOf(user.nama) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -120,11 +118,7 @@ fun MyProfileScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(TellmeChatWallpaper, Color.White)
-                )
-            )
+            .background(TellmeThemeColors.listBgBrush)
             .navigationBarsPadding()
     ) {
         Surface(
@@ -132,7 +126,7 @@ fun MyProfileScreen(
             shadowElevation = 4.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .background(TellmeGlossyHeaderBrush)
+                .background(TellmeThemeColors.headerBrush)
         ) {
             Row(
                 modifier = Modifier
@@ -218,9 +212,9 @@ fun MyProfileScreen(
                 Surface(
                     onClick = { if (!isUpdatingPhoto) openPhotoPicker() },
                     shape = RoundedCornerShape(16.dp),
-                    color = TellmeSoftMintBg,
+                    color = TellmeThemeColors.softMint,
                     modifier = Modifier
-                        .border(1.dp, TellmeGlassBorderGreen, RoundedCornerShape(16.dp))
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(16.dp))
                         .testTag("change_profile_photo_button")
                 ) {
                     Text(
@@ -232,21 +226,41 @@ fun MyProfileScreen(
                         style = MaterialTheme.typography.labelMedium.copy(
                             fontWeight = FontWeight.SemiBold
                         ),
-                        color = TellmeDarkGreen,
+                        color = TellmeThemeColors.accentDarkOrMint,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
                     )
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                Text(
-                    text = user.nama.ifBlank { user.username },
-                    style = MaterialTheme.typography.titleLarge.copy(
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = TellmeTextPrimary
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = user.nama.ifBlank { user.username },
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = TellmeThemeColors.textPrimary
+                    )
+                    IconButton(
+                        onClick = {
+                            editedName = user.nama
+                            showEditNameDialog = true
+                        },
+                        enabled = !isUpdatingName,
+                        modifier = Modifier.testTag("edit_profile_name_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = stringResource(id = R.string.my_profile_edit_name),
+                            tint = TellmeTealGreen,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
                 Text(
                     text = "@${user.username}",
                     style = MaterialTheme.typography.bodyMedium,
@@ -256,14 +270,14 @@ fun MyProfileScreen(
 
                 Spacer(modifier = Modifier.height(20.dp))
 
-                // Stealth Mode (Yahoo Messenger style) Glass Card
+                // Stealth Mode Glass Card
                 Surface(
                     shape = RoundedCornerShape(22.dp),
-                    color = TellmeGlassCard,
+                    color = TellmeThemeColors.glassCard,
                     shadowElevation = 3.dp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, TellmeGlassBorderGreen, RoundedCornerShape(22.dp))
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
@@ -271,14 +285,18 @@ fun MyProfileScreen(
                     ) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = if (user.stealthMode) Color(0xFFFEF3C7) else TellmeSoftMintBg,
+                            color = if (user.stealthMode) Color(0xFFFEF3C7) else TellmeThemeColors.softMint,
                             modifier = Modifier.size(42.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Rounded.VisibilityOff,
                                     contentDescription = null,
-                                    tint = if (user.stealthMode) Color(0xFFD97706) else TellmeDarkGreen,
+                                    tint = if (user.stealthMode) {
+                                        Color(0xFFD97706)
+                                    } else {
+                                        TellmeThemeColors.accentDarkOrMint
+                                    },
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
@@ -291,13 +309,13 @@ fun MyProfileScreen(
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp
                                 ),
-                                color = TellmeTextPrimary
+                                color = TellmeThemeColors.textPrimary
                             )
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
                                 text = stringResource(id = R.string.stealth_mode_desc),
                                 style = MaterialTheme.typography.labelMedium,
-                                color = TellmeTextSecondary
+                                color = TellmeThemeColors.textSecondary
                             )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
@@ -316,23 +334,43 @@ fun MyProfileScreen(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                // Profile Details Glass Card
+                // Profile Details Glass Card (Editable Nama + Username + Email)
                 Surface(
                     shape = RoundedCornerShape(22.dp),
-                    color = TellmeGlassCard,
+                    color = TellmeThemeColors.glassCard,
                     shadowElevation = 3.dp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, TellmeGlassBorderGreen, RoundedCornerShape(22.dp))
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
                 ) {
                     Column(modifier = Modifier.padding(18.dp)) {
-                        ProfileInfoRow(
-                            icon = Icons.Rounded.Person,
-                            label = stringResource(id = R.string.my_profile_label_name),
-                            value = user.nama.ifBlank { "-" }
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                ProfileInfoRow(
+                                    icon = Icons.Rounded.Person,
+                                    label = stringResource(id = R.string.my_profile_label_name),
+                                    value = user.nama.ifBlank { "-" }
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    editedName = user.nama
+                                    showEditNameDialog = true
+                                },
+                                enabled = !isUpdatingName
+                            ) {
+                                Text(
+                                    text = "Ubah",
+                                    color = TellmeSendGreen,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                         HorizontalDivider(
-                            color = TellmeDivider,
+                            color = TellmeThemeColors.divider,
                             modifier = Modifier.padding(vertical = 12.dp)
                         )
                         ProfileInfoRow(
@@ -341,7 +379,7 @@ fun MyProfileScreen(
                             value = user.username
                         )
                         HorizontalDivider(
-                            color = TellmeDivider,
+                            color = TellmeThemeColors.divider,
                             modifier = Modifier.padding(vertical = 12.dp)
                         )
                         ProfileInfoRow(
@@ -354,36 +392,36 @@ fun MyProfileScreen(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                // PIN Card with Copy & Regenerate
+                // One-Time Permanent PIN Card (Copy & Share only — no regenerate button)
                 Surface(
                     shape = RoundedCornerShape(22.dp),
-                    color = TellmeGlassCard,
+                    color = TellmeThemeColors.glassCard,
                     shadowElevation = 3.dp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, TellmeGlassBorderGreen, RoundedCornerShape(22.dp))
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
                 ) {
                     Column(
                         modifier = Modifier.padding(20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = stringResource(id = R.string.my_profile_label_pin),
+                            text = "${stringResource(id = R.string.my_profile_label_pin)} (Permanen)",
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.sp
+                                letterSpacing = 0.8.sp
                             ),
-                            color = TellmeTextSecondary
+                            color = TellmeThemeColors.textSecondary
                         )
 
                         Spacer(modifier = Modifier.height(10.dp))
 
                         Surface(
                             shape = RoundedCornerShape(14.dp),
-                            color = TellmeSoftMintBg,
+                            color = TellmeThemeColors.softMint,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .border(1.dp, TellmeGlassBorderGreen, RoundedCornerShape(14.dp))
+                                .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(14.dp))
                         ) {
                             Box(
                                 contentAlignment = Alignment.Center,
@@ -396,7 +434,7 @@ fun MyProfileScreen(
                                         fontWeight = FontWeight.ExtraBold,
                                         letterSpacing = 5.sp
                                     ),
-                                    color = TellmeDarkGreen,
+                                    color = TellmeThemeColors.accentDarkOrMint,
                                     modifier = Modifier.testTag("my_profile_pin_text")
                                 )
                             }
@@ -440,54 +478,44 @@ fun MyProfileScreen(
                                 Icon(
                                     imageVector = Icons.Rounded.ContentCopy,
                                     contentDescription = null,
-                                    tint = TellmeDarkGreen,
+                                    tint = TellmeThemeColors.accentDarkOrMint,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = "Salin",
-                                    color = TellmeDarkGreen,
+                                    color = TellmeThemeColors.accentDarkOrMint,
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
 
                             Button(
                                 onClick = {
-                                    localCopied = false
-                                    onRegeneratePin()
+                                    sharePinIntent(context, user.username, user.pin)
                                 },
-                                enabled = !isRegeneratingPin,
                                 shape = RoundedCornerShape(24.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = TellmeSendGreen,
                                     contentColor = Color.White
                                 ),
                                 modifier = Modifier
-                                    .weight(1.3f)
+                                    .weight(1f)
                                     .heightIn(min = 48.dp)
                                     .border(1.dp, TellmeGlassHighlight, RoundedCornerShape(24.dp))
-                                    .testTag("regenerate_pin_button")
+                                    .testTag("my_profile_share_pin_button")
                             ) {
-                                if (isRegeneratingPin) {
-                                    CircularProgressIndicator(
-                                        color = Color.White,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Refresh,
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = stringResource(id = R.string.my_profile_regenerate_pin),
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1
-                                    )
-                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.Share,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Bagikan",
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
@@ -525,6 +553,44 @@ fun MyProfileScreen(
             }
         }
     }
+
+    if (showEditNameDialog) {
+        AlertDialog(
+            onDismissRequest = { showEditNameDialog = false },
+            title = { Text(stringResource(id = R.string.my_profile_edit_name)) },
+            text = {
+                OutlinedTextField(
+                    value = editedName,
+                    onValueChange = { editedName = it },
+                    label = { Text(stringResource(id = R.string.my_profile_label_name)) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("edit_name_input")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleaned = editedName.trim()
+                        if (cleaned.isNotEmpty()) {
+                            showEditNameDialog = false
+                            onUpdateName(cleaned)
+                        }
+                    },
+                    enabled = editedName.trim().isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = TellmeSendGreen)
+                ) {
+                    Text("Simpan", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditNameDialog = false }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -536,14 +602,14 @@ private fun ProfileInfoRow(
     Row(verticalAlignment = Alignment.CenterVertically) {
         Surface(
             shape = RoundedCornerShape(10.dp),
-            color = TellmeSoftMintBg,
+            color = TellmeThemeColors.softMint,
             modifier = Modifier.size(38.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
-                    tint = TellmeDarkGreen,
+                    tint = TellmeThemeColors.accentDarkOrMint,
                     modifier = Modifier.size(20.dp)
                 )
             }
@@ -553,14 +619,14 @@ private fun ProfileInfoRow(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = TellmeTextSecondary
+                color = TellmeThemeColors.textSecondary
             )
             Text(
                 text = value,
                 style = MaterialTheme.typography.bodyLarge.copy(
                     fontWeight = FontWeight.Medium
                 ),
-                color = TellmeTextPrimary
+                color = TellmeThemeColors.textPrimary
             )
         }
     }

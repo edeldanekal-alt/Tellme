@@ -1,13 +1,19 @@
 package com.example
 
+import com.example.data.AppThemeMode
 import com.example.data.AttachmentType
 import com.example.data.FirebasePushIdDecoder
 import com.example.data.MediaAttachmentHelper
 import com.example.data.PinGenerator
+import com.example.data.TellmeCrypto
 import com.example.data.TellmeRepository
+import com.example.data.TellmeRingtone
 import com.example.data.TellmeUser
+import com.example.data.VoipCallStatus
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -93,5 +99,52 @@ class TellmeParserTest {
         assertEquals("1 KB", MediaAttachmentHelper.formatFileSize(512L))
         assertEquals("2 KB", MediaAttachmentHelper.formatFileSize(2048L))
         assertEquals("1.5 MB", MediaAttachmentHelper.formatFileSize(1_572_864L))
+    }
+
+    @Test
+    fun `tellmeCrypto encrypts and decrypts text with domain separation`() {
+        val scopeA = TellmeCrypto.privateRoomScope("uidA_uidB")
+        val scopeB = TellmeCrypto.privateRoomScope("uidA_uidC")
+        val secret = "Pesan rahasia Tellme 123!"
+
+        val cipher = TellmeCrypto.encryptText(secret, scopeA)
+        assertTrue(TellmeCrypto.isEncrypted(cipher))
+        assertNotEquals(secret, cipher)
+
+        val decrypted = TellmeCrypto.decryptText(cipher, scopeA)
+        assertEquals(secret, decrypted)
+
+        // Wrong scope cannot decrypt original plaintext
+        val wrongScope = TellmeCrypto.decryptText(cipher, scopeB)
+        assertNotEquals(secret, wrongScope)
+    }
+
+    @Test
+    fun `tellmeCrypto encrypts and decrypts voip bytes accurately`() {
+        val scope = TellmeCrypto.voipCallScope("call_123", "uidA_uidB")
+        val payload = byteArrayOf(10, 20, -45, 127, -128, 0, 55)
+
+        val encrypted = TellmeCrypto.encryptBytes(payload, scope)
+        val decrypted = TellmeCrypto.decryptBytes(encrypted, scope)
+        assertNotNull(decrypted)
+        assertArrayEquals(payload, decrypted)
+    }
+
+    @Test
+    fun `hashPinIndex produces deterministic SHA-256 hex digest`() {
+        val hash1 = TellmeCrypto.hashPinIndex("a7k9p2")
+        val hash2 = TellmeCrypto.hashPinIndex("A7K9P2")
+        assertEquals(64, hash1.length)
+        assertEquals(hash1, hash2)
+    }
+
+    @Test
+    fun `ringtone theme and voip status enums parse wire ids cleanly`() {
+        assertEquals(TellmeRingtone.CRYSTAL, TellmeRingtone.fromId("crystal"))
+        assertEquals(TellmeRingtone.CHIME, TellmeRingtone.fromId("nonexistent"))
+        assertEquals(AppThemeMode.DARK, AppThemeMode.fromId("dark"))
+        assertEquals(AppThemeMode.DEFAULT, AppThemeMode.fromId(null))
+        assertEquals(VoipCallStatus.CONNECTED, VoipCallStatus.fromWire("connected"))
+        assertEquals(VoipCallStatus.NONE, VoipCallStatus.fromWire("invalid"))
     }
 }
