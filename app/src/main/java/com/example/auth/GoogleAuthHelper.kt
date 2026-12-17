@@ -9,7 +9,6 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
-import com.aistudio.tellme.kqmtxz.R
 import com.example.data.awaitResult
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
@@ -35,14 +34,23 @@ tailrec fun Context?.findActivity(): Activity? = when (this) {
 
 object GoogleAuthHelper {
 
+    @Suppress("DiscouragedApi")
+    private fun resolveWebClientId(context: Context): String? {
+        val resId = context.resources.getIdentifier(
+            "default_web_client_id",
+            "string",
+            context.packageName
+        )
+        if (resId == 0) return null
+        return runCatching { context.getString(resId) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+    }
+
     suspend fun attemptAutoSignIn(context: Context): FirebaseUser? {
         Firebase.auth.currentUser?.let { return it }
         val activity = context.findActivity() ?: return null
-        val clientId = try {
-            context.getString(R.string.default_web_client_id)
-        } catch (_: Exception) {
-            return null
-        }
+        val clientId = resolveWebClientId(context) ?: return null
 
         val credentialManager = CredentialManager.create(context)
         val googleIdOption = GetGoogleIdOption.Builder()
@@ -84,10 +92,9 @@ object GoogleAuthHelper {
             onError("Tidak dapat membuka Google Sign-In tanpa Activity")
             return
         }
-        val clientId = try {
-            context.getString(R.string.default_web_client_id)
-        } catch (_: Exception) {
-            onError("Konfigurasi Google Sign-In belum tersedia")
+        val clientId = resolveWebClientId(context)
+        if (clientId == null) {
+            onError("Konfigurasi Google Sign-In (default_web_client_id) belum tersedia")
             return
         }
 
