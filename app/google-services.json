@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "859220545507",
+    "firebase_url": "https://tellme-a51e3-default-rtdb.asia-southeast1.firebasedatabase.app",
+    "project_id": "tellme-a51e3",
+    "storage_bucket": "tellme-a51e3.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:859220545507:android:404b1c1fb4485a28891ad6",
+        "android_client_info": {
+          "package_name": "com.nightsky.tellme"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCzpNrkydmpeQq9_eTkktNVArdKHDCaUBA"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
