@@ -10,10 +10,15 @@ workflows:
           chmod +x gradlew
       - name: Generate Debug Keystore
         script: |
-          keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          echo "=== SHA-1 BUAT FIREBASE ==="
+          keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android | grep SHA1
           ls -lh debug.keystore
       - name: Build Debug APK
         script: |
           ./gradlew :app:assembleDebug --stacktrace
     artifacts:
       - app/build/outputs/apk/debug/*.apk
+      - debug.keystore
