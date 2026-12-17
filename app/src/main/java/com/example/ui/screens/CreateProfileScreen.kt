@@ -55,7 +55,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.R
+import com.aistudio.tellme.kqmtxz.R
 import com.example.ui.components.TellmeUserAvatar
 import com.example.ui.theme.TellmeChatWallpaper
 import com.example.ui.theme.TellmeDarkGreen

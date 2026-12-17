@@ -85,7 +85,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.SubcomposeAsyncImage
-import com.example.R
+import com.aistudio.tellme.kqmtxz.R
 import com.example.data.AttachmentType
 import com.example.data.ChatAttachment
 import com.example.data.MediaAttachmentHelper

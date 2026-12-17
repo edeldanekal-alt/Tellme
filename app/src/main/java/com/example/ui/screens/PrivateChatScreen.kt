@@ -64,7 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.example.R
+import com.aistudio.tellme.kqmtxz.R
 import com.example.data.AttachmentType
 import com.example.data.PrivateMessage
 import com.example.data.TellmeUser

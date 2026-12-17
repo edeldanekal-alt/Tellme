@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.aistudio.tellme.kqmtxz.R
 import com.example.auth.GoogleAuthHelper
 import com.example.ui.ChatViewModel
 import com.example.ui.screens.CreateProfileScreen

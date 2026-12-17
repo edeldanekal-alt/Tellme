@@ -12,7 +12,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
-import com.example.R
+import com.aistudio.tellme.kqmtxz.R
 
 object TellmeNotificationHelper {
     private const val CHANNEL_ID = "tellme_messages_channel"

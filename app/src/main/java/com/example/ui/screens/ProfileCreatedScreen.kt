@@ -47,7 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.R
+import com.aistudio.tellme.kqmtxz.R
 import com.example.data.TellmeUser
 import com.example.ui.components.copyPinToClipboard
 import com.example.ui.components.sharePinIntent
