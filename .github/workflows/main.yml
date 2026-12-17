@@ -26,22 +26,45 @@ jobs:
 
       - name: Prepare debug keystore, permissions, and SDK licenses
         run: |
-          if [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
-          elif [ ! -f debug.keystore ]; then
+          if [ -s debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore || rm -f debug.keystore
+          fi
+          if [ ! -s debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
           chmod +x gradlew
+
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          if [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/cmdline-tools" ]; then
-            SDK_MANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
-            if [ -n "$SDK_MANAGER" ]; then
-              yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
+          if [ -n "$SDK_ROOT" ]; then
+            sudo mkdir -p "$SDK_ROOT/licenses" 2>/dev/null || mkdir -p "$SDK_ROOT/licenses"
+            sudo chmod -R a+rwX "$SDK_ROOT" 2>/dev/null || chmod -R a+rwX "$SDK_ROOT" || true
+            printf "24333f8a63b6825ea9c5514f83c2829b004d1fee\nd56f5187479451eabf01fb78af6dfcb131a6481e\n8933bad161af4178b1185d1a37fbf41ea5269c55\n" > "$SDK_ROOT/licenses/android-sdk-license"
+            printf "84831b9409646a918e30573bab4c9c91346d8abd\n" > "$SDK_ROOT/licenses/android-sdk-preview-license"
+            if [ -d "$SDK_ROOT/cmdline-tools" ]; then
+              SDK_MANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
+              if [ -n "$SDK_MANAGER" ]; then
+                yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
+              fi
             fi
           fi
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          if ! ./gradlew :app:assembleDebug \
+            --no-daemon \
+            --no-configuration-cache \
+            --max-workers=2 \
+            -Dorg.gradle.jvmargs="-Xmx2560m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
+            --stacktrace 2>&1 | tee gradle-build.log; then
+            {
+              echo "### Gradle Build Error (last 80 lines)"
+              echo '```text'
+              tail -n 80 gradle-build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
