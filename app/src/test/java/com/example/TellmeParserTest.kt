@@ -2,14 +2,18 @@ package com.example
 
 import com.example.data.AppThemeMode
 import com.example.data.AttachmentType
+import com.example.data.CallLogDirection
 import com.example.data.FirebasePushIdDecoder
 import com.example.data.MediaAttachmentHelper
+import com.example.data.MessageDeliveryState
 import com.example.data.PinGenerator
 import com.example.data.TellmeCrypto
 import com.example.data.TellmeRepository
 import com.example.data.TellmeRingtone
 import com.example.data.TellmeUser
 import com.example.data.VoipCallStatus
+import com.example.data.VoipCallType
+import com.example.data.resolveMessageDeliveryState
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -171,5 +175,78 @@ class TellmeParserTest {
         assertTrue(TellmeCrypto.isEncrypted(enc))
         assertEquals(jsonPayload, TellmeCrypto.decryptText(enc, scopeUser1))
         assertNotEquals(jsonPayload, TellmeCrypto.decryptText(enc, scopeUser2))
+    }
+
+    @Test
+    fun `resolveMessageDeliveryState returns all 4 delivery states accurately`() {
+        val msgTs = 1_750_000_000_000L
+
+        assertEquals(
+            MessageDeliveryState.PENDING,
+            resolveMessageDeliveryState(
+                isPending = true,
+                messageTs = msgTs,
+                recipientVisibleOnline = true,
+                recipientLastDeliveredTs = msgTs + 100,
+                recipientLastReadTs = msgTs + 100
+            )
+        )
+
+        // Single gray tick when recipient is offline or in invisible/stealth mode
+        assertEquals(
+            MessageDeliveryState.SENT_OFFLINE_SINGLE,
+            resolveMessageDeliveryState(
+                isPending = false,
+                messageTs = msgTs,
+                recipientVisibleOnline = false,
+                recipientLastDeliveredTs = msgTs - 1_000L,
+                recipientLastReadTs = msgTs - 1_000L
+            )
+        )
+
+        // Double gray ticks when recipient is online & visible (not stealth) or delivered
+        assertEquals(
+            MessageDeliveryState.DELIVERED_DOUBLE_GRAY,
+            resolveMessageDeliveryState(
+                isPending = false,
+                messageTs = msgTs,
+                recipientVisibleOnline = true,
+                recipientLastDeliveredTs = 0L,
+                recipientLastReadTs = 0L
+            )
+        )
+        assertEquals(
+            MessageDeliveryState.DELIVERED_DOUBLE_GRAY,
+            resolveMessageDeliveryState(
+                isPending = false,
+                messageTs = msgTs,
+                recipientVisibleOnline = false,
+                recipientLastDeliveredTs = msgTs,
+                recipientLastReadTs = msgTs - 500L
+            )
+        )
+
+        // Double blue ticks when recipient has read up to or past messageTs
+        assertEquals(
+            MessageDeliveryState.READ_DOUBLE_BLUE,
+            resolveMessageDeliveryState(
+                isPending = false,
+                messageTs = msgTs,
+                recipientVisibleOnline = false,
+                recipientLastDeliveredTs = msgTs,
+                recipientLastReadTs = msgTs
+            )
+        )
+    }
+
+    @Test
+    fun `voipCallType and callLogDirection enums parse safely`() {
+        assertEquals(VoipCallType.VIDEO, VoipCallType.fromWire("video"))
+        assertEquals(VoipCallType.AUDIO, VoipCallType.fromWire("AUDIO"))
+        assertEquals(VoipCallType.AUDIO, VoipCallType.fromWire("unknown"))
+
+        assertEquals(CallLogDirection.INCOMING, CallLogDirection.fromWire("incoming"))
+        assertEquals(CallLogDirection.MISSED, CallLogDirection.fromWire("MISSED"))
+        assertEquals(CallLogDirection.OUTGOING, CallLogDirection.fromWire(null))
     }
 }

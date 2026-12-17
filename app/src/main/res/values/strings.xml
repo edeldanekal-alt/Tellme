@@ -116,7 +116,9 @@
     <string name="delete_for_me">Hapus untuk saya</string>
     <string name="delete_for_everyone">Hapus untuk semua orang</string>
     <string name="voip_call_cd">Panggilan Suara (VoIP)</string>
+    <string name="voip_video_call_cd">Video Call</string>
     <string name="voip_incoming_title">Panggilan Suara Masuk</string>
+    <string name="voip_incoming_video_title">Video Call Masuk</string>
     <string name="voip_outgoing_status">Memanggil…</string>
     <string name="voip_connected_status">Terhubung (Terenkripsi)</string>
     <string name="voip_accept">Terima</string>
@@ -124,4 +126,10 @@
     <string name="voip_end_call">Akhiri</string>
     <string name="voip_mute">Bisukan</string>
     <string name="voip_speaker">Speaker</string>
+    <string name="voip_camera">Kamera</string>
+    <string name="voip_flip_camera">Balik</string>
+    <string name="call_logs_tab_chats">Percakapan</string>
+    <string name="call_logs_tab_history">Log Panggilan</string>
+    <string name="call_logs_empty_title">Belum ada riwayat panggilan</string>
+    <string name="call_logs_empty_subtitle">Panggilan suara, video call, dan panggilan tak terjawab Anda akan tercatat otomatis di sini.</string>
 </resources>

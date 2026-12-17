@@ -37,16 +37,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CallMade
+import androidx.compose.material.icons.automirrored.rounded.CallMissed
+import androidx.compose.material.icons.automirrored.rounded.CallReceived
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -92,10 +99,13 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.aistudio.tellme.kqmtxz.R
 import com.example.data.AttachmentType
+import com.example.data.CallLogDirection
+import com.example.data.CallLogEntry
 import com.example.data.ChatAttachment
 import com.example.data.ForwardPayload
 import com.example.data.FriendRequest
 import com.example.data.TellmeUser
+import com.example.data.VoipCallType
 import com.example.ui.MainTab
 import com.example.ui.TellmeUiState
 import com.example.ui.components.AttachmentPickerSheet
@@ -156,6 +166,9 @@ fun HomeScreen(
     onDeletePublicMessageForMe: (String) -> Unit,
     onDeletePublicMessageForEveryone: (String) -> Unit,
     onDismissPublicError: () -> Unit,
+    onStartVoiceCallFromLog: (TellmeUser) -> Unit = {},
+    onStartVideoCallFromLog: (TellmeUser) -> Unit = {},
+    onDeleteCallLog: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val currentUser = uiState.currentUser ?: return
@@ -418,11 +431,15 @@ fun HomeScreen(
             when (uiState.selectedTab) {
                 MainTab.CHATS -> ChatsTabContent(
                     friends = uiState.friends,
+                    callLogs = uiState.callLogs,
                     isLoadingFriends = uiState.isLoadingFriends,
                     onOpenPublicChat = { onSelectTab(MainTab.PUBLIC_CHAT) },
                     onOpenFriendsTab = { onSelectTab(MainTab.FRIENDS) },
                     onFriendClick = onOpenPrivateChat,
-                    onInspectFriendProfile = onInspectFriendProfile
+                    onInspectFriendProfile = onInspectFriendProfile,
+                    onStartVoiceCallFromLog = onStartVoiceCallFromLog,
+                    onStartVideoCallFromLog = onStartVideoCallFromLog,
+                    onDeleteCallLog = onDeleteCallLog
                 )
 
                 MainTab.PUBLIC_CHAT -> PublicChatTabContent(
@@ -468,12 +485,47 @@ fun HomeScreen(
 @Composable
 private fun ChatsTabContent(
     friends: List<TellmeUser>,
+    callLogs: List<CallLogEntry>,
     isLoadingFriends: Boolean,
     onOpenPublicChat: () -> Unit,
     onOpenFriendsTab: () -> Unit,
     onFriendClick: (TellmeUser) -> Unit,
-    onInspectFriendProfile: (TellmeUser) -> Unit
+    onInspectFriendProfile: (TellmeUser) -> Unit,
+    onStartVoiceCallFromLog: (TellmeUser) -> Unit,
+    onStartVideoCallFromLog: (TellmeUser) -> Unit,
+    onDeleteCallLog: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    var showCallLogs by remember { mutableStateOf(false) }
+    val missedCount = remember(callLogs) {
+        callLogs.count { it.direction == CallLogDirection.MISSED }
+    }
+    var pendingLogCall by remember { mutableStateOf<Pair<TellmeUser, VoipCallType>?>(null) }
+
+    val voicePermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingLogCall
+        pendingLogCall = null
+        if (granted && pending != null) {
+            onStartVoiceCallFromLog(pending.first)
+        }
+    }
+
+    val videoPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val pending = pendingLogCall
+        pendingLogCall = null
+        val micOk = results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val camOk = results[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (micOk && camOk && pending != null) {
+            onStartVideoCallFromLog(pending.first)
+        }
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -482,6 +534,186 @@ private fun ChatsTabContent(
             .testTag("chats_list"),
         contentPadding = PaddingValues(vertical = 8.dp)
     ) {
+        item(key = "chats_mode_switcher") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    onClick = { showCallLogs = false },
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (!showCallLogs) TellmeSendGreen else TellmeThemeColors.glassCard,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .border(
+                            1.dp,
+                            if (!showCallLogs) TellmeSendGreen else TellmeThemeColors.borderGreen,
+                            RoundedCornerShape(16.dp)
+                        )
+                        .testTag("chats_subtab_conversations")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Chat,
+                            contentDescription = null,
+                            tint = if (!showCallLogs) Color.White else TellmeThemeColors.accentDarkOrMint,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(id = R.string.call_logs_tab_chats),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = if (!showCallLogs) Color.White else TellmeThemeColors.textPrimary
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = { showCallLogs = true },
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (showCallLogs) TellmeSendGreen else TellmeThemeColors.glassCard,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .border(
+                            1.dp,
+                            if (showCallLogs) TellmeSendGreen else TellmeThemeColors.borderGreen,
+                            RoundedCornerShape(16.dp)
+                        )
+                        .testTag("chats_subtab_call_logs")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = null,
+                            tint = if (showCallLogs) Color.White else TellmeThemeColors.accentDarkOrMint,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (missedCount > 0) {
+                                "${stringResource(id = R.string.call_logs_tab_history)} ($missedCount)"
+                            } else {
+                                stringResource(id = R.string.call_logs_tab_history)
+                            },
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = if (showCallLogs) Color.White else TellmeThemeColors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        if (showCallLogs) {
+            if (callLogs.isEmpty()) {
+                item(key = "call_logs_empty") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 28.dp, vertical = 40.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = TellmeThemeColors.softMint,
+                            modifier = Modifier.size(64.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.History,
+                                    contentDescription = null,
+                                    tint = TellmeThemeColors.accentDarkOrMint,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                            text = stringResource(id = R.string.call_logs_empty_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TellmeThemeColors.textPrimary,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = stringResource(id = R.string.call_logs_empty_subtitle),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TellmeThemeColors.textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            } else {
+                items(items = callLogs, key = { "call_log_${it.id}" }) { log ->
+                    val peerFriend = friends.firstOrNull { it.uid == log.peerUid } ?: TellmeUser(
+                        uid = log.peerUid,
+                        username = log.peerName,
+                        nama = log.peerName,
+                        foto = log.peerFoto
+                    )
+                    CallLogListRow(
+                        entry = log,
+                        onVoiceCallback = {
+                            if (log.peerUid.isNotBlank()) {
+                                val micOk = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (micOk) {
+                                    onStartVoiceCallFromLog(peerFriend)
+                                } else {
+                                    pendingLogCall = peerFriend to VoipCallType.AUDIO
+                                    voicePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
+                        },
+                        onVideoCallback = {
+                            if (log.peerUid.isNotBlank()) {
+                                val micOk = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                val camOk = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.CAMERA
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (micOk && camOk) {
+                                    onStartVideoCallFromLog(peerFriend)
+                                } else {
+                                    pendingLogCall = peerFriend to VoipCallType.VIDEO
+                                    videoPermLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.RECORD_AUDIO,
+                                            Manifest.permission.CAMERA
+                                        )
+                                    )
+                                }
+                            }
+                        },
+                        onDelete = { onDeleteCallLog(log.id) }
+                    )
+                    HorizontalDivider(
+                        color = TellmeThemeColors.divider,
+                        modifier = Modifier.padding(start = 78.dp)
+                    )
+                }
+            }
+            return@LazyColumn
+        }
+
         item(key = "pinned_public_chat") {
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -648,6 +880,136 @@ private fun ChatsTabContent(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CallLogListRow(
+    entry: CallLogEntry,
+    onVoiceCallback: () -> Unit,
+    onVideoCallback: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val isMissed = entry.direction == CallLogDirection.MISSED
+    val dirIcon = when (entry.direction) {
+        CallLogDirection.INCOMING -> Icons.AutoMirrored.Rounded.CallReceived
+        CallLogDirection.OUTGOING -> Icons.AutoMirrored.Rounded.CallMade
+        CallLogDirection.MISSED -> Icons.AutoMirrored.Rounded.CallMissed
+    }
+    val dirColor = when (entry.direction) {
+        CallLogDirection.INCOMING -> TellmeSendGreen
+        CallLogDirection.OUTGOING -> TellmeTealGreen
+        CallLogDirection.MISSED -> TellmeErrorRed
+    }
+    val dirLabel = when (entry.direction) {
+        CallLogDirection.INCOMING -> "Masuk"
+        CallLogDirection.OUTGOING -> "Keluar"
+        CallLogDirection.MISSED -> "Tak terjawab (Misscall)"
+    }
+    val typeLabel = if (entry.callType == VoipCallType.VIDEO) "Video Call" else "Voice Call"
+    val durationLabel = if (entry.durationSec > 0) {
+        val m = entry.durationSec / 60
+        val s = entry.durationSec % 60
+        String.format("%02d:%02d", m, s)
+    } else {
+        null
+    }
+    val timeText = remember(entry.timestampMillis) {
+        if (entry.timestampMillis <= 0L) {
+            "--:--"
+        } else {
+            val fmt = java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.getDefault())
+            fmt.format(java.util.Date(entry.timestampMillis))
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("call_log_row_${entry.id}"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        TellmeUserAvatar(
+            photoUrl = entry.peerFoto,
+            displayName = entry.peerName,
+            size = 46.dp
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = entry.peerName,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = if (isMissed) TellmeErrorRed else TellmeThemeColors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = TellmeThemeColors.softMint
+                ) {
+                    Text(
+                        text = typeLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = TellmeThemeColors.accentDarkOrMint,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(3.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = dirIcon,
+                    contentDescription = dirLabel,
+                    tint = dirColor,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                val detail = buildString {
+                    append(dirLabel)
+                    if (durationLabel != null) {
+                        append(" • ")
+                        append(durationLabel)
+                    }
+                    append(" • ")
+                    append(timeText)
+                }
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isMissed) TellmeErrorRed else TellmeThemeColors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        IconButton(onClick = onVoiceCallback) {
+            Icon(
+                imageVector = Icons.Rounded.Call,
+                contentDescription = "Panggil suara",
+                tint = TellmeSendGreen,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        IconButton(onClick = onVideoCallback) {
+            Icon(
+                imageVector = Icons.Rounded.Videocam,
+                contentDescription = "Video Call",
+                tint = TellmeTealGreen,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        IconButton(onClick = onDelete) {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = "Hapus log",
+                tint = TellmeThemeColors.textSecondary,
+                modifier = Modifier.size(19.dp)
+            )
         }
     }
 }
@@ -912,6 +1274,7 @@ private fun PublicChatTabContent(
                                     isPending = msg.isPending,
                                     showSenderName = true,
                                     attachment = msg.attachment,
+                                    deliveryState = msg.deliveryState,
                                     canDeleteForEveryone = isMine,
                                     onSaveAttachment = onSaveAttachment,
                                     onForwardMessage = onForwardMessage,

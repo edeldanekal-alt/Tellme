@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.tellmeDataStore by preferencesDataStore(name = "tellme_settings_prefs")
@@ -68,6 +69,7 @@ class TellmePreferences(private val context: Context) {
     private val keyLockSalt = stringPreferencesKey("app_lock_salt")
     private val keyLockHash = stringPreferencesKey("app_lock_hash")
     private val keyLastBackupMillis = longPreferencesKey("gdrive_last_backup_millis")
+    private val keyExplicitSignedOut = booleanPreferencesKey("explicit_signed_out")
 
     private fun hiddenMessagesKey(uid: String) =
         stringSetPreferencesKey("hidden_msgs_${uid.ifBlank { "anon" }}")
@@ -104,6 +106,18 @@ class TellmePreferences(private val context: Context) {
         context.tellmeDataStore.data.map { prefs ->
             prefs[hiddenMessagesKey(uid)] ?: emptySet()
         }
+
+    suspend fun isExplicitlySignedOut(): Boolean {
+        return runCatching {
+            context.tellmeDataStore.data.first()[keyExplicitSignedOut] ?: false
+        }.getOrDefault(false)
+    }
+
+    suspend fun setExplicitSignedOut(signedOut: Boolean) {
+        context.tellmeDataStore.edit { prefs ->
+            prefs[keyExplicitSignedOut] = signedOut
+        }
+    }
 
     suspend fun setRingtone(ringtone: TellmeRingtone) {
         context.tellmeDataStore.edit { prefs ->

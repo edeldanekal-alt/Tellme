@@ -31,6 +31,17 @@ data class FriendRequest(
     val createdAt: Long = 0L
 )
 
+enum class VoipCallType {
+    AUDIO,
+    VIDEO;
+
+    companion object {
+        fun fromWire(value: String?): VoipCallType {
+            return entries.firstOrNull { it.name.equals(value?.trim(), ignoreCase = true) } ?: AUDIO
+        }
+    }
+}
+
 enum class VoipCallStatus {
     NONE,
     RINGING,
@@ -54,12 +65,61 @@ data class VoipCallSession(
     val calleeUid: String = "",
     val calleeName: String = "",
     val calleeFoto: String = "",
+    val callType: VoipCallType = VoipCallType.AUDIO,
     val status: VoipCallStatus = VoipCallStatus.NONE,
     val createdAt: Long = 0L
 ) {
     fun peerUid(myUid: String): String = if (myUid == callerUid) calleeUid else callerUid
     fun peerName(myUid: String): String = if (myUid == callerUid) calleeName else callerName
     fun peerFoto(myUid: String): String = if (myUid == callerUid) calleeFoto else callerFoto
+}
+
+enum class CallLogDirection {
+    INCOMING,
+    OUTGOING,
+    MISSED;
+
+    companion object {
+        fun fromWire(value: String?): CallLogDirection {
+            return entries.firstOrNull { it.name.equals(value?.trim(), ignoreCase = true) } ?: OUTGOING
+        }
+    }
+}
+
+data class CallLogEntry(
+    val id: String = "",
+    val peerUid: String = "",
+    val peerName: String = "",
+    val peerFoto: String = "",
+    val callType: VoipCallType = VoipCallType.AUDIO,
+    val direction: CallLogDirection = CallLogDirection.OUTGOING,
+    val timestampMillis: Long = 0L,
+    val durationSec: Int = 0
+)
+
+enum class MessageDeliveryState {
+    PENDING,
+    SENT_OFFLINE_SINGLE,
+    DELIVERED_DOUBLE_GRAY,
+    READ_DOUBLE_BLUE
+}
+
+fun resolveMessageDeliveryState(
+    isPending: Boolean,
+    messageTs: Long,
+    recipientVisibleOnline: Boolean,
+    recipientLastDeliveredTs: Long,
+    recipientLastReadTs: Long
+): MessageDeliveryState {
+    if (isPending) return MessageDeliveryState.PENDING
+    val effectiveTs = if (messageTs > 0L) messageTs else 1L
+    if (recipientLastReadTs > 0L && effectiveTs <= recipientLastReadTs) {
+        return MessageDeliveryState.READ_DOUBLE_BLUE
+    }
+    if (recipientVisibleOnline || (recipientLastDeliveredTs > 0L && effectiveTs <= recipientLastDeliveredTs)) {
+        return MessageDeliveryState.DELIVERED_DOUBLE_GRAY
+    }
+    return MessageDeliveryState.SENT_OFFLINE_SINGLE
 }
 
 data class PrivateMessage(
@@ -70,7 +130,12 @@ data class PrivateMessage(
     val timestampMillis: Long,
     val formattedTime: String,
     val isPending: Boolean = false,
-    val attachment: ChatAttachment? = null
+    val attachment: ChatAttachment? = null,
+    val deliveryState: MessageDeliveryState = if (isPending) {
+        MessageDeliveryState.PENDING
+    } else {
+        MessageDeliveryState.SENT_OFFLINE_SINGLE
+    }
 )
 
 object PinGenerator {

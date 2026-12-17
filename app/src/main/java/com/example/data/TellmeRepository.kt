@@ -31,16 +31,65 @@ class TellmeRepository(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 
+    @Volatile
+    private var cachedToken: String? = null
+
+    @Volatile
+    private var cachedTokenUid: String? = null
+
+    @Volatile
+    private var cachedTokenFetchedAt: Long = 0L
+
     private fun encodeSegment(segment: String): String =
         URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
 
     private suspend fun authUrl(rawUrl: String): String {
+        val currentUser = Firebase.auth.currentUser
         val token = runCatching {
-            Firebase.auth.currentUser?.getIdToken(false)?.awaitResult()?.token
+            val now = System.currentTimeMillis()
+            if (currentUser != null &&
+                cachedTokenUid == currentUser.uid &&
+                !cachedToken.isNullOrBlank() &&
+                now - cachedTokenFetchedAt < 40 * 60_000L
+            ) {
+                cachedToken
+            } else {
+                val fresh = currentUser?.getIdToken(false)?.awaitResult()?.token
+                if (!fresh.isNullOrBlank() && currentUser != null) {
+                    cachedToken = fresh
+                    cachedTokenUid = currentUser.uid
+                    cachedTokenFetchedAt = now
+                }
+                fresh
+            }
         }.getOrNull()
         if (token.isNullOrBlank()) return rawUrl
         val sep = if ('?' in rawUrl) '&' else '?'
         return "$rawUrl${sep}auth=${encodeSegment(token)}"
+    }
+
+    private fun blockingAuthToken(): String? {
+        val currentUser = Firebase.auth.currentUser ?: return null
+        val now = System.currentTimeMillis()
+        if (cachedTokenUid == currentUser.uid &&
+            !cachedToken.isNullOrBlank() &&
+            now - cachedTokenFetchedAt < 40 * 60_000L
+        ) {
+            return cachedToken
+        }
+        return runCatching {
+            val fresh = com.google.android.gms.tasks.Tasks.await(
+                currentUser.getIdToken(false),
+                2,
+                TimeUnit.SECONDS
+            )?.token
+            if (!fresh.isNullOrBlank()) {
+                cachedToken = fresh
+                cachedTokenUid = currentUser.uid
+                cachedTokenFetchedAt = now
+            }
+            fresh
+        }.getOrNull()
     }
 
     private suspend fun getRawJson(url: String): String? {
@@ -814,9 +863,44 @@ class TellmeRepository(
     // 1-ON-1 PRIVATE CHAT (private_chat/[uidA_uidB]) - AES-256-GCM ENCRYPTED
     // =====================================================================
 
+    suspend fun markPrivateChatDelivered(
+        myUid: String,
+        friendUid: String,
+        upToMillis: Long
+    ) = withContext(Dispatchers.IO) {
+        if (myUid.isBlank() || friendUid.isBlank() || upToMillis <= 0L) return@withContext
+        val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
+        runCatching {
+            putJson(
+                "$BASE_URL/private_chat_meta/${encodeSegment(roomId)}/lastDelivered/${encodeSegment(myUid)}.json",
+                upToMillis.toString()
+            )
+        }
+    }
+
+    suspend fun markPrivateChatRead(
+        myUid: String,
+        friendUid: String,
+        upToMillis: Long
+    ) = withContext(Dispatchers.IO) {
+        if (myUid.isBlank() || friendUid.isBlank() || upToMillis <= 0L) return@withContext
+        val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
+        runCatching {
+            putJson(
+                "$BASE_URL/private_chat_meta/${encodeSegment(roomId)}/lastDelivered/${encodeSegment(myUid)}.json",
+                upToMillis.toString()
+            )
+            putJson(
+                "$BASE_URL/private_chat_meta/${encodeSegment(roomId)}/lastRead/${encodeSegment(myUid)}.json",
+                upToMillis.toString()
+            )
+        }
+    }
+
     suspend fun fetchPrivateMessages(
         myUid: String,
-        friendUid: String
+        friendUid: String,
+        friendVisibleOnline: Boolean = false
     ): Result<List<PrivateMessage>> = withContext(Dispatchers.IO) {
         try {
             val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
@@ -827,6 +911,21 @@ class TellmeRepository(
                 return@withContext Result.success(emptyList())
             }
 
+            val metaRaw = runCatching {
+                getRawJson("$BASE_URL/private_chat_meta/${encodeSegment(roomId)}.json")
+            }.getOrNull()
+            val metaObj = if (!metaRaw.isNullOrBlank() && metaRaw != "null") {
+                runCatching { JSONObject(metaRaw) }.getOrNull()
+            } else {
+                null
+            }
+            val peerLastDeliveredTs = metaObj
+                ?.optJSONObject("lastDelivered")
+                ?.optLong(friendUid, 0L) ?: 0L
+            val peerLastReadTs = metaObj
+                ?.optJSONObject("lastRead")
+                ?.optLong(friendUid, 0L) ?: 0L
+
             val obj = JSONObject(body)
             val sortedKeys = buildList {
                 val iter = obj.keys()
@@ -834,7 +933,15 @@ class TellmeRepository(
             }.sorted()
 
             val messages = sortedKeys.mapNotNull { key ->
-                parsePrivateEntry(key, obj.opt(key), roomId)
+                val base = parsePrivateEntry(key, obj.opt(key), roomId) ?: return@mapNotNull null
+                val delivery = resolveMessageDeliveryState(
+                    isPending = false,
+                    messageTs = base.timestampMillis,
+                    recipientVisibleOnline = friendVisibleOnline,
+                    recipientLastDeliveredTs = peerLastDeliveredTs,
+                    recipientLastReadTs = peerLastReadTs
+                )
+                base.copy(deliveryState = delivery)
             }
             Result.success(messages)
         } catch (e: Exception) {
@@ -847,7 +954,8 @@ class TellmeRepository(
         myUsername: String,
         friendUid: String,
         text: String,
-        attachment: ChatAttachment? = null
+        attachment: ChatAttachment? = null,
+        friendVisibleOnline: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
@@ -858,6 +966,7 @@ class TellmeRepository(
                 )
             }
 
+            val now = System.currentTimeMillis()
             val cleanText = text.trim()
             val innerPayload = JSONObject().apply {
                 put("senderUid", myUid)
@@ -866,7 +975,7 @@ class TellmeRepository(
                     "text",
                     cleanText.ifBlank { attachment?.let { defaultAttachmentSummary(it) }.orEmpty() }
                 )
-                put("timestamp", System.currentTimeMillis())
+                put("timestamp", now)
                 if (attachment != null && attachment.type != AttachmentType.NONE) {
                     put("attachmentType", attachment.type.name)
                     put("attachmentName", attachment.fileName)
@@ -899,6 +1008,14 @@ class TellmeRepository(
                 }
                 val respText = response.body?.string().orEmpty()
                 val key = runCatching { JSONObject(respText).optString("name", "") }.getOrDefault("")
+                if (friendVisibleOnline) {
+                    runCatching {
+                        putJson(
+                            "$BASE_URL/private_chat_meta/${encodeSegment(roomId)}/lastDelivered/${encodeSegment(friendUid)}.json",
+                            now.toString()
+                        )
+                    }
+                }
                 Result.success(key)
             }
         } catch (e: Exception) {
@@ -932,7 +1049,8 @@ class TellmeRepository(
 
     suspend fun initiateVoipCall(
         caller: TellmeUser,
-        callee: TellmeUser
+        callee: TellmeUser,
+        callType: VoipCallType = VoipCallType.AUDIO
     ): Result<VoipCallSession> = withContext(Dispatchers.IO) {
         try {
             if (isBlockedEitherWay(caller.uid, callee.uid)) {
@@ -953,6 +1071,7 @@ class TellmeRepository(
                 calleeUid = callee.uid,
                 calleeName = callee.username.ifBlank { callee.nama },
                 calleeFoto = callee.foto,
+                callType = callType,
                 status = VoipCallStatus.RINGING,
                 createdAt = createdAt
             )
@@ -966,6 +1085,7 @@ class TellmeRepository(
                 put("calleeUid", session.calleeUid)
                 put("calleeName", session.calleeName)
                 put("calleeFoto", session.calleeFoto)
+                put("callType", session.callType.name)
                 put("status", session.status.name)
                 put("createdAt", session.createdAt)
             }.toString()
@@ -992,7 +1112,7 @@ class TellmeRepository(
                 if (session == null ||
                     session.status == VoipCallStatus.ENDED ||
                     session.status == VoipCallStatus.DECLINED ||
-                    System.currentTimeMillis() - session.createdAt > 90_000L && session.status == VoipCallStatus.RINGING
+                    (System.currentTimeMillis() - session.createdAt > 90_000L && session.status == VoipCallStatus.RINGING)
                 ) {
                     runCatching {
                         deletePath("$BASE_URL/users/${encodeSegment(myUid)}/incoming_call.json")
@@ -1023,6 +1143,7 @@ class TellmeRepository(
                         calleeUid = obj.optString("calleeUid", ""),
                         calleeName = obj.optString("calleeName", "Teman"),
                         calleeFoto = obj.optString("calleeFoto", ""),
+                        callType = VoipCallType.fromWire(obj.optString("callType", "AUDIO")),
                         status = VoipCallStatus.fromWire(obj.optString("status", "")),
                         createdAt = obj.optLong("createdAt", 0L)
                     )
@@ -1048,6 +1169,9 @@ class TellmeRepository(
                 runCatching {
                     deletePath("$BASE_URL/voip_audio/${encodeSegment(session.callId)}.json")
                 }
+                runCatching {
+                    deletePath("$BASE_URL/voip_video/${encodeSegment(session.callId)}.json")
+                }
             }
             Result.success(Unit)
         } catch (e: Exception) {
@@ -1061,10 +1185,7 @@ class TellmeRepository(
                 put("seq", seq)
                 put("data", encryptedPayload)
             }.toString()
-            val token = runCatching {
-                val task = Firebase.auth.currentUser?.getIdToken(false) ?: return@runCatching null
-                com.google.android.gms.tasks.Tasks.await(task, 2, TimeUnit.SECONDS)?.token
-            }.getOrNull()
+            val token = blockingAuthToken()
             val rawUrl = "$BASE_URL/voip_audio/${encodeSegment(callId)}/${encodeSegment(senderUid)}.json"
             val url = if (token.isNullOrBlank()) rawUrl else "$rawUrl?auth=${encodeSegment(token)}"
             val request = Request.Builder()
@@ -1077,10 +1198,7 @@ class TellmeRepository(
 
     fun fetchVoipAudioFrame(callId: String, peerUid: String): Pair<Long, String>? {
         return runCatching {
-            val token = runCatching {
-                val task = Firebase.auth.currentUser?.getIdToken(false) ?: return@runCatching null
-                com.google.android.gms.tasks.Tasks.await(task, 2, TimeUnit.SECONDS)?.token
-            }.getOrNull()
+            val token = blockingAuthToken()
             val rawUrl = "$BASE_URL/voip_audio/${encodeSegment(callId)}/${encodeSegment(peerUid)}.json"
             val url = if (token.isNullOrBlank()) rawUrl else "$rawUrl?auth=${encodeSegment(token)}"
             val request = Request.Builder().url(url).get().build()
@@ -1094,6 +1212,131 @@ class TellmeRepository(
                 if (seq > 0L && data.isNotBlank()) seq to data else null
             }
         }.getOrNull()
+    }
+
+    fun pushVoipVideoFrame(callId: String, senderUid: String, seq: Long, encryptedPayload: String) {
+        runCatching {
+            val json = JSONObject().apply {
+                put("seq", seq)
+                put("data", encryptedPayload)
+            }.toString()
+            val token = blockingAuthToken()
+            val rawUrl = "$BASE_URL/voip_video/${encodeSegment(callId)}/${encodeSegment(senderUid)}.json"
+            val url = if (token.isNullOrBlank()) rawUrl else "$rawUrl?auth=${encodeSegment(token)}"
+            val request = Request.Builder()
+                .url(url)
+                .put(json.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            client.newCall(request).execute().close()
+        }
+    }
+
+    fun fetchVoipVideoFrame(callId: String, peerUid: String): Pair<Long, String>? {
+        return runCatching {
+            val token = blockingAuthToken()
+            val rawUrl = "$BASE_URL/voip_video/${encodeSegment(callId)}/${encodeSegment(peerUid)}.json"
+            val url = if (token.isNullOrBlank()) rawUrl else "$rawUrl?auth=${encodeSegment(token)}"
+            val request = Request.Builder().url(url).get().build()
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string()?.trim().orEmpty()
+                if (body.isEmpty() || body == "null") return null
+                val obj = JSONObject(body)
+                val seq = obj.optLong("seq", 0L)
+                val data = obj.optString("data", "")
+                if (seq > 0L && data.isNotBlank()) seq to data else null
+            }
+        }.getOrNull()
+    }
+
+    // =====================================================================
+    // CALL LOGS (INCOMING, OUTGOING, MISSED & VIDEO CALLS) - ENCRYPTED
+    // =====================================================================
+
+    suspend fun saveCallLog(myUid: String, entry: CallLogEntry): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (myUid.isBlank() || entry.id.isBlank()) return@withContext Result.success(Unit)
+                val plainJson = JSONObject().apply {
+                    put("id", entry.id)
+                    put("peerUid", entry.peerUid)
+                    put("peerName", entry.peerName)
+                    put("peerFoto", entry.peerFoto)
+                    put("callType", entry.callType.name)
+                    put("direction", entry.direction.name)
+                    put("timestampMillis", entry.timestampMillis)
+                    put("durationSec", entry.durationSec)
+                }.toString()
+                val envelope = JSONObject().apply {
+                    put("enc", TellmeCrypto.encryptText(plainJson, TellmeCrypto.userProfileScope(myUid)))
+                    put("ts", entry.timestampMillis)
+                }.toString()
+                putJson(
+                    "$BASE_URL/users/${encodeSegment(myUid)}/call_logs/${encodeSegment(entry.id)}.json",
+                    envelope
+                )
+                Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun fetchCallLogs(myUid: String): Result<List<CallLogEntry>> =
+        withContext(Dispatchers.IO) {
+            try {
+                val raw = getRawJson("$BASE_URL/users/${encodeSegment(myUid)}/call_logs.json")
+                if (raw.isNullOrBlank() || raw == "null") {
+                    return@withContext Result.success(emptyList())
+                }
+                val root = JSONObject(raw)
+                val entries = buildList {
+                    val iter = root.keys()
+                    while (iter.hasNext()) {
+                        val key = iter.next()
+                        val node = root.optJSONObject(key) ?: continue
+                        val parsed = parseCallLogEntry(key, node, myUid)
+                        if (parsed != null) add(parsed)
+                    }
+                }.sortedByDescending { it.timestampMillis }
+                Result.success(entries)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun deleteCallLog(myUid: String, logId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (myUid.isBlank() || logId.isBlank()) return@withContext Result.success(Unit)
+                deletePath(
+                    "$BASE_URL/users/${encodeSegment(myUid)}/call_logs/${encodeSegment(logId)}.json"
+                )
+                Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    internal fun parseCallLogEntry(key: String, node: JSONObject, myUid: String): CallLogEntry? {
+        val enc = node.optString("enc", "")
+        val obj = if (TellmeCrypto.isEncrypted(enc)) {
+            val dec = TellmeCrypto.decryptText(enc, TellmeCrypto.userProfileScope(myUid))
+            runCatching { JSONObject(dec) }.getOrNull() ?: return null
+        } else {
+            node
+        }
+        val peerName = obj.optString("peerName", "").ifBlank { "Teman" }
+        val ts = obj.optLong("timestampMillis", node.optLong("ts", 0L))
+        return CallLogEntry(
+            id = obj.optString("id", key).ifBlank { key },
+            peerUid = obj.optString("peerUid", ""),
+            peerName = peerName,
+            peerFoto = obj.optString("peerFoto", ""),
+            callType = VoipCallType.fromWire(obj.optString("callType", "AUDIO")),
+            direction = CallLogDirection.fromWire(obj.optString("direction", "OUTGOING")),
+            timestampMillis = ts,
+            durationSec = obj.optInt("durationSec", 0)
+        )
     }
 
     private fun isParticipant(myUid: String, roomId: String): Boolean {
@@ -1355,6 +1598,7 @@ class TellmeRepository(
                     put("friends", userObj.optJSONObject("friends") ?: JSONObject())
                     put("blocked", userObj.optJSONObject("blocked") ?: JSONObject())
                     put("deleted_msgs", userObj.optJSONObject("deleted_msgs") ?: JSONObject())
+                    put("call_logs", userObj.optJSONObject("call_logs") ?: JSONObject())
                     put("publicChat", publicObj)
                     put("privateChats", privateChatsObj)
                 }.toString()
@@ -1416,6 +1660,13 @@ class TellmeRepository(
                 patchJson(
                     "$BASE_URL/users/${encodeSegment(myUid)}/deleted_msgs.json",
                     deletedObj.toString()
+                )
+            }
+            val callLogsObj = backup.optJSONObject("call_logs")
+            if (callLogsObj != null && callLogsObj.length() > 0) {
+                patchJson(
+                    "$BASE_URL/users/${encodeSegment(myUid)}/call_logs.json",
+                    callLogsObj.toString()
                 )
             }
 

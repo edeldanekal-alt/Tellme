@@ -30,7 +30,12 @@ data class ChatMessage(
     val timestampMillis: Long,
     val formattedTime: String,
     val isPending: Boolean = false,
-    val attachment: ChatAttachment? = null
+    val attachment: ChatAttachment? = null,
+    val deliveryState: MessageDeliveryState = if (isPending) {
+        MessageDeliveryState.PENDING
+    } else {
+        MessageDeliveryState.DELIVERED_DOUBLE_GRAY
+    }
 )
 
 data class ForwardPayload(

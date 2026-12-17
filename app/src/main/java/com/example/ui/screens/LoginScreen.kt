@@ -76,6 +76,34 @@ fun LoginScreen(
     var loginAttemptId by remember { mutableIntStateOf(0) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
+    val legacyGoogleSignInLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { activityResult ->
+        val attempt = loginAttemptId
+        GoogleAuthHelper.handleLegacySignInResult(
+            context = context,
+            data = activityResult.data,
+            scope = scope,
+            onSuccess = { user ->
+                if (attempt == loginAttemptId) {
+                    isLoading = false
+                    onLoginSuccess(user)
+                }
+            },
+            onCancelled = {
+                if (attempt == loginAttemptId) {
+                    isLoading = false
+                }
+            },
+            onError = { msg ->
+                if (attempt == loginAttemptId) {
+                    isLoading = false
+                    errorMessage = msg
+                }
+            }
+        )
+    }
+
     // Allow Back press to cancel an active Gmail login attempt cleanly
     BackHandler(enabled = isLoading) {
         loginAttemptId++
@@ -189,6 +217,11 @@ fun LoginScreen(
                                         onCancelled = {
                                             if (attempt == loginAttemptId) {
                                                 isLoading = false
+                                            }
+                                        },
+                                        onNeedsLegacyPicker = { intent ->
+                                            if (attempt == loginAttemptId) {
+                                                legacyGoogleSignInLauncher.launch(intent)
                                             }
                                         },
                                         onError = { msg ->

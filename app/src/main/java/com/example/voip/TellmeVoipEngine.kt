@@ -2,6 +2,8 @@ package com.example.voip
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -9,19 +11,27 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import com.example.data.TellmeCrypto
 import com.example.data.TellmeRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 
 /**
- * Encrypted real-time VoIP audio engine using Android AudioRecord/AudioTrack,
- * G.711 mu-law compression, and AES-256-GCM frame encryption via TellmeCrypto.
+ * Encrypted real-time VoIP audio + video engine using Android AudioRecord/AudioTrack
+ * (with AEC, NoiseSuppressor, AGC, and G.711 mu-law PCM16) and encrypted JPEG video frame relay.
  */
 class TellmeVoipEngine(
     private val context: Context,
@@ -29,13 +39,17 @@ class TellmeVoipEngine(
 ) {
     companion object {
         private const val SAMPLE_RATE = 16_000
-        private const val CHUNK_SAMPLES = 3_200 // 200ms per packet at 16 kHz
+        private const val CHUNK_SAMPLES = 1_600 // 100ms low-latency packet at 16 kHz
     }
 
     private var captureJob: Job? = null
     private var playbackJob: Job? = null
+    private var videoPlaybackJob: Job? = null
+    private var activeScope: CoroutineScope? = null
+
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
+    private var autoGainControl: AutomaticGainControl? = null
 
     @Volatile
     private var isMuted = false
@@ -46,6 +60,18 @@ class TellmeVoipEngine(
     @Volatile
     private var activeCallId: String? = null
 
+    @Volatile
+    private var activeRoomId: String? = null
+
+    @Volatile
+    private var activeMyUid: String? = null
+
+    private val videoSeq = AtomicLong(1L)
+    private val videoUploadBusy = AtomicBoolean(false)
+
+    private val _remoteVideoBitmap = MutableStateFlow<Bitmap?>(null)
+    val remoteVideoBitmap: StateFlow<Bitmap?> = _remoteVideoBitmap.asStateFlow()
+
     @SuppressLint("MissingPermission")
     fun start(
         scope: CoroutineScope,
@@ -53,18 +79,24 @@ class TellmeVoipEngine(
         roomId: String,
         myUid: String,
         peerUid: String,
-        speakerOn: Boolean = false
+        speakerOn: Boolean = false,
+        isVideoCall: Boolean = false
     ) {
         if (isRunning && activeCallId == callId) return
         stop()
         activeCallId = callId
+        activeRoomId = roomId
+        activeMyUid = myUid
+        activeScope = scope
+        videoSeq.set(1L)
+        videoUploadBusy.set(false)
         isRunning = true
 
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         runCatching {
             audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
             @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = speakerOn
+            audioManager?.isSpeakerphoneOn = speakerOn || isVideoCall
         }
 
         val scopeKey = TellmeCrypto.voipCallScope(callId, roomId)
@@ -102,6 +134,11 @@ class TellmeVoipEngine(
                         enabled = true
                     }
                 }
+                if (AutomaticGainControl.isAvailable()) {
+                    autoGainControl = AutomaticGainControl.create(record.audioSessionId)?.apply {
+                        enabled = true
+                    }
+                }
             }
 
             val pcmBuffer = ShortArray(CHUNK_SAMPLES)
@@ -115,12 +152,13 @@ class TellmeVoipEngine(
                         val muLaw = if (isMuted) {
                             ByteArray(read) { 0xFF.toByte() }
                         } else {
+                            applyVoiceClarityFilter(pcmBuffer, read)
                             encodeMuLaw(pcmBuffer, read)
                         }
                         val encrypted = TellmeCrypto.encryptBytes(muLaw, scopeKey)
                         repository.pushVoipAudioFrame(callId, myUid, seq++, encrypted)
                     } else {
-                        delay(40L)
+                        delay(30L)
                     }
                 }
             } catch (_: Throwable) {
@@ -129,8 +167,10 @@ class TellmeVoipEngine(
                 runCatching { record.release() }
                 runCatching { echoCanceler?.release() }
                 runCatching { noiseSuppressor?.release() }
+                runCatching { autoGainControl?.release() }
                 echoCanceler = null
                 noiseSuppressor = null
+                autoGainControl = null
             }
         }
 
@@ -142,7 +182,7 @@ class TellmeVoipEngine(
             ).coerceAtLeast(CHUNK_SAMPLES * 4)
 
             val track = runCatching {
-                AudioTrack.Builder()
+                val builder = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -158,7 +198,10 @@ class TellmeVoipEngine(
                     )
                     .setBufferSizeInBytes(minPlayBuf)
                     .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                }
+                builder.build()
             }.getOrNull() ?: return@launch
 
             var lastSeq = 0L
@@ -174,13 +217,80 @@ class TellmeVoipEngine(
                             track.write(pcm, 0, pcm.size)
                         }
                     }
-                    delay(120L)
+                    delay(75L)
                 }
             } catch (_: Throwable) {
             } finally {
                 runCatching { track.stop() }
                 runCatching { track.release() }
             }
+        }
+
+        if (isVideoCall) {
+            videoPlaybackJob = scope.launch(Dispatchers.IO) {
+                var lastVideoSeq = 0L
+                val options = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                while (isActive && isRunning) {
+                    val packet = repository.fetchVoipVideoFrame(callId, peerUid)
+                    if (packet != null && packet.first > lastVideoSeq) {
+                        lastVideoSeq = packet.first
+                        if (packet.second == "VIDEO_OFF") {
+                            _remoteVideoBitmap.value = null
+                        } else {
+                            val jpegBytes = TellmeCrypto.decryptBytes(packet.second, scopeKey)
+                            if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+                                val bmp = runCatching {
+                                    BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, options)
+                                }.getOrNull()
+                                if (bmp != null) {
+                                    _remoteVideoBitmap.value = bmp
+                                }
+                            }
+                        }
+                    }
+                    delay(95L)
+                }
+            }
+        }
+    }
+
+    fun sendLocalVideoFrame(jpegBytes: ByteArray) {
+        if (!isRunning || jpegBytes.isEmpty()) return
+        val callId = activeCallId ?: return
+        val roomId = activeRoomId ?: return
+        val myUid = activeMyUid ?: return
+        val scope = activeScope ?: return
+        if (!videoUploadBusy.compareAndSet(false, true)) return
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val scopeKey = TellmeCrypto.voipCallScope(callId, roomId)
+                val encrypted = TellmeCrypto.encryptBytes(jpegBytes, scopeKey)
+                repository.pushVoipVideoFrame(
+                    callId = callId,
+                    senderUid = myUid,
+                    seq = videoSeq.getAndIncrement(),
+                    encryptedPayload = encrypted
+                )
+            } finally {
+                videoUploadBusy.set(false)
+            }
+        }
+    }
+
+    fun notifyLocalVideoPaused() {
+        val callId = activeCallId ?: return
+        val myUid = activeMyUid ?: return
+        val scope = activeScope ?: return
+        scope.launch(Dispatchers.IO) {
+            repository.pushVoipVideoFrame(
+                callId = callId,
+                senderUid = myUid,
+                seq = videoSeq.getAndIncrement(),
+                encryptedPayload = "VIDEO_OFF"
+            )
         }
     }
 
@@ -199,15 +309,44 @@ class TellmeVoipEngine(
     fun stop() {
         isRunning = false
         activeCallId = null
+        activeRoomId = null
+        activeMyUid = null
+        activeScope = null
         captureJob?.cancel()
         playbackJob?.cancel()
+        videoPlaybackJob?.cancel()
         captureJob = null
         playbackJob = null
+        videoPlaybackJob = null
+        videoUploadBusy.set(false)
+        _remoteVideoBitmap.value = null
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         runCatching {
             @Suppress("DEPRECATION")
             audioManager?.isSpeakerphoneOn = false
             audioManager?.mode = AudioManager.MODE_NORMAL
+        }
+    }
+
+    /**
+     * Soft noise gate + gentle peak limiter to keep voice clear without clipping.
+     */
+    private fun applyVoiceClarityFilter(samples: ShortArray, count: Int) {
+        var peak = 0
+        for (i in 0 until count) {
+            val a = abs(samples[i].toInt())
+            if (a > peak) peak = a
+        }
+        if (peak < 180) {
+            // Very low background hum below noise floor -> silence cleanly
+            for (i in 0 until count) samples[i] = 0
+            return
+        }
+        if (peak in 180..7000) {
+            val gain = (12000f / peak.toFloat()).coerceAtMost(2.2f)
+            for (i in 0 until count) {
+                samples[i] = (samples[i] * gain).toInt().coerceIn(-32000, 32000).toShort()
+            }
         }
     }
 

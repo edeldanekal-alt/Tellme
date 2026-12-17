@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -8,6 +9,8 @@ import com.example.data.AppLockConfig
 import com.example.data.AppLockMode
 import com.example.data.AppThemeMode
 import com.example.data.AttachmentType
+import com.example.data.CallLogDirection
+import com.example.data.CallLogEntry
 import com.example.data.ChatAttachment
 import com.example.data.ChatMessage
 import com.example.data.FirebasePushIdDecoder
@@ -15,6 +18,7 @@ import com.example.data.ForwardPayload
 import com.example.data.FriendRequest
 import com.example.data.GoogleDriveBackupHelper
 import com.example.data.MediaAttachmentHelper
+import com.example.data.MessageDeliveryState
 import com.example.data.PrivateMessage
 import com.example.data.TellmeCrypto
 import com.example.data.TellmePreferences
@@ -23,6 +27,7 @@ import com.example.data.TellmeRingtone
 import com.example.data.TellmeUser
 import com.example.data.VoipCallSession
 import com.example.data.VoipCallStatus
+import com.example.data.VoipCallType
 import com.example.notifications.TellmeNotificationHelper
 import com.example.notifications.TellmeSoundPlayer
 import com.example.voip.TellmeVoipEngine
@@ -42,6 +47,21 @@ enum class MainTab {
     PUBLIC_CHAT,
     FRIENDS
 }
+
+enum class BannerKind {
+    MESSAGE,
+    FRIEND_REQUEST,
+    VOICE_CALL,
+    VIDEO_CALL
+}
+
+data class InAppBannerAlert(
+    val id: String,
+    val kind: BannerKind,
+    val title: String,
+    val body: String,
+    val targetFriend: TellmeUser? = null
+)
 
 data class TellmeUiState(
     val showSplash: Boolean = true,
@@ -93,14 +113,18 @@ data class TellmeUiState(
     val addFriendIsError: Boolean = false,
     val inspectedFriendProfile: TellmeUser? = null,
 
-    // Forward & Toast Feedback
+    // Forward, Heads-Up Banner & Toast Feedback
     val pendingForwardPayload: ForwardPayload? = null,
+    val topBannerAlert: InAppBannerAlert? = null,
     val toastFeedback: String? = null,
 
-    // VoIP Call State
+    // VoIP Voice / Video Call & Call Logs
     val activeCall: VoipCallSession? = null,
     val isCallMuted: Boolean = false,
     val isCallSpeakerOn: Boolean = false,
+    val isVideoCallCameraOn: Boolean = true,
+    val useFrontCamera: Boolean = true,
+    val callLogs: List<CallLogEntry> = emptyList(),
 
     // Public chat (chat-umum)
     val publicMessages: List<ChatMessage> = emptyList(),
@@ -128,12 +152,16 @@ class ChatViewModel @JvmOverloads constructor(
     val uiState: StateFlow<TellmeUiState> = _uiState.asStateFlow()
 
     private val voipEngine = TellmeVoipEngine(application.applicationContext, repository)
+    val remoteVideoBitmap: StateFlow<Bitmap?> = voipEngine.remoteVideoBitmap
     private var voipStartedCallId: String? = null
+    private var callConnectedAtMillis: Long = 0L
+    private val loggedCallIds = mutableSetOf<String>()
 
     private var pendingPublicMessages = listOf<ChatMessage>()
     private var pendingPrivateMessages = listOf<PrivateMessage>()
     private var activeAuthUid: String? = null
     private var hiddenMessagesJob: Job? = null
+    private var bannerDismissJob: Job? = null
     private var appLockInitialized = false
     private var suppressNextBackgroundLock = false
 
@@ -247,14 +275,36 @@ class ChatViewModel @JvmOverloads constructor(
         _uiState.update { it.copy(toastFeedback = null) }
     }
 
+    fun dismissTopBannerAlert() {
+        bannerDismissJob?.cancel()
+        _uiState.update { it.copy(topBannerAlert = null) }
+    }
+
+    private fun showTopBanner(alert: InAppBannerAlert, autoDismissMillis: Long = 4500L) {
+        bannerDismissJob?.cancel()
+        _uiState.update { it.copy(topBannerAlert = alert) }
+        if (autoDismissMillis > 0L) {
+            bannerDismissJob = viewModelScope.launch {
+                delay(autoDismissMillis)
+                _uiState.update { current ->
+                    if (current.topBannerAlert?.id == alert.id) current.copy(topBannerAlert = null)
+                    else current
+                }
+            }
+        }
+    }
+
     fun onAuthUserChanged(firebaseUser: FirebaseUser?) {
         val newUid = firebaseUser?.uid
         if (newUid == null) {
             activeAuthUid = null
             hiddenMessagesJob?.cancel()
             hiddenMessagesJob = null
+            bannerDismissJob?.cancel()
             voipEngine.stop()
             voipStartedCallId = null
+            callConnectedAtMillis = 0L
+            loggedCallIds.clear()
             TellmeSoundPlayer.stopCallRingTone()
             pendingPublicMessages = emptyList()
             pendingPrivateMessages = emptyList()
@@ -324,6 +374,7 @@ class ChatViewModel @JvmOverloads constructor(
                         if (!remoteHidden.isNullOrEmpty()) {
                             preferences.hideMessagesForUser(profile.uid, remoteHidden)
                         }
+                        refreshCallLogs(profile.uid)
                         refreshFriendsAndRequests(profile.uid)
                         refreshPublicMessages(profile)
                     }
@@ -420,7 +471,11 @@ class ChatViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             when (tab) {
                 MainTab.PUBLIC_CHAT -> refreshPublicMessages(user)
-                MainTab.CHATS, MainTab.FRIENDS -> refreshFriendsAndRequests(user.uid)
+                MainTab.CHATS -> {
+                    refreshFriendsAndRequests(user.uid)
+                    refreshCallLogs(user.uid)
+                }
+                MainTab.FRIENDS -> refreshFriendsAndRequests(user.uid)
             }
         }
     }
@@ -970,14 +1025,27 @@ class ChatViewModel @JvmOverloads constructor(
                     val unseenReq = newReqs.firstOrNull { it.fromUid !in seenFriendRequestUids }
                     seenFriendRequestUids.addAll(newReqs.map { it.fromUid })
                     if (unseenReq != null) {
-                        TellmeNotificationHelper.showIncomingMessageNotification(
+                        TellmeNotificationHelper.showIncomingFriendRequestNotification(
                             context = getApplication<Application>().applicationContext,
-                            title = "Permintaan Pertemanan Baru",
-                            body = "${unseenReq.fromUsername} ingin menambahkan Anda sebagai teman.",
+                            fromUsername = unseenReq.fromUsername,
                             notificationId = 3000 + unseenReq.fromUid.hashCode(),
                             ringtone = _uiState.value.selectedRingtone
                         )
+                        showTopBanner(
+                            InAppBannerAlert(
+                                id = "req_${unseenReq.fromUid}_${unseenReq.createdAt}",
+                                kind = BannerKind.FRIEND_REQUEST,
+                                title = "Permintaan Pertemanan Baru",
+                                body = "${unseenReq.fromUsername} ingin menambahkan Anda sebagai teman."
+                            )
+                        )
                     }
+                }
+
+                val latestCallLogs = if (pollTick % 4 == 0 || _uiState.value.callLogs.isEmpty()) {
+                    repository.fetchCallLogs(myUid).getOrElse { _uiState.value.callLogs }
+                } else {
+                    _uiState.value.callLogs
                 }
 
                 _uiState.update { state ->
@@ -985,6 +1053,7 @@ class ChatViewModel @JvmOverloads constructor(
                         friends = list,
                         incomingFriendRequests = newReqs,
                         blockedUsers = blocked,
+                        callLogs = latestCallLogs,
                         activePrivateFriend = updatedActiveFriend ?: state.activePrivateFriend,
                         isLoadingFriends = false,
                         isOnline = true
@@ -1062,7 +1131,8 @@ class ChatViewModel @JvmOverloads constructor(
                 myUsername = user.username,
                 friendUid = friend.uid,
                 text = payload.text,
-                attachment = payload.attachment
+                attachment = payload.attachment,
+                friendVisibleOnline = friend.isVisibleOnline
             )
             res.fold(
                 onSuccess = {
@@ -1291,20 +1361,41 @@ class ChatViewModel @JvmOverloads constructor(
                             !state.showSettings &&
                             state.selectedTab == MainTab.PUBLIC_CHAT
                         if (!isWatchingPublic) {
+                            val notifTitle = "Chat Umum • ${latest.sender}"
+                            val notifBody = latest.text.ifBlank { attachmentSummary(latest.attachment) }
                             TellmeNotificationHelper.showIncomingMessageNotification(
                                 context = getApplication<Application>().applicationContext,
-                                title = "Chat Umum • ${latest.sender}",
-                                body = latest.text.ifBlank { attachmentSummary(latest.attachment) },
+                                title = notifTitle,
+                                body = notifBody,
                                 notificationId = 1001,
                                 ringtone = state.selectedRingtone
+                            )
+                            showTopBanner(
+                                InAppBannerAlert(
+                                    id = "pub_${latest.id}",
+                                    kind = BannerKind.MESSAGE,
+                                    title = notifTitle,
+                                    body = notifBody
+                                )
                             )
                         }
                     }
                 }
 
+                val currentFriends = _uiState.value.friends
+                val publicTickState = when {
+                    user.stealthMode -> MessageDeliveryState.SENT_OFFLINE_SINGLE
+                    currentFriends.isNotEmpty() && currentFriends.none { it.isVisibleOnline } ->
+                        MessageDeliveryState.SENT_OFFLINE_SINGLE
+                    else -> MessageDeliveryState.DELIVERED_DOUBLE_GRAY
+                }
+                val resolvedServerMessages = serverMessages.map { msg ->
+                    msg.copy(deliveryState = publicTickState)
+                }
+
                 _uiState.update { state ->
                     state.copy(
-                        publicMessages = serverMessages + pendingPublicMessages,
+                        publicMessages = resolvedServerMessages + pendingPublicMessages,
                         isOnline = true,
                         isInitialPublicLoading = false
                     )
@@ -1412,12 +1503,14 @@ class ChatViewModel @JvmOverloads constructor(
         }
 
         viewModelScope.launch {
+            val latestFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
             val result = repository.sendPrivateMessage(
                 myUid = user.uid,
                 myUsername = user.username,
                 friendUid = friend.uid,
                 text = text,
-                attachment = attachment
+                attachment = attachment,
+                friendVisibleOnline = latestFriend.isVisibleOnline
             )
             pendingPrivateMessages = pendingPrivateMessages.filterNot { it.id == optimistic.id }
 
@@ -1489,7 +1582,12 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     private suspend fun refreshPrivateMessages(user: TellmeUser, friend: TellmeUser) {
-        val result = repository.fetchPrivateMessages(user.uid, friend.uid)
+        val currentFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
+        val result = repository.fetchPrivateMessages(
+            myUid = user.uid,
+            friendUid = friend.uid,
+            friendVisibleOnline = currentFriend.isVisibleOnline
+        )
         result.fold(
             onSuccess = { serverMessages ->
                 val seenSet = seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }
@@ -1498,6 +1596,14 @@ class ChatViewModel @JvmOverloads constructor(
                     seenSet.addAll(serverMessages.map { it.id })
                 } else {
                     seenSet.addAll(serverMessages.map { it.id })
+                }
+
+                // Mark incoming messages as read only when my own stealth mode is OFF
+                val latestPeerMsgTs = serverMessages
+                    .filter { it.senderUid == friend.uid }
+                    .maxOfOrNull { it.timestampMillis } ?: 0L
+                if (latestPeerMsgTs > 0L && !user.stealthMode) {
+                    repository.markPrivateChatRead(user.uid, friend.uid, latestPeerMsgTs)
                 }
 
                 _uiState.update { state ->
@@ -1526,7 +1632,11 @@ class ChatViewModel @JvmOverloads constructor(
     ) {
         val ringtone = _uiState.value.selectedRingtone
         friends.take(10).forEach { friend ->
-            val result = repository.fetchPrivateMessages(user.uid, friend.uid)
+            val result = repository.fetchPrivateMessages(
+                myUid = user.uid,
+                friendUid = friend.uid,
+                friendVisibleOnline = friend.isVisibleOnline
+            )
             val msgs = result.getOrNull() ?: return@forEach
             val seenSet = seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }
             if (!initializedPrivateRooms.contains(friend.uid)) {
@@ -1539,12 +1649,27 @@ class ChatViewModel @JvmOverloads constructor(
                 seenSet.addAll(msgs.map { it.id })
                 val latest = incoming.lastOrNull()
                 if (latest != null) {
+                    if (!user.stealthMode) {
+                        val maxTs = incoming.maxOfOrNull { it.timestampMillis } ?: System.currentTimeMillis()
+                        repository.markPrivateChatDelivered(user.uid, friend.uid, maxTs)
+                    }
+                    val notifTitle = "Pesan dari ${friend.username}"
+                    val notifBody = latest.text.ifBlank { attachmentSummary(latest.attachment) }
                     TellmeNotificationHelper.showIncomingMessageNotification(
                         context = getApplication<Application>().applicationContext,
-                        title = "Pesan dari ${friend.username}",
-                        body = latest.text.ifBlank { attachmentSummary(latest.attachment) },
+                        title = notifTitle,
+                        body = notifBody,
                         notificationId = 2000 + friend.uid.hashCode(),
                         ringtone = ringtone
+                    )
+                    showTopBanner(
+                        InAppBannerAlert(
+                            id = "priv_${latest.id}",
+                            kind = BannerKind.MESSAGE,
+                            title = notifTitle,
+                            body = notifBody,
+                            targetFriend = friend
+                        )
                     )
                 }
             }
@@ -1552,22 +1677,90 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     // =====================================================================
-    // ENCRYPTED VOIP CALL LIFECYCLE
+    // ENCRYPTED VOIP VOICE / VIDEO CALL LIFECYCLE & CALL LOGS
     // =====================================================================
 
+    private suspend fun refreshCallLogs(myUid: String) {
+        val res = repository.fetchCallLogs(myUid)
+        res.onSuccess { logs ->
+            _uiState.update { it.copy(callLogs = logs) }
+        }
+    }
+
+    fun deleteCallLog(logId: String) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            repository.deleteCallLog(user.uid, logId)
+            _uiState.update { state ->
+                state.copy(callLogs = state.callLogs.filterNot { it.id == logId })
+            }
+        }
+    }
+
+    private fun recordCallLogIfNeeded(
+        session: VoipCallSession,
+        myUid: String,
+        endedByRemoteStatus: VoipCallStatus? = null
+    ) {
+        if (session.callId.isBlank() || !loggedCallIds.add(session.callId)) return
+        val wasConnected = callConnectedAtMillis > 0L
+        val durationSec = if (wasConnected) {
+            ((System.currentTimeMillis() - callConnectedAtMillis) / 1000L).toInt().coerceAtLeast(1)
+        } else {
+            0
+        }
+        val direction = when {
+            session.callerUid == myUid -> CallLogDirection.OUTGOING
+            wasConnected -> CallLogDirection.INCOMING
+            endedByRemoteStatus == VoipCallStatus.DECLINED -> CallLogDirection.MISSED
+            else -> CallLogDirection.MISSED
+        }
+        val entry = CallLogEntry(
+            id = session.callId,
+            peerUid = session.peerUid(myUid),
+            peerName = session.peerName(myUid),
+            peerFoto = session.peerFoto(myUid),
+            callType = session.callType,
+            direction = direction,
+            timestampMillis = session.createdAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            durationSec = durationSec
+        )
+        _uiState.update { state ->
+            state.copy(
+                callLogs = (listOf(entry) + state.callLogs.filterNot { it.id == entry.id })
+                    .sortedByDescending { it.timestampMillis }
+            )
+        }
+        viewModelScope.launch {
+            repository.saveCallLog(myUid, entry)
+        }
+    }
+
     fun startVoiceCall(friend: TellmeUser) {
+        startCall(friend, VoipCallType.AUDIO)
+    }
+
+    fun startVideoCall(friend: TellmeUser) {
+        startCall(friend, VoipCallType.VIDEO)
+    }
+
+    private fun startCall(friend: TellmeUser, callType: VoipCallType) {
         val user = _uiState.value.currentUser ?: return
         if (_uiState.value.activeCall != null) return
         viewModelScope.launch {
-            val res = repository.initiateVoipCall(user, friend)
+            val res = repository.initiateVoipCall(user, friend, callType)
             res.fold(
                 onSuccess = { session ->
                     voipStartedCallId = null
+                    callConnectedAtMillis = 0L
+                    val isVideo = callType == VoipCallType.VIDEO
                     _uiState.update {
                         it.copy(
                             activeCall = session,
                             isCallMuted = false,
-                            isCallSpeakerOn = false
+                            isCallSpeakerOn = isVideo,
+                            isVideoCallCameraOn = true,
+                            useFrontCamera = true
                         )
                     }
                     TellmeSoundPlayer.startCallRingTone(
@@ -1578,7 +1771,7 @@ class ChatViewModel @JvmOverloads constructor(
                 },
                 onFailure = { err ->
                     _uiState.update {
-                        it.copy(toastFeedback = err.message ?: "Gagal memulai panggilan VoIP")
+                        it.copy(toastFeedback = err.message ?: "Gagal memulai panggilan")
                     }
                 }
             )
@@ -1593,25 +1786,45 @@ class ChatViewModel @JvmOverloads constructor(
             getApplication<Application>().applicationContext,
             9001
         )
+        dismissTopBannerAlert()
         viewModelScope.launch {
             repository.updateCallStatus(session, VoipCallStatus.CONNECTED)
             val connected = session.copy(status = VoipCallStatus.CONNECTED)
-            _uiState.update { it.copy(activeCall = connected) }
+            val isVideo = connected.callType == VoipCallType.VIDEO
+            _uiState.update {
+                it.copy(
+                    activeCall = connected,
+                    isCallSpeakerOn = isVideo || it.isCallSpeakerOn,
+                    isVideoCallCameraOn = true,
+                    useFrontCamera = true
+                )
+            }
             startVoipEngineIfNeeded(connected, user.uid)
         }
     }
 
     fun declineIncomingCall() {
         val session = _uiState.value.activeCall ?: return
+        val user = _uiState.value.currentUser
         TellmeSoundPlayer.stopCallRingTone()
         TellmeNotificationHelper.cancelNotification(
             getApplication<Application>().applicationContext,
             9001
         )
+        dismissTopBannerAlert()
+        if (user != null) {
+            recordCallLogIfNeeded(session, user.uid, VoipCallStatus.DECLINED)
+        }
         voipEngine.stop()
         voipStartedCallId = null
+        callConnectedAtMillis = 0L
         _uiState.update {
-            it.copy(activeCall = null, isCallMuted = false, isCallSpeakerOn = false)
+            it.copy(
+                activeCall = null,
+                isCallMuted = false,
+                isCallSpeakerOn = false,
+                isVideoCallCameraOn = true
+            )
         }
         viewModelScope.launch {
             repository.updateCallStatus(session, VoipCallStatus.DECLINED)
@@ -1620,15 +1833,26 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun endActiveCall() {
         val session = _uiState.value.activeCall ?: return
+        val user = _uiState.value.currentUser
         TellmeSoundPlayer.stopCallRingTone()
         TellmeNotificationHelper.cancelNotification(
             getApplication<Application>().applicationContext,
             9001
         )
+        dismissTopBannerAlert()
+        if (user != null) {
+            recordCallLogIfNeeded(session, user.uid, VoipCallStatus.ENDED)
+        }
         voipEngine.stop()
         voipStartedCallId = null
+        callConnectedAtMillis = 0L
         _uiState.update {
-            it.copy(activeCall = null, isCallMuted = false, isCallSpeakerOn = false)
+            it.copy(
+                activeCall = null,
+                isCallMuted = false,
+                isCallSpeakerOn = false,
+                isVideoCallCameraOn = true
+            )
         }
         viewModelScope.launch {
             repository.updateCallStatus(session, VoipCallStatus.ENDED)
@@ -1647,6 +1871,24 @@ class ChatViewModel @JvmOverloads constructor(
         _uiState.update { it.copy(isCallSpeakerOn = next) }
     }
 
+    fun toggleCallCamera() {
+        val next = !_uiState.value.isVideoCallCameraOn
+        _uiState.update { it.copy(isVideoCallCameraOn = next) }
+        if (!next) {
+            voipEngine.notifyLocalVideoPaused()
+        }
+    }
+
+    fun flipCallCamera() {
+        _uiState.update { it.copy(useFrontCamera = !it.useFrontCamera) }
+    }
+
+    fun sendLocalVideoFrame(jpegBytes: ByteArray) {
+        if (_uiState.value.isVideoCallCameraOn) {
+            voipEngine.sendLocalVideoFrame(jpegBytes)
+        }
+    }
+
     private suspend fun pollVoipCallState(user: TellmeUser) {
         val currentCall = _uiState.value.activeCall
         if (currentCall == null) {
@@ -1656,18 +1898,32 @@ class ChatViewModel @JvmOverloads constructor(
                 if (blocked) {
                     repository.updateCallStatus(incoming, VoipCallStatus.DECLINED)
                 } else {
+                    val isVideo = incoming.callType == VoipCallType.VIDEO
+                    callConnectedAtMillis = 0L
                     _uiState.update {
                         it.copy(
                             activeCall = incoming,
                             isCallMuted = false,
-                            isCallSpeakerOn = false
+                            isCallSpeakerOn = isVideo,
+                            isVideoCallCameraOn = true,
+                            useFrontCamera = true
                         )
                     }
                     val callRingtone = _uiState.value.selectedCallRingtone
                     TellmeNotificationHelper.showIncomingCallNotification(
                         context = getApplication<Application>().applicationContext,
                         callerName = incoming.callerName,
-                        callRingtone = callRingtone
+                        callRingtone = callRingtone,
+                        isVideoCall = isVideo
+                    )
+                    showTopBanner(
+                        InAppBannerAlert(
+                            id = "call_${incoming.callId}",
+                            kind = if (isVideo) BannerKind.VIDEO_CALL else BannerKind.VOICE_CALL,
+                            title = if (isVideo) "Video Call Masuk" else "Panggilan Suara Masuk",
+                            body = "${incoming.callerName} sedang memanggil Anda…"
+                        ),
+                        autoDismissMillis = 15_000L
                     )
                     TellmeSoundPlayer.startCallRingTone(
                         context = getApplication<Application>().applicationContext,
@@ -1687,8 +1943,11 @@ class ChatViewModel @JvmOverloads constructor(
                     getApplication<Application>().applicationContext,
                     9001
                 )
+                dismissTopBannerAlert()
+                recordCallLogIfNeeded(currentCall, user.uid, remote?.status)
                 voipEngine.stop()
                 voipStartedCallId = null
+                callConnectedAtMillis = 0L
                 val reason = if (remote?.status == VoipCallStatus.DECLINED) {
                     "Panggilan ditolak"
                 } else {
@@ -1699,6 +1958,7 @@ class ChatViewModel @JvmOverloads constructor(
                         activeCall = null,
                         isCallMuted = false,
                         isCallSpeakerOn = false,
+                        isVideoCallCameraOn = true,
                         toastFeedback = reason
                     )
                 }
@@ -1708,6 +1968,7 @@ class ChatViewModel @JvmOverloads constructor(
                     getApplication<Application>().applicationContext,
                     9001
                 )
+                dismissTopBannerAlert()
                 _uiState.update { it.copy(activeCall = remote) }
                 startVoipEngineIfNeeded(remote, user.uid)
             }
@@ -1717,13 +1978,16 @@ class ChatViewModel @JvmOverloads constructor(
     private fun startVoipEngineIfNeeded(session: VoipCallSession, myUid: String) {
         if (voipStartedCallId == session.callId) return
         voipStartedCallId = session.callId
+        callConnectedAtMillis = System.currentTimeMillis()
+        val isVideo = session.callType == VoipCallType.VIDEO
         voipEngine.start(
             scope = viewModelScope,
             callId = session.callId,
             roomId = session.roomId,
             myUid = myUid,
             peerUid = session.peerUid(myUid),
-            speakerOn = _uiState.value.isCallSpeakerOn
+            speakerOn = _uiState.value.isCallSpeakerOn || isVideo,
+            isVideoCall = isVideo
         )
     }
 

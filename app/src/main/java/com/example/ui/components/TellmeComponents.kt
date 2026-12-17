@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
@@ -111,6 +112,7 @@ import com.example.data.AttachmentType
 import com.example.data.ChatAttachment
 import com.example.data.ForwardPayload
 import com.example.data.MediaAttachmentHelper
+import com.example.data.MessageDeliveryState
 import com.example.data.TellmeUser
 import com.example.ui.theme.SenderNamePalette
 import com.example.ui.theme.TellmeDarkGreen
@@ -228,6 +230,11 @@ fun WhatsAppBubbleItem(
     isPending: Boolean,
     showSenderName: Boolean,
     attachment: ChatAttachment? = null,
+    deliveryState: MessageDeliveryState = if (isPending) {
+        MessageDeliveryState.PENDING
+    } else {
+        MessageDeliveryState.DELIVERED_DOUBLE_GRAY
+    },
     canDeleteForEveryone: Boolean = isMine,
     onSaveAttachment: ((String, ChatAttachment) -> Unit)? = null,
     onForwardMessage: ((ForwardPayload) -> Unit)? = null,
@@ -455,19 +462,36 @@ fun WhatsAppBubbleItem(
                         )
                         if (isMine) {
                             Spacer(modifier = Modifier.width(4.dp))
+                            val effectiveState = if (isPending) MessageDeliveryState.PENDING else deliveryState
+                            val (tickIcon, tickTint, tickDesc) = when (effectiveState) {
+                                MessageDeliveryState.PENDING -> Triple(
+                                    Icons.Rounded.Schedule,
+                                    TellmeThemeColors.textSecondary,
+                                    "Mengirim"
+                                )
+                                MessageDeliveryState.SENT_OFFLINE_SINGLE -> Triple(
+                                    Icons.Rounded.Done,
+                                    TellmeThemeColors.textSecondary,
+                                    "Terkirim (penerima offline atau mode stealth)"
+                                )
+                                MessageDeliveryState.DELIVERED_DOUBLE_GRAY -> Triple(
+                                    Icons.Rounded.DoneAll,
+                                    TellmeThemeColors.textSecondary,
+                                    "Terkirim, belum dibaca"
+                                )
+                                MessageDeliveryState.READ_DOUBLE_BLUE -> Triple(
+                                    Icons.Rounded.DoneAll,
+                                    TellmeReadTickBlue,
+                                    "Sudah dibaca"
+                                )
+                            }
                             Icon(
-                                imageVector = if (isPending) {
-                                    Icons.Rounded.Schedule
-                                } else {
-                                    Icons.Rounded.DoneAll
-                                },
-                                contentDescription = null,
-                                tint = if (isPending) {
-                                    TellmeThemeColors.textSecondary
-                                } else {
-                                    TellmeReadTickBlue
-                                },
-                                modifier = Modifier.size(15.dp)
+                                imageVector = tickIcon,
+                                contentDescription = tickDesc,
+                                tint = tickTint,
+                                modifier = Modifier
+                                    .size(15.dp)
+                                    .testTag("msg_tick_${effectiveState.name}")
                             )
                         }
                     }

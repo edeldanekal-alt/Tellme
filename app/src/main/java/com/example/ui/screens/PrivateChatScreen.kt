@@ -38,6 +38,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -125,6 +126,7 @@ fun PrivateChatScreen(
     onDeleteForEveryone: (String) -> Unit,
     onInspectFriendProfile: (TellmeUser) -> Unit,
     onStartVoiceCall: (TellmeUser) -> Unit,
+    onStartVideoCall: (TellmeUser) -> Unit,
     onBlockFriend: (TellmeUser) -> Unit,
     onDismissError: () -> Unit,
     modifier: Modifier = Modifier
@@ -172,6 +174,18 @@ fun PrivateChatScreen(
     ) { granted ->
         if (granted) {
             onStartVoiceCall(friend)
+        }
+    }
+
+    val videoCallPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micOk = results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val camOk = results[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (micOk && camOk) {
+            onStartVideoCall(friend)
         }
     }
 
@@ -306,6 +320,36 @@ fun PrivateChatScreen(
                         Icon(
                             imageVector = Icons.Rounded.Call,
                             contentDescription = stringResource(id = R.string.voip_call_cd),
+                            tint = Color.White
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            val micGranted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            val camGranted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.CAMERA
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (micGranted && camGranted) {
+                                onStartVideoCall(friend)
+                            } else {
+                                videoCallPermissionLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.RECORD_AUDIO,
+                                        Manifest.permission.CAMERA
+                                    )
+                                )
+                            }
+                        },
+                        modifier = Modifier.testTag("private_video_call_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Videocam,
+                            contentDescription = stringResource(id = R.string.voip_video_call_cd),
                             tint = Color.White
                         )
                     }
@@ -471,6 +515,7 @@ fun PrivateChatScreen(
                                     isPending = msg.isPending,
                                     showSenderName = false,
                                     attachment = msg.attachment,
+                                    deliveryState = msg.deliveryState,
                                     canDeleteForEveryone = isMine,
                                     onSaveAttachment = onSaveAttachment,
                                     onForwardMessage = onForwardMessage,

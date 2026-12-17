@@ -13,20 +13,43 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -38,10 +61,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -49,7 +75,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aistudio.tellme.kqmtxz.R
 import com.example.auth.GoogleAuthHelper
 import com.example.data.AppThemeMode
+import com.example.data.VoipCallType
+import com.example.ui.BannerKind
 import com.example.ui.ChatViewModel
+import com.example.ui.MainTab
 import com.example.ui.components.ForwardMessageDialog
 import com.example.ui.components.FriendProfilePhotoDialog
 import com.example.ui.screens.AppLockGateScreen
@@ -63,7 +92,9 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SplashScreen
 import com.example.ui.screens.VoiceCallScreen
 import com.example.ui.theme.TellmeDarkGreen
+import com.example.ui.theme.TellmeGlassHighlight
 import com.example.ui.theme.TellmeSendGreen
+import com.example.ui.theme.TellmeTealGreen
 import com.example.ui.theme.TellmeTheme
 import com.example.ui.theme.TellmeThemeColors
 import com.google.firebase.auth.FirebaseAuth
@@ -89,6 +120,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+            val remoteVideoBitmap by viewModel.remoteVideoBitmap.collectAsStateWithLifecycle()
             val isDarkMode = uiState.themeMode == AppThemeMode.DARK
 
             TellmeTheme(darkTheme = isDarkMode) {
@@ -115,6 +147,20 @@ class MainActivity : ComponentActivity() {
                     contract = ActivityResultContracts.RequestPermission()
                 ) { granted ->
                     if (granted) {
+                        viewModel.acceptIncomingCall()
+                    } else {
+                        viewModel.declineIncomingCall()
+                    }
+                }
+
+                val voipAcceptVideoLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestMultiplePermissions()
+                ) { results ->
+                    val micOk = results[Manifest.permission.RECORD_AUDIO] == true ||
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    val camOk = results[Manifest.permission.CAMERA] == true ||
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                    if (micOk && camOk) {
                         viewModel.acceptIncomingCall()
                     } else {
                         viewModel.declineIncomingCall()
@@ -353,12 +399,30 @@ class MainActivity : ComponentActivity() {
                                         myUid = me.uid,
                                         isMuted = uiState.isCallMuted,
                                         isSpeakerOn = uiState.isCallSpeakerOn,
+                                        remoteVideoBitmap = remoteVideoBitmap,
+                                        isCameraEnabled = uiState.isVideoCallCameraOn,
+                                        useFrontCamera = uiState.useFrontCamera,
                                         onAcceptCall = {
                                             val micGranted = ContextCompat.checkSelfPermission(
                                                 context,
                                                 Manifest.permission.RECORD_AUDIO
                                             ) == PackageManager.PERMISSION_GRANTED
-                                            if (micGranted) {
+                                            if (call.callType == VoipCallType.VIDEO) {
+                                                val camGranted = ContextCompat.checkSelfPermission(
+                                                    context,
+                                                    Manifest.permission.CAMERA
+                                                ) == PackageManager.PERMISSION_GRANTED
+                                                if (micGranted && camGranted) {
+                                                    viewModel.acceptIncomingCall()
+                                                } else {
+                                                    voipAcceptVideoLauncher.launch(
+                                                        arrayOf(
+                                                            Manifest.permission.RECORD_AUDIO,
+                                                            Manifest.permission.CAMERA
+                                                        )
+                                                    )
+                                                }
+                                            } else if (micGranted) {
                                                 viewModel.acceptIncomingCall()
                                             } else {
                                                 voipAcceptMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -367,7 +431,10 @@ class MainActivity : ComponentActivity() {
                                         onDeclineCall = viewModel::declineIncomingCall,
                                         onEndCall = viewModel::endActiveCall,
                                         onToggleMute = viewModel::toggleCallMute,
-                                        onToggleSpeaker = viewModel::toggleCallSpeaker
+                                        onToggleSpeaker = viewModel::toggleCallSpeaker,
+                                        onToggleCamera = viewModel::toggleCallCamera,
+                                        onFlipCamera = viewModel::flipCallCamera,
+                                        onSendVideoFrame = viewModel::sendLocalVideoFrame
                                     )
                                 }
                             }
@@ -450,6 +517,7 @@ class MainActivity : ComponentActivity() {
                                         onDeleteForEveryone = viewModel::deletePrivateMessageForEveryone,
                                         onInspectFriendProfile = viewModel::inspectFriendProfile,
                                         onStartVoiceCall = viewModel::startVoiceCall,
+                                        onStartVideoCall = viewModel::startVideoCall,
                                         onBlockFriend = viewModel::blockUser,
                                         onDismissError = viewModel::clearPrivateChatError
                                     )
@@ -480,8 +548,109 @@ class MainActivity : ComponentActivity() {
                                 onForwardMessage = viewModel::openForwardPicker,
                                 onDeletePublicMessageForMe = viewModel::deleteMessageForMe,
                                 onDeletePublicMessageForEveryone = viewModel::deletePublicMessageForEveryone,
-                                onDismissPublicError = viewModel::clearPublicChatError
+                                onDismissPublicError = viewModel::clearPublicChatError,
+                                onStartVoiceCallFromLog = viewModel::startVoiceCall,
+                                onStartVideoCallFromLog = viewModel::startVideoCall,
+                                onDeleteCallLog = viewModel::deleteCallLog
                             )
+                        }
+
+                        // Floating Top-of-Screen Heads-Up Notification Banner
+                        val topBanner = uiState.topBannerAlert
+                        AnimatedVisibility(
+                            visible = topBanner != null && target != "app_lock" && target != "splash" && target != "voice_call",
+                            enter = slideInVertically { -it } + fadeIn(),
+                            exit = slideOutVertically { -it } + fadeOut(),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .statusBarsPadding()
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            if (topBanner != null) {
+                                val bannerIcon = when (topBanner.kind) {
+                                    BannerKind.MESSAGE -> Icons.Rounded.NotificationsActive
+                                    BannerKind.FRIEND_REQUEST -> Icons.Rounded.PersonAdd
+                                    BannerKind.VOICE_CALL -> Icons.Rounded.Call
+                                    BannerKind.VIDEO_CALL -> Icons.Rounded.Videocam
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = TellmeDarkGreen,
+                                    shadowElevation = 10.dp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, TellmeGlassHighlight, RoundedCornerShape(18.dp))
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .clickable {
+                                            viewModel.dismissTopBannerAlert()
+                                            when (topBanner.kind) {
+                                                BannerKind.MESSAGE -> {
+                                                    val targetFriend = topBanner.targetFriend
+                                                    if (targetFriend != null) {
+                                                        viewModel.openPrivateChat(targetFriend)
+                                                    } else {
+                                                        viewModel.closeMyProfile()
+                                                        viewModel.closeSettings()
+                                                        viewModel.selectTab(MainTab.PUBLIC_CHAT)
+                                                    }
+                                                }
+                                                BannerKind.FRIEND_REQUEST -> {
+                                                    viewModel.closeMyProfile()
+                                                    viewModel.closeSettings()
+                                                    viewModel.closePrivateChat()
+                                                    viewModel.selectTab(MainTab.FRIENDS)
+                                                }
+                                                BannerKind.VOICE_CALL, BannerKind.VIDEO_CALL -> Unit
+                                            }
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = TellmeTealGreen,
+                                            modifier = Modifier.size(38.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = bannerIcon,
+                                                    contentDescription = null,
+                                                    tint = androidx.compose.ui.graphics.Color.White,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = topBanner.title,
+                                                style = MaterialTheme.typography.titleSmall.copy(
+                                                    fontWeight = FontWeight.Bold
+                                                ),
+                                                color = androidx.compose.ui.graphics.Color.White,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = topBanner.body,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.88f),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(onClick = viewModel::dismissTopBannerAlert) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Tutup notifikasi",
+                                                tint = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         // Friend Full Photo + PIN Dialog
