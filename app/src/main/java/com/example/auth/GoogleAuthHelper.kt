@@ -9,15 +9,14 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import com.example.TellmeFirebaseBootstrap
 import com.example.data.awaitResult
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -48,7 +47,8 @@ object GoogleAuthHelper {
     }
 
     suspend fun attemptAutoSignIn(context: Context): FirebaseUser? {
-        Firebase.auth.currentUser?.let { return it }
+        val firebaseAuth = TellmeFirebaseBootstrap.safeAuth(context) ?: return null
+        firebaseAuth.currentUser?.let { return it }
         val activity = context.findActivity() ?: return null
         val clientId = resolveWebClientId(context) ?: return null
 
@@ -66,10 +66,10 @@ object GoogleAuthHelper {
             val cred = credentialManager.getCredential(activity, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                val authResult = Firebase.auth
+                val authResult = firebaseAuth
                     .signInWithCredential(GoogleAuthProvider.getCredential(token, null))
                     .awaitResult()
-                authResult.user ?: Firebase.auth.currentUser
+                authResult.user ?: firebaseAuth.currentUser
             } else {
                 null
             }
@@ -98,6 +98,15 @@ object GoogleAuthHelper {
             return
         }
 
+        val firebaseAuth = TellmeFirebaseBootstrap.safeAuth(context)
+        if (firebaseAuth == null) {
+            onError(
+                TellmeFirebaseBootstrap.getLastError()
+                    ?: "Firebase belum terinisialisasi pada aplikasi ini"
+            )
+            return
+        }
+
         val credentialManager = CredentialManager.create(context)
         val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
         val request = GetCredentialRequest.Builder()
@@ -109,10 +118,10 @@ object GoogleAuthHelper {
                 val cred = credentialManager.getCredential(activity, request).credential
                 if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                     val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                    val result = Firebase.auth
+                    val result = firebaseAuth
                         .signInWithCredential(GoogleAuthProvider.getCredential(token, null))
                         .awaitResult()
-                    val user = result.user ?: Firebase.auth.currentUser
+                    val user = result.user ?: firebaseAuth.currentUser
                     if (user != null) {
                         onSuccess(user)
                     } else {
@@ -146,7 +155,7 @@ object GoogleAuthHelper {
                 } catch (e: Exception) {
                     Log.w(AUTH_TAG, "Failed to clear credential state: ${e.message}")
                 } finally {
-                    Firebase.auth.signOut()
+                    TellmeFirebaseBootstrap.safeAuth(context)?.signOut()
                     onComplete()
                 }
             }

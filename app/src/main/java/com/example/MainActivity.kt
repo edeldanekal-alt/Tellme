@@ -66,10 +66,7 @@ import com.example.ui.theme.TellmeDarkGreen
 import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeTheme
 import com.example.ui.theme.TellmeThemeColors
-import com.google.firebase.Firebase
-import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -82,7 +79,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        runCatching { FirebaseApp.initializeApp(this) }
+        val initialFirebaseReady = TellmeFirebaseBootstrap.ensureInitialized(this)
         runCatching {
             enableEdgeToEdge(
                 statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -99,7 +96,16 @@ class MainActivity : ComponentActivity() {
                 val view = LocalView.current
                 val scope = rememberCoroutineScope()
 
-                var firebaseUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+                var isFirebaseReady by remember { mutableStateOf(initialFirebaseReady) }
+                var firebaseUser by remember {
+                    mutableStateOf(
+                        if (initialFirebaseReady) {
+                            TellmeFirebaseBootstrap.safeAuth(context)?.currentUser
+                        } else {
+                            null
+                        }
+                    )
+                }
 
                 val notifPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
@@ -123,24 +129,36 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                DisposableEffect(Unit) {
-                    val listener = FirebaseAuth.AuthStateListener { auth ->
-                        firebaseUser = auth.currentUser
-                        viewModel.onAuthUserChanged(auth.currentUser)
+                DisposableEffect(isFirebaseReady) {
+                    val authInstance = if (isFirebaseReady) {
+                        TellmeFirebaseBootstrap.safeAuth(context)
+                    } else {
+                        null
                     }
-                    Firebase.auth.addAuthStateListener(listener)
-                    onDispose { Firebase.auth.removeAuthStateListener(listener) }
+                    if (authInstance == null) {
+                        onDispose {}
+                    } else {
+                        val listener = FirebaseAuth.AuthStateListener { auth ->
+                            firebaseUser = auth.currentUser
+                            viewModel.onAuthUserChanged(auth.currentUser)
+                        }
+                        authInstance.addAuthStateListener(listener)
+                        onDispose { authInstance.removeAuthStateListener(listener) }
+                    }
                 }
 
-                LaunchedEffect(Unit) {
-                    if (Firebase.auth.currentUser == null) {
+                LaunchedEffect(isFirebaseReady) {
+                    if (!isFirebaseReady) return@LaunchedEffect
+                    val authInstance = TellmeFirebaseBootstrap.safeAuth(context) ?: return@LaunchedEffect
+                    if (authInstance.currentUser == null) {
                         val autoUser = GoogleAuthHelper.attemptAutoSignIn(context)
                         if (autoUser != null) {
                             firebaseUser = autoUser
                             viewModel.onAuthUserChanged(autoUser)
                         }
                     } else {
-                        viewModel.onAuthUserChanged(Firebase.auth.currentUser)
+                        firebaseUser = authInstance.currentUser
+                        viewModel.onAuthUserChanged(authInstance.currentUser)
                     }
                 }
 
@@ -159,6 +177,7 @@ class MainActivity : ComponentActivity() {
 
                 val screenKey = when {
                     uiState.showSplash -> "splash"
+                    !isFirebaseReady -> "firebase_init_error"
                     firebaseUser == null -> "login"
                     uiState.isProfileLoading -> "loading_profile"
                     uiState.profileLoadError != null -> "profile_error"
@@ -191,6 +210,42 @@ class MainActivity : ComponentActivity() {
                     Box(modifier = Modifier.fillMaxSize()) {
                         when (target) {
                             "splash" -> SplashScreen()
+
+                            "firebase_init_error" -> Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(TellmeThemeColors.surfaceScreenBg)
+                                    .padding(24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Text(
+                                        text = TellmeFirebaseBootstrap.getLastError()
+                                            ?: "Firebase belum terinisialisasi pada build ini.",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = TellmeThemeColors.textSecondary,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Spacer(modifier = Modifier.height(16.dp))
+                                    Button(
+                                        onClick = {
+                                            val ready = TellmeFirebaseBootstrap.ensureInitialized(context)
+                                            isFirebaseReady = ready
+                                            if (ready) {
+                                                firebaseUser = TellmeFirebaseBootstrap.safeAuth(context)?.currentUser
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = TellmeSendGreen
+                                        )
+                                    ) {
+                                        Text("Coba Lagi")
+                                    }
+                                }
+                            }
 
                             "login" -> LoginScreen(
                                 onLoginSuccess = { signedInUser ->
