@@ -10,7 +10,7 @@ workflows:
           chmod +x gradlew
       - name: Generate Debug Keystore
         script: |
-          keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -d "CN=Android Debug,O=Android,C=US"
+          keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
           ls -lh debug.keystore
       - name: Build Debug APK
         script: |
