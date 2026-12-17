@@ -1,0 +1,258 @@
+package com.example.data
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Base64
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.max
+
+object MediaAttachmentHelper {
+    private const val MAX_ATTACHMENT_BYTES = 2_500_000L // ~2.5 MB raw limit for RTDB safety
+
+    fun toCoilImageModel(photoOrDataUri: String?): Any? {
+        if (photoOrDataUri.isNullOrBlank()) return null
+        if (photoOrDataUri.startsWith("data:image", ignoreCase = true)) {
+            val commaIndex = photoOrDataUri.indexOf(',')
+            if (commaIndex > 0) {
+                val b64 = photoOrDataUri.substring(commaIndex + 1)
+                return runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+            }
+        }
+        return photoOrDataUri
+    }
+
+    fun decodeBase64Bytes(base64: String): ByteArray? {
+        if (base64.isBlank()) return null
+        val clean = if (base64.startsWith("data:", ignoreCase = true)) {
+            base64.substringAfter(',', "")
+        } else {
+            base64
+        }
+        if (clean.isBlank()) return null
+        return runCatching { Base64.decode(clean, Base64.DEFAULT) }.getOrNull()
+    }
+
+    suspend fun encodeProfileAvatar(context: Context, uri: Uri): Result<String> =
+        withContext(Dispatchers.IO) {
+            try {
+                val bytes = compressBitmapFromUri(context, uri, maxDim = 320, quality = 78)
+                    ?: return@withContext Result.failure(IllegalStateException("Gagal membaca foto"))
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                Result.success("data:image/jpeg;base64,$b64")
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun encodeImageAttachment(context: Context, uri: Uri): Result<ChatAttachment> =
+        withContext(Dispatchers.IO) {
+            try {
+                val name = queryDisplayName(context, uri) ?: "gambar_${System.currentTimeMillis()}.jpg"
+                val bytes = compressBitmapFromUri(context, uri, maxDim = 900, quality = 75)
+                    ?: return@withContext Result.failure(IllegalStateException("Gagal memproses gambar"))
+                if (bytes.size > MAX_ATTACHMENT_BYTES) {
+                    return@withContext Result.failure(
+                        IllegalArgumentException("Ukuran gambar terlalu besar (maks 2.5 MB)")
+                    )
+                }
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                Result.success(
+                    ChatAttachment(
+                        type = AttachmentType.IMAGE,
+                        fileName = name,
+                        mimeType = "image/jpeg",
+                        dataBase64 = b64,
+                        sizeBytes = bytes.size.toLong()
+                    )
+                )
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun encodeFileAttachment(
+        context: Context,
+        uri: Uri,
+        type: AttachmentType
+    ): Result<ChatAttachment> = withContext(Dispatchers.IO) {
+        try {
+            val resolver = context.contentResolver
+            val name = queryDisplayName(context, uri) ?: when (type) {
+                AttachmentType.VIDEO -> "video_${System.currentTimeMillis()}.mp4"
+                AttachmentType.OFFICE -> "dokumen_${System.currentTimeMillis()}.docx"
+                else -> "file_${System.currentTimeMillis()}"
+            }
+            val mime = resolver.getType(uri) ?: guessMimeType(name, type)
+            val bytes = resolver.openInputStream(uri)?.use { input ->
+                val buffer = ByteArrayOutputStream()
+                val chunk = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = input.read(chunk)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_ATTACHMENT_BYTES) {
+                        return@withContext Result.failure(
+                            IllegalArgumentException("Ukuran file maksimal 2.5 MB")
+                        )
+                    }
+                    buffer.write(chunk, 0, read)
+                }
+                buffer.toByteArray()
+            } ?: return@withContext Result.failure(IllegalStateException("Gagal membaca file"))
+
+            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            Result.success(
+                ChatAttachment(
+                    type = type,
+                    fileName = name,
+                    mimeType = mime,
+                    dataBase64 = b64,
+                    sizeBytes = bytes.size.toLong()
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun encodeVoiceAttachment(file: File, durationSec: Int): Result<ChatAttachment> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (!file.exists()) {
+                    return@withContext Result.failure(IllegalStateException("Rekaman suara tidak ditemukan"))
+                }
+                val bytes = file.readBytes()
+                if (bytes.isEmpty()) {
+                    return@withContext Result.failure(IllegalStateException("Rekaman suara kosong"))
+                }
+                if (bytes.size > MAX_ATTACHMENT_BYTES) {
+                    return@withContext Result.failure(
+                        IllegalArgumentException("Durasi voice note terlalu panjang")
+                    )
+                }
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                Result.success(
+                    ChatAttachment(
+                        type = AttachmentType.VOICE,
+                        fileName = "voice_${System.currentTimeMillis()}.m4a",
+                        mimeType = "audio/mp4",
+                        dataBase64 = b64,
+                        sizeBytes = bytes.size.toLong(),
+                        durationSec = durationSec.coerceAtLeast(1)
+                    )
+                )
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    fun writeAttachmentToCache(context: Context, id: String, attachment: ChatAttachment): File? {
+        val bytes = decodeBase64Bytes(attachment.dataBase64) ?: return null
+        val safeName = attachment.fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .ifBlank { "attachment_${id.hashCode()}" }
+        val file = File(context.cacheDir, "att_${id.hashCode()}_$safeName")
+        if (!file.exists() || file.length() != bytes.size.toLong()) {
+            FileOutputStream(file).use { it.write(bytes) }
+        }
+        return file
+    }
+
+    fun openAttachmentWithViewer(
+        context: Context,
+        id: String,
+        attachment: ChatAttachment
+    ): Boolean {
+        val file = writeAttachmentToCache(context, id, attachment) ?: return false
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            file
+        )
+        val mime = attachment.mimeType.ifBlank { guessMimeType(attachment.fileName, attachment.type) }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(Intent.createChooser(intent, "Buka dengan"))
+            true
+        }.getOrDefault(false)
+    }
+
+    fun formatFileSize(bytes: Long): String {
+        if (bytes <= 0L) return ""
+        val kb = bytes / 1024.0
+        return if (kb < 1024.0) {
+            "${kb.toInt().coerceAtLeast(1)} KB"
+        } else {
+            String.format(java.util.Locale.US, "%.1f MB", kb / 1024.0)
+        }
+    }
+
+    private fun compressBitmapFromUri(
+        context: Context,
+        uri: Uri,
+        maxDim: Int,
+        quality: Int
+    ): ByteArray? {
+        val original = context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it)
+        } ?: return null
+
+        val maxSide = max(original.width, original.height)
+        val scaled = if (maxSide > maxDim) {
+            val scale = maxDim.toFloat() / maxSide.toFloat()
+            Bitmap.createScaledBitmap(
+                original,
+                (original.width * scale).toInt().coerceAtLeast(1),
+                (original.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+        } else {
+            original
+        }
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        if (scaled !== original) scaled.recycle()
+        original.recycle()
+        return out.toByteArray()
+    }
+
+    private fun queryDisplayName(context: Context, uri: Uri): String? {
+        return context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+        }
+    }
+
+    private fun guessMimeType(fileName: String, type: AttachmentType): String {
+        val lower = fileName.lowercase()
+        return when {
+            lower.endsWith(".doc") -> "application/msword"
+            lower.endsWith(".docx") ->
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            lower.endsWith(".xls") -> "application/vnd.ms-excel"
+            lower.endsWith(".xlsx") ->
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            lower.endsWith(".ppt") -> "application/vnd.ms-powerpoint"
+            lower.endsWith(".pptx") ->
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            lower.endsWith(".pdf") -> "application/pdf"
+            type == AttachmentType.VIDEO -> "video/mp4"
+            type == AttachmentType.IMAGE -> "image/jpeg"
+            type == AttachmentType.VOICE -> "audio/mp4"
+            else -> "application/octet-stream"
+        }
+    }
+}

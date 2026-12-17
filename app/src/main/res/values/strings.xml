@@ -1,0 +1,83 @@
+<resources>
+    <string name="app_name">Tellme</string>
+    <string name="splash_subtitle">Pesan Cepat &amp; Ringan</string>
+    <string name="splash_footer">from Tellme</string>
+    <string name="status_online">Online</string>
+    <string name="status_offline">Offline</string>
+    <string name="status_stealth_self">Stealth Aktif (Tampak Offline)</string>
+    <string name="status_connecting">Menghubungkan…</string>
+
+    <!-- Login Screen -->
+    <string name="login_title">Selamat Datang di Tellme</string>
+    <string name="login_subtitle">Masuk dengan akun Google / Gmail untuk mulai terhubung, membuat PIN unik, dan chat pribadi dengan teman.</string>
+    <string name="login_google_button">Login dengan Google / Gmail</string>
+    <string name="login_cancel_button">Batal</string>
+    <string name="login_dev_credit">Dev: indcorp</string>
+    <string name="login_checking_profile">Memeriksa profil Anda…</string>
+
+    <!-- Create Profile Screen -->
+    <string name="create_profile_title">Buat Profil</string>
+    <string name="create_profile_subtitle">Pilih username unik untuk akun Tellme Anda. Kode PIN 6 karakter akan dibuat otomatis.</string>
+    <string name="create_profile_username_label">Buat Username</string>
+    <string name="create_profile_username_placeholder">Contoh: Budi123</string>
+    <string name="create_profile_save_button">Simpan</string>
+    <string name="create_profile_cancel_button">Batal &amp; Kembali</string>
+    <string name="create_profile_error_empty">Username wajib diisi</string>
+    <string name="create_profile_error_format">Gunakan 3–24 huruf, angka, titik, atau garis bawah tanpa spasi</string>
+
+    <!-- Profile Created Success Screen -->
+    <string name="profile_created_title">Profil Berhasil Dibuat</string>
+    <string name="profile_created_subtitle">Bagikan PIN atau Username Anda kepada teman agar mereka bisa menambahkan Anda di Tellme.</string>
+    <string name="profile_created_pin_label">KODE PIN ANDA</string>
+    <string name="profile_created_copy_pin">Salin PIN</string>
+    <string name="profile_created_share_pin">Bagikan PIN</string>
+    <string name="profile_created_continue">Mulai Chat Sekarang</string>
+    <string name="pin_copied_message">PIN berhasil disalin</string>
+
+    <!-- Main Tabs & Friends -->
+    <string name="tab_chats">Chat</string>
+    <string name="tab_public_chat">Chat Umum</string>
+    <string name="tab_friends">Teman</string>
+    <string name="public_room_title">Chat Umum Tellme</string>
+    <string name="public_room_subtitle">Ruang obrolan terbuka untuk semua pengguna</string>
+    <string name="friends_section_title">Daftar Teman</string>
+    <string name="friends_empty_title">Belum ada teman</string>
+    <string name="friends_empty_subtitle">Tambahkan teman menggunakan Username atau Kode PIN di tab Teman.</string>
+    <string name="add_friend_title">Tambah Teman</string>
+    <string name="add_friend_placeholder">Masukkan Username atau PIN Teman…</string>
+    <string name="add_friend_button">Tambah Teman</string>
+    <string name="my_pin_banner_label">PIN Saya</string>
+
+    <!-- My Profile & Stealth -->
+    <string name="my_profile_title">Profil Saya</string>
+    <string name="my_profile_change_photo">Ganti Foto Profil</string>
+    <string name="my_profile_regenerate_pin">Generate Ulang PIN</string>
+    <string name="my_profile_logout">Logout</string>
+    <string name="my_profile_label_name">Nama</string>
+    <string name="my_profile_label_username">Username</string>
+    <string name="my_profile_label_email">Email</string>
+    <string name="my_profile_label_pin">Kode PIN</string>
+    <string name="stealth_mode_title">Mode Stealth (Siluman)</string>
+    <string name="stealth_mode_desc">Aktifkan agar Anda terlihat Offline di daftar teman &amp; lawan bicara, seperti Yahoo Messenger.</string>
+
+    <!-- Chat, Emoji, Voice Note & Attachments -->
+    <string name="chat_input_placeholder">Ketik pesan…</string>
+    <string name="chat_send_cd">KIRIM</string>
+    <string name="chat_emoji_cd">Emoticon</string>
+    <string name="chat_attach_cd">Lampirkan file</string>
+    <string name="chat_voice_cd">Rekam Voice Note</string>
+    <string name="chat_dove_cd">Logo Merpati Tellme</string>
+    <string name="chat_profile_cd">Lihat Profil Saya</string>
+    <string name="chat_back_cd">Kembali</string>
+    <string name="chat_today_badge">HARI INI • CHAT UMUM</string>
+    <string name="private_chat_badge">CHAT PRIBADI 1 LAWAN 1</string>
+    <string name="chat_empty_title">Belum ada pesan</string>
+    <string name="chat_empty_subtitle">Kirim pesan pertama Anda untuk memulai percakapan.</string>
+    <string name="attach_sheet_title">Kirim Lampiran</string>
+    <string name="attach_image">Gambar</string>
+    <string name="attach_video">Video</string>
+    <string name="attach_office">Dokumen MS Office</string>
+    <string name="voice_recording_label">Merekam suara…</string>
+    <string name="notif_channel_name">Pesan Tellme</string>
+    <string name="notif_channel_desc">Notifikasi real-time saat ada pesan baru masuk di Tellme</string>
+</resources>

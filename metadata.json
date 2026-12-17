@@ -1,0 +1,6 @@
+{
+  "name": "Tellme",
+  "description": "Aplikasi chat mobile real-time Tellme bergaya WhatsApp dengan logo merpati hijau dan Firebase Realtime Database.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
