@@ -107,6 +107,7 @@ fun PrivateChatScreen(
     myUser: TellmeUser,
     friend: TellmeUser,
     messages: List<PrivateMessage>,
+    hiddenMessageIds: Set<String>,
     messageInput: String,
     isSending: Boolean,
     isInitialLoading: Boolean,
@@ -120,7 +121,8 @@ fun PrivateChatScreen(
     onSendVoiceNote: (File, Int) -> Unit,
     onSaveAttachment: (String, ChatAttachment) -> Unit,
     onForwardMessage: (ForwardPayload) -> Unit,
-    onDeleteMessage: (String) -> Unit,
+    onDeleteForMe: (String) -> Unit,
+    onDeleteForEveryone: (String) -> Unit,
     onInspectFriendProfile: (TellmeUser) -> Unit,
     onStartVoiceCall: (TellmeUser) -> Unit,
     onBlockFriend: (TellmeUser) -> Unit,
@@ -130,8 +132,12 @@ fun PrivateChatScreen(
     val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
-    val lastId = messages.lastOrNull()?.id
-    val count = messages.size
+    val visibleMessages = remember(messages, hiddenMessageIds) {
+        if (hiddenMessageIds.isEmpty()) messages
+        else messages.filterNot { it.id in hiddenMessageIds }
+    }
+    val lastId = visibleMessages.lastOrNull()?.id
+    val count = visibleMessages.size
 
     var isEmojiOpen by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
@@ -339,7 +345,7 @@ fun PrivateChatScreen(
                     .align(Alignment.Center)
             ) {
                 when {
-                    isInitialLoading && messages.isEmpty() -> {
+                    isInitialLoading && visibleMessages.isEmpty() -> {
                         Box(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center
@@ -348,7 +354,7 @@ fun PrivateChatScreen(
                         }
                     }
 
-                    messages.isEmpty() -> {
+                    visibleMessages.isEmpty() -> {
                         Surface(
                             shape = RoundedCornerShape(22.dp),
                             color = TellmeThemeColors.glassCard,
@@ -448,7 +454,7 @@ fun PrivateChatScreen(
                             }
 
                             items(
-                                items = messages,
+                                items = visibleMessages,
                                 key = { it.id }
                             ) { msg ->
                                 val isMine = if (msg.senderUid.isNotBlank()) {
@@ -465,10 +471,11 @@ fun PrivateChatScreen(
                                     isPending = msg.isPending,
                                     showSenderName = false,
                                     attachment = msg.attachment,
-                                    canDelete = true,
+                                    canDeleteForEveryone = isMine,
                                     onSaveAttachment = onSaveAttachment,
                                     onForwardMessage = onForwardMessage,
-                                    onDeleteMessage = onDeleteMessage
+                                    onDeleteForMe = onDeleteForMe,
+                                    onDeleteForEveryone = onDeleteForEveryone
                                 )
                             }
                         }

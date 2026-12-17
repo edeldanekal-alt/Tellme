@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -141,6 +142,8 @@ fun HomeScreen(
     onAddFriendClick: () -> Unit,
     onAcceptFriendRequest: (FriendRequest) -> Unit,
     onDeclineFriendRequest: (FriendRequest) -> Unit,
+    onBlockFriend: (TellmeUser) -> Unit,
+    onBlockSenderByUsername: (String) -> Unit,
     onUnblockUser: (TellmeUser) -> Unit,
     onPublicMessageInputChanged: (String) -> Unit,
     onAppendPublicEmoji: (String) -> Unit,
@@ -150,7 +153,8 @@ fun HomeScreen(
     onSendPublicVoiceNote: (File, Int) -> Unit,
     onSaveAttachment: (String, ChatAttachment) -> Unit,
     onForwardMessage: (ForwardPayload) -> Unit,
-    onDeletePublicMessage: (String) -> Unit,
+    onDeletePublicMessageForMe: (String) -> Unit,
+    onDeletePublicMessageForEveryone: (String) -> Unit,
     onDismissPublicError: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -293,7 +297,7 @@ fun HomeScreen(
                                 Text(
                                     text = stringResource(id = R.string.tab_chats),
                                     style = MaterialTheme.typography.titleMedium.copy(
-                                        fontSize = 13.5.sp,
+                                        fontSize = 12.5.sp,
                                         fontWeight = if (uiState.selectedTab == MainTab.CHATS) {
                                             FontWeight.Bold
                                         } else {
@@ -303,7 +307,9 @@ fun HomeScreen(
                                     color = Color.White.copy(
                                         alpha = if (uiState.selectedTab == MainTab.CHATS) 1f else 0.75f
                                     ),
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         )
@@ -315,7 +321,7 @@ fun HomeScreen(
                                 Text(
                                     text = stringResource(id = R.string.tab_public_chat),
                                     style = MaterialTheme.typography.titleMedium.copy(
-                                        fontSize = 13.5.sp,
+                                        fontSize = 12.5.sp,
                                         fontWeight = if (uiState.selectedTab == MainTab.PUBLIC_CHAT) {
                                             FontWeight.Bold
                                         } else {
@@ -325,7 +331,9 @@ fun HomeScreen(
                                     color = Color.White.copy(
                                         alpha = if (uiState.selectedTab == MainTab.PUBLIC_CHAT) 1f else 0.75f
                                     ),
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         )
@@ -343,7 +351,7 @@ fun HomeScreen(
                                 Text(
                                     text = friendsLabel,
                                     style = MaterialTheme.typography.titleMedium.copy(
-                                        fontSize = 13.5.sp,
+                                        fontSize = 12.5.sp,
                                         fontWeight = if (uiState.selectedTab == MainTab.FRIENDS) {
                                             FontWeight.Bold
                                         } else {
@@ -353,7 +361,9 @@ fun HomeScreen(
                                     color = Color.White.copy(
                                         alpha = if (uiState.selectedTab == MainTab.FRIENDS) 1f else 0.75f
                                     ),
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         )
@@ -364,11 +374,11 @@ fun HomeScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .heightIn(min = 48.dp)
-                            .padding(end = 8.dp)
+                            .padding(end = 6.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(Color.White.copy(alpha = 0.14f))
                             .clickable(onClick = onOpenSettings)
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
                             .testTag("top_settings_button")
                     ) {
                         Icon(
@@ -382,10 +392,11 @@ fun HomeScreen(
                             text = stringResource(id = R.string.settings_title),
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 12.5.sp
+                                fontSize = 12.sp
                             ),
                             color = Color.White,
-                            maxLines = 1
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -425,7 +436,9 @@ fun HomeScreen(
                     onSendVoiceNote = onSendPublicVoiceNote,
                     onSaveAttachment = onSaveAttachment,
                     onForwardMessage = onForwardMessage,
-                    onDeleteMessage = onDeletePublicMessage,
+                    onDeleteForMe = onDeletePublicMessageForMe,
+                    onDeleteForEveryone = onDeletePublicMessageForEveryone,
+                    onBlockSenderByUsername = onBlockSenderByUsername,
                     onDismissError = onDismissPublicError
                 )
 
@@ -442,6 +455,7 @@ fun HomeScreen(
                     onAddFriendClick = onAddFriendClick,
                     onAcceptRequest = onAcceptFriendRequest,
                     onDeclineRequest = onDeclineFriendRequest,
+                    onBlockFriend = onBlockFriend,
                     onUnblockUser = onUnblockUser,
                     onFriendClick = onOpenPrivateChat,
                     onInspectFriendProfile = onInspectFriendProfile
@@ -714,7 +728,9 @@ private fun PublicChatTabContent(
     onSendVoiceNote: (File, Int) -> Unit,
     onSaveAttachment: (String, ChatAttachment) -> Unit,
     onForwardMessage: (ForwardPayload) -> Unit,
-    onDeleteMessage: (String) -> Unit,
+    onDeleteForMe: (String) -> Unit,
+    onDeleteForEveryone: (String) -> Unit,
+    onBlockSenderByUsername: (String) -> Unit,
     onDismissError: () -> Unit
 ) {
     val context = LocalContext.current
@@ -724,11 +740,9 @@ private fun PublicChatTabContent(
     val blockedUsernames = remember(uiState.blockedUsers) {
         uiState.blockedUsers.map { it.username.lowercase() }.toSet()
     }
-    val visibleMessages = remember(uiState.publicMessages, blockedUsernames) {
-        if (blockedUsernames.isEmpty()) {
-            uiState.publicMessages
-        } else {
-            uiState.publicMessages.filterNot { it.sender.lowercase() in blockedUsernames }
+    val visibleMessages = remember(uiState.publicMessages, blockedUsernames, uiState.hiddenMessageIds) {
+        uiState.publicMessages.filter { msg ->
+            msg.sender.lowercase() !in blockedUsernames && msg.id !in uiState.hiddenMessageIds
         }
     }
 
@@ -739,6 +753,7 @@ private fun PublicChatTabContent(
     var showAttachSheet by remember { mutableStateOf(false) }
     var isRecordingVoice by remember { mutableStateOf(false) }
     var recordingSeconds by remember { mutableIntStateOf(0) }
+    var blockSenderPendingConfirm by remember { mutableStateOf<String?>(null) }
     val recorder = remember { VoiceNoteRecorderState(context) }
 
     val imagePicker = rememberLauncherForActivityResult(
@@ -897,10 +912,14 @@ private fun PublicChatTabContent(
                                     isPending = msg.isPending,
                                     showSenderName = true,
                                     attachment = msg.attachment,
-                                    canDelete = isMine,
+                                    canDeleteForEveryone = isMine,
                                     onSaveAttachment = onSaveAttachment,
                                     onForwardMessage = onForwardMessage,
-                                    onDeleteMessage = onDeleteMessage
+                                    onDeleteForMe = onDeleteForMe,
+                                    onDeleteForEveryone = onDeleteForEveryone,
+                                    onBlockSender = { targetName ->
+                                        blockSenderPendingConfirm = targetName
+                                    }
                                 )
                             }
                         }
@@ -1005,6 +1024,33 @@ private fun PublicChatTabContent(
             }
         )
     }
+
+    val pendingBlockName = blockSenderPendingConfirm
+    if (pendingBlockName != null) {
+        AlertDialog(
+            onDismissRequest = { blockSenderPendingConfirm = null },
+            title = { Text("Blokir $pendingBlockName?") },
+            text = {
+                Text("Pengguna ini akan diblokir sehingga pesan dan panggilannya tidak lagi muncul di aplikasi Anda.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        blockSenderPendingConfirm = null
+                        onBlockSenderByUsername(pendingBlockName)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TellmeErrorRed)
+                ) {
+                    Text(stringResource(id = R.string.block_user_action), color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { blockSenderPendingConfirm = null }) {
+                    Text(stringResource(id = R.string.confirm_cancel))
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -1021,12 +1067,14 @@ private fun FriendsTabContent(
     onAddFriendClick: () -> Unit,
     onAcceptRequest: (FriendRequest) -> Unit,
     onDeclineRequest: (FriendRequest) -> Unit,
+    onBlockFriend: (TellmeUser) -> Unit,
     onUnblockUser: (TellmeUser) -> Unit,
     onFriendClick: (TellmeUser) -> Unit,
     onInspectFriendProfile: (TellmeUser) -> Unit
 ) {
     val context = LocalContext.current
     var copiedBanner by remember { mutableStateOf(false) }
+    var friendPendingBlock by remember { mutableStateOf<TellmeUser?>(null) }
 
     LazyColumn(
         modifier = Modifier
@@ -1419,6 +1467,18 @@ private fun FriendsTabContent(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                             )
                         }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        IconButton(
+                            onClick = { friendPendingBlock = friend },
+                            modifier = Modifier.testTag("friend_block_${friend.username}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Block,
+                                contentDescription = stringResource(id = R.string.block_user_action),
+                                tint = TellmeErrorRed,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1484,5 +1544,32 @@ private fun FriendsTabContent(
                 }
             }
         }
+    }
+
+    val targetToBlock = friendPendingBlock
+    if (targetToBlock != null) {
+        AlertDialog(
+            onDismissRequest = { friendPendingBlock = null },
+            title = { Text("Blokir ${targetToBlock.username}?") },
+            text = {
+                Text("Pengguna ini akan dihapus dari daftar teman dan dipindahkan ke daftar blokir.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        friendPendingBlock = null
+                        onBlockFriend(targetToBlock)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TellmeErrorRed)
+                ) {
+                    Text(stringResource(id = R.string.block_user_action), color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { friendPendingBlock = null }) {
+                    Text(stringResource(id = R.string.confirm_cancel))
+                }
+            }
+        )
     }
 }

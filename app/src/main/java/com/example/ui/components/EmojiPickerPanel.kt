@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -37,10 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.ui.theme.TellmeDarkGreen
-import com.example.ui.theme.TellmeDivider
-import com.example.ui.theme.TellmeSoftMintBg
-import com.example.ui.theme.TellmeTextSecondary
+import com.example.ui.theme.TellmeThemeColors
 
 private data class EmojiCategory(
     val icon: String,
@@ -89,24 +88,82 @@ private val TellmeEmojiCategories = listOf(
         )
     ),
     EmojiCategory(
-        icon = "☕",
-        title = "Makanan",
+        icon = "🍔",
+        title = "Makanan & Minuman",
         emojis = listOf(
-            "☕", "🍵", "🧋", "🥤", "🧃", "🍺", "🥂", "🍷",
-            "🍎", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇", "🍓",
-            "🫐", "🍒", "🍑", "🥭", "🍍", "🥥", "🥑", "🍔",
-            "🍟", "🍕", "🌭", "🥪", "🌮", "🍜", "🍲", "🍛",
-            "🍣", "🍱", "🍚", "🍰", "🎂", "🧁", "🍩", "🍪"
+            "☕", "🍵", "🧋", "🥤", "🧃", "🥛", "🍼", "🍺",
+            "🍻", "🥂", "🍷", "🥃", "🍸", "🍹", "🧊", "🫖",
+            "🍎", "🍏", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇",
+            "🍓", "🫐", "🍈", "🍒", "🍑", "🥭", "🍍", "🥥",
+            "🥝", "🍅", "🥑", "🥦", "🌽", "🌶️", "🍔", "🍟",
+            "🍕", "🌭", "🥪", "🌮", "🌯", "🥙", "🥚", "🍳",
+            "🥞", "🧇", "🍗", "🍖", "🥩", "🍜", "🍝", "🍲",
+            "🍛", "🍣", "🍱", "🍤", "🍙", "🍚", "🍘", "🥟",
+            "🍢", "🍧", "🍨", "🍦", "🥧", "🍰", "🎂", "🧁",
+            "🍮", "🍭", "🍬", "🍫", "🍿", "🍩", "🍪", "🍯"
+        )
+    ),
+    EmojiCategory(
+        icon = "🚗",
+        title = "Kendaraan & Transportasi",
+        emojis = listOf(
+            "🚗", "🚕", "🚙", "🚌", "🚎", "🏎️", "🚓", "🚑",
+            "🚒", "🚐", "🛻", "🚚", "🚛", "🚜", "🛵", "🏍️",
+            "🚲", "🛴", "🛹", "🛼", "🛺", "🚔", "🚍", "🚘",
+            "🚖", "🚆", "🚇", "🚈", "🚉", "🚊", "🚝", "🚄",
+            "🚅", "🚂", "🚃", "🚋", "✈️", "🛫", "🛬", "🛩️",
+            "🚁", "🚀", "🛸", "🛰️", "⛵", "🚤", "🛥️", "🛳️",
+            "⛴️", "🚢", "⚓", "⛽", "🚦", "🚥", "🛑", "🚧"
+        )
+    ),
+    EmojiCategory(
+        icon = "🇮🇩",
+        title = "Bendera Negara",
+        emojis = listOf(
+            "🇮🇩", "🇲🇾", "🇸🇬", "🇹🇭", "🇵🇭", "🇻🇳", "🇧🇳", "🇰🇭",
+            "🇱🇦", "🇲🇲", "🇹🇱", "🇯🇵", "🇰🇷", "🇨🇳", "🇹🇼", "🇭🇰",
+            "🇮🇳", "🇵🇰", "🇧🇩", "🇱🇰", "🇸🇦", "🇦🇪", "🇶🇦", "🇹🇷",
+            "🇺🇸", "🇬🇧", "🇨🇦", "🇦🇺", "🇳🇿", "🇫🇷", "🇩🇪", "🇮🇹",
+            "🇪🇸", "🇵🇹", "🇳🇱", "🇧🇪", "🇨🇭", "🇸🇪", "🇳🇴", "🇩🇰",
+            "🇷🇺", "🇺🇦", "🇵🇱", "🇬🇷", "🇪🇬", "🇿🇦", "🇳🇬", "🇲🇦",
+            "🇧🇷", "🇦🇷", "🇲🇽", "🇨🇴", "🇵🇪", "🇨🇱", "🏳️", "🏴",
+            "🏁", "🚩"
+        )
+    ),
+    EmojiCategory(
+        icon = "📱",
+        title = "Peralatan Elektronik",
+        emojis = listOf(
+            "📱", "📲", "☎️", "📞", "📟", "📠", "💻", "🖥️",
+            "🖨️", "⌨️", "🖱️", "🖲️", "💽", "💾", "💿", "📀",
+            "📷", "📸", "📹", "🎥", "📽️", "📺", "📻", "🎙️",
+            "🎚️", "🎛️", "🎧", "🔊", "🔉", "🔈", "🔇", "🔋",
+            "🪫", "🔌", "💡", "🔦", "🕯️", "📡", "⌚", "⏰",
+            "⏱️", "⏲️", "🕹️", "🎮", "🧲", "🔬", "🔭", "🛠️"
+        )
+    ),
+    EmojiCategory(
+        icon = "🐶",
+        title = "Hewan",
+        emojis = listOf(
+            "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼",
+            "🐻‍❄️", "🐨", "🐯", "🦁", "🐮", "🐷", "🐸", "🐵",
+            "🙈", "🙉", "🙊", "🐔", "🐧", "🐦", "🕊️", "🦅",
+            "🦆", "🦉", "🦇", "🐺", "🐗", "🐴", "🦄", "🐝",
+            "🐛", "🦋", "🐌", "🐞", "🐜", "🦟", "🐢", "🐍",
+            "🦎", "🦖", "🦕", "🐙", "🦑", "🦐", "🦀", "🐡",
+            "🐠", "🐟", "🐬", "🐳", "🐋", "🦈", "🐊", "🐘",
+            "🦒", "🐪", "🐫", "🦘", "🦬", "🦌", "🐑", "🐐"
         )
     ),
     EmojiCategory(
         icon = "🎉",
-        title = "Aktivitas",
+        title = "Aktivitas & Alam",
         emojis = listOf(
-            "🎉", "🎊", "🎈", "🎁", "🎂", "🏆", "🥇", "⚽",
-            "🏀", "🎮", "🎯", "🎲", "🎵", "🎶", "🎤", "🎧",
-            "📱", "💻", "📷", "🎬", "📄", "📁", "✈️", "🚗",
-            "🚀", "🛵", "🏠", "🏢", "☀️", "🌙", "🌈", "☔"
+            "🎉", "🎊", "🎈", "🎁", "🏆", "🥇", "🥈", "🥉",
+            "⚽", "🏀", "🏈", "⚾", "🎾", "🏐", "🏸", "🏓",
+            "🎯", "🎲", "🎵", "🎶", "🎤", "🎨", "📚", "📄",
+            "📁", "🏠", "🏢", "🕌", "☀️", "🌙", "🌈", "☔"
         )
     )
 )
@@ -118,28 +175,30 @@ fun EmojiPickerPanel(
     modifier: Modifier = Modifier
 ) {
     var selectedCategory by remember { mutableIntStateOf(0) }
-    val currentCategory = TellmeEmojiCategories[selectedCategory]
+    val currentCategory = TellmeEmojiCategories[selectedCategory.coerceIn(0, TellmeEmojiCategories.lastIndex)]
 
     Surface(
-        color = Color(0xF5F6FBF8),
+        color = TellmeThemeColors.glassCard,
         shadowElevation = 6.dp,
         modifier = modifier
             .fillMaxWidth()
-            .height(256.dp)
+            .height(264.dp)
             .testTag("emoji_picker_panel")
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            HorizontalDivider(color = TellmeDivider)
+            HorizontalDivider(color = TellmeThemeColors.divider)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color.White.copy(alpha = 0.8f))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .background(TellmeThemeColors.softMint.copy(alpha = 0.55f))
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     TellmeEmojiCategories.forEachIndexed { index, category ->
@@ -148,17 +207,17 @@ fun EmojiPickerPanel(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .size(40.dp)
+                                .size(38.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (isSelected) TellmeSoftMintBg else Color.Transparent
+                                    if (isSelected) TellmeThemeColors.glassCard else Color.Transparent
                                 )
                                 .clickable { selectedCategory = index }
                                 .testTag("emoji_category_$index")
                         ) {
                             Text(
                                 text = category.icon,
-                                fontSize = 20.sp
+                                fontSize = 19.sp
                             )
                         }
                     }
@@ -171,7 +230,7 @@ fun EmojiPickerPanel(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.Backspace,
                         contentDescription = "Hapus karakter",
-                        tint = TellmeDarkGreen,
+                        tint = TellmeThemeColors.accentDarkOrMint,
                         modifier = Modifier.size(20.dp)
                     )
                 }
@@ -180,7 +239,7 @@ fun EmojiPickerPanel(
             Text(
                 text = currentCategory.title,
                 style = MaterialTheme.typography.labelSmall,
-                color = TellmeTextSecondary,
+                color = TellmeThemeColors.textSecondary,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
             )
 

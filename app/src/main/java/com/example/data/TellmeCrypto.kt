@@ -8,11 +8,13 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Application-layer AES-256-GCM encryption for Tellme RTDB payloads:
+ * Application-layer AES-256-GCM encryption for Tellme RTDB & Cloud Backup payloads:
  * - Private 1-on-1 chat rooms (keyed per sorted roomId)
  * - Public chat room (chat-umum encrypted envelope)
  * - Private user profile fields (email, nama, foto, pin keyed per uid)
  * - Real-time VoIP audio frames (keyed per callId + roomId)
+ * - Google Drive cloud chat backup (keyed per uid)
+ * - Salted multi-round SHA-256 verification for App Lock (6-digit PIN / Password)
  */
 object TellmeCrypto {
     private const val ENVELOPE_PREFIX = "ENC1:"
@@ -69,14 +71,41 @@ object TellmeCrypto {
 
     fun voipCallScope(callId: String, roomId: String): String = "voip_call:$roomId:$callId"
 
+    fun backupScope(uid: String): String = "gdrive_backup:$uid"
+
     fun hashPinIndex(pin: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest("$PROTOCOL_DOMAIN|pin|${pin.trim().uppercase()}".toByteArray(StandardCharsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
     }
 
+    fun generateSaltHex(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun hashAppLockSecret(salt: String, secret: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        var material = "$PROTOCOL_DOMAIN|applock|$salt|$secret".toByteArray(StandardCharsets.UTF_8)
+        repeat(64) { round ->
+            md.reset()
+            md.update(byteArrayOf(round.toByte()))
+            material = md.digest(material)
+        }
+        return material.joinToString("") { "%02x".format(it) }
+    }
+
+    fun verifyAppLockSecret(salt: String, candidate: String, expectedHash: String): Boolean {
+        if (salt.isBlank() || expectedHash.isBlank() || candidate.isEmpty()) return false
+        val actual = hashAppLockSecret(salt, candidate)
+        return MessageDigest.isEqual(
+            actual.toByteArray(StandardCharsets.UTF_8),
+            expectedHash.toByteArray(StandardCharsets.UTF_8)
+        )
+    }
+
     private fun deriveAesKey(scopeContext: String): SecretKeySpec {
-        // Multi-round domain-separated SHA-256 key derivation
         val md = MessageDigest.getInstance("SHA-256")
         var material = "$PROTOCOL_DOMAIN|$scopeContext".toByteArray(StandardCharsets.UTF_8)
         repeat(8) { round ->

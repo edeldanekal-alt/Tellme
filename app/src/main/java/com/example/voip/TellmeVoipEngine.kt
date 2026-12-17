@@ -123,6 +123,7 @@ class TellmeVoipEngine(
                         delay(40L)
                     }
                 }
+            } catch (_: Throwable) {
             } finally {
                 runCatching { record.stop() }
                 runCatching { record.release() }
@@ -175,6 +176,7 @@ class TellmeVoipEngine(
                     }
                     delay(120L)
                 }
+            } catch (_: Throwable) {
             } finally {
                 runCatching { track.stop() }
                 runCatching { track.release() }

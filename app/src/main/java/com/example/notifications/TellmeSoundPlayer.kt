@@ -17,6 +17,7 @@ object TellmeSoundPlayer {
     fun rawResForRingtone(ringtone: TellmeRingtone): Int? {
         return when (ringtone) {
             TellmeRingtone.CHIME -> R.raw.ringtone_chime
+            TellmeRingtone.CALL_CLASSIC -> R.raw.ringtone_call_classic
             TellmeRingtone.CRYSTAL -> R.raw.ringtone_crystal
             TellmeRingtone.DOVE -> R.raw.ringtone_dove
             TellmeRingtone.SOFT -> R.raw.ringtone_soft
@@ -31,15 +32,16 @@ object TellmeSoundPlayer {
 
     fun playOutgoingSentPing(context: Context) {
         mainHandler.post {
-            runCatching {
-                val mp = MediaPlayer.create(context.applicationContext, R.raw.sent_ping) ?: return@runCatching
+            try {
+                val mp = MediaPlayer.create(context.applicationContext, R.raw.sent_ping) ?: return@post
                 mp.setVolume(0.38f, 0.38f)
-                mp.setOnCompletionListener { it.release() }
+                mp.setOnCompletionListener { runCatching { it.release() } }
                 mp.setOnErrorListener { player, _, _ ->
-                    player.release()
+                    runCatching { player.release() }
                     true
                 }
                 mp.start()
+            } catch (_: Throwable) {
             }
         }
     }
@@ -48,40 +50,46 @@ object TellmeSoundPlayer {
         stopPreview()
         val resId = rawResForRingtone(ringtone) ?: return
         mainHandler.post {
-            runCatching {
-                val mp = MediaPlayer.create(context.applicationContext, resId) ?: return@runCatching
+            try {
+                val mp = MediaPlayer.create(context.applicationContext, resId) ?: return@post
                 mp.setVolume(0.85f, 0.85f)
                 mp.setOnCompletionListener { player ->
                     if (activePreviewPlayer === player) activePreviewPlayer = null
-                    player.release()
+                    runCatching { player.release() }
                 }
                 mp.setOnErrorListener { player, _, _ ->
                     if (activePreviewPlayer === player) activePreviewPlayer = null
-                    player.release()
+                    runCatching { player.release() }
                     true
                 }
                 activePreviewPlayer = mp
                 mp.start()
+            } catch (_: Throwable) {
             }
         }
     }
 
     fun stopPreview() {
         mainHandler.post {
-            runCatching {
-                activePreviewPlayer?.stop()
-                activePreviewPlayer?.release()
-            }
+            val player = activePreviewPlayer
             activePreviewPlayer = null
+            if (player != null) {
+                runCatching { if (player.isPlaying) player.stop() }
+                runCatching { player.release() }
+            }
         }
     }
 
     fun startCallRingTone(context: Context, ringtone: TellmeRingtone, isIncoming: Boolean) {
         stopCallRingTone()
-        val resId = rawResForRingtone(if (ringtone == TellmeRingtone.SILENT && isIncoming) TellmeRingtone.CHIME else ringtone)
-            ?: R.raw.ringtone_soft
+        val effectiveRingtone = if (ringtone == TellmeRingtone.SILENT && !isIncoming) {
+            TellmeRingtone.DEFAULT_CALL
+        } else {
+            ringtone
+        }
+        val resId = rawResForRingtone(effectiveRingtone) ?: return
         mainHandler.post {
-            runCatching {
+            try {
                 val mp = MediaPlayer().apply {
                     setAudioAttributes(
                         AudioAttributes.Builder()
@@ -97,21 +105,28 @@ object TellmeSoundPlayer {
                     isLooping = true
                     val vol = if (isIncoming) 0.85f else 0.35f
                     setVolume(vol, vol)
+                    setOnErrorListener { player, _, _ ->
+                        if (activeLoopPlayer === player) activeLoopPlayer = null
+                        runCatching { player.release() }
+                        true
+                    }
                     prepare()
                     start()
                 }
                 activeLoopPlayer = mp
+            } catch (_: Throwable) {
             }
         }
     }
 
     fun stopCallRingTone() {
         mainHandler.post {
-            runCatching {
-                activeLoopPlayer?.stop()
-                activeLoopPlayer?.release()
-            }
+            val player = activeLoopPlayer
             activeLoopPlayer = null
+            if (player != null) {
+                runCatching { if (player.isPlaying) player.stop() }
+                runCatching { player.release() }
+            }
         }
     }
 }

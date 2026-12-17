@@ -104,6 +104,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.SubcomposeAsyncImage
+import coil.request.ImageRequest
+import coil.size.Size as CoilSize
 import com.aistudio.tellme.kqmtxz.R
 import com.example.data.AttachmentType
 import com.example.data.ChatAttachment
@@ -152,11 +154,21 @@ fun TellmeUserAvatar(
     containerColor: Color = TellmeSoftMintBg,
     textColor: Color = TellmeDarkGreen
 ) {
+    val context = LocalContext.current
     val initial = remember(displayName) {
         displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "T"
     }
     val model = remember(photoUrl) {
         MediaAttachmentHelper.toCoilImageModel(photoUrl)
+    }
+    val imageRequest = remember(model, context) {
+        model?.let {
+            ImageRequest.Builder(context)
+                .data(it)
+                .size(CoilSize(256, 256))
+                .crossfade(false)
+                .build()
+        }
     }
 
     Surface(
@@ -166,9 +178,9 @@ fun TellmeUserAvatar(
         shape = CircleShape,
         color = containerColor
     ) {
-        if (model != null) {
+        if (imageRequest != null) {
             SubcomposeAsyncImage(
-                model = model,
+                model = imageRequest,
                 contentDescription = displayName,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
@@ -216,14 +228,17 @@ fun WhatsAppBubbleItem(
     isPending: Boolean,
     showSenderName: Boolean,
     attachment: ChatAttachment? = null,
-    canDelete: Boolean = isMine,
+    canDeleteForEveryone: Boolean = isMine,
     onSaveAttachment: ((String, ChatAttachment) -> Unit)? = null,
     onForwardMessage: ((ForwardPayload) -> Unit)? = null,
-    onDeleteMessage: ((String) -> Unit)? = null
+    onDeleteForMe: ((String) -> Unit)? = null,
+    onDeleteForEveryone: ((String) -> Unit)? = null,
+    onBlockSender: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     var previewImageBytes by remember { mutableStateOf<ByteArray?>(null) }
     var showActionMenu by remember { mutableStateOf(false) }
+    var showDeleteDialog by remember { mutableStateOf(false) }
 
     val bubbleShape = if (isMine) {
         RoundedCornerShape(
@@ -246,10 +261,12 @@ fun WhatsAppBubbleItem(
         SenderNamePalette[index]
     }
 
+    val canDeleteAny = onDeleteForMe != null || (canDeleteForEveryone && onDeleteForEveryone != null)
     val hasActions = !isPending && (
         (attachment != null && onSaveAttachment != null) ||
             onForwardMessage != null ||
-            (canDelete && onDeleteMessage != null)
+            canDeleteAny ||
+            (!isMine && onBlockSender != null && sender.isNotBlank() && sender != "Anonim")
         )
 
     Box(
@@ -313,8 +330,15 @@ fun WhatsAppBubbleItem(
                                     MediaAttachmentHelper.decodeBase64Bytes(attachment.dataBase64)
                                 }
                                 if (bytes != null) {
+                                    val thumbReq = remember(bytes, context) {
+                                        ImageRequest.Builder(context)
+                                            .data(bytes)
+                                            .size(CoilSize(720, 720))
+                                            .crossfade(false)
+                                            .build()
+                                    }
                                     SubcomposeAsyncImage(
-                                        model = bytes,
+                                        model = thumbReq,
                                         contentDescription = attachment.fileName,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier
@@ -486,7 +510,28 @@ fun WhatsAppBubbleItem(
                         }
                     )
                 }
-                if (canDelete && onDeleteMessage != null) {
+                if (!isMine && onBlockSender != null && sender.isNotBlank() && sender != "Anonim") {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "${stringResource(id = R.string.block_user_action)} $sender",
+                                color = TellmeErrorRed
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Block,
+                                contentDescription = null,
+                                tint = TellmeErrorRed
+                            )
+                        },
+                        onClick = {
+                            showActionMenu = false
+                            onBlockSender(sender)
+                        }
+                    )
+                }
+                if (canDeleteAny) {
                     DropdownMenuItem(
                         text = {
                             Text(
@@ -503,12 +548,80 @@ fun WhatsAppBubbleItem(
                         },
                         onClick = {
                             showActionMenu = false
-                            onDeleteMessage(messageId)
+                            showDeleteDialog = true
                         }
                     )
                 }
             }
         }
+    }
+
+    if (showDeleteDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            title = {
+                Text(
+                    text = stringResource(id = R.string.delete_dialog_title),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Pilih cara menghapus pesan ini:",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TellmeThemeColors.textSecondary
+                    )
+                    if (onDeleteForMe != null) {
+                        OutlinedButton(
+                            onClick = {
+                                showDeleteDialog = false
+                                onDeleteForMe(messageId)
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("delete_for_me_button")
+                        ) {
+                            Text(
+                                text = stringResource(id = R.string.delete_for_me),
+                                fontWeight = FontWeight.SemiBold,
+                                color = TellmeThemeColors.textPrimary
+                            )
+                        }
+                    }
+                    if (canDeleteForEveryone && onDeleteForEveryone != null) {
+                        Button(
+                            onClick = {
+                                showDeleteDialog = false
+                                onDeleteForEveryone(messageId)
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = TellmeErrorRed,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("delete_for_everyone_button")
+                        ) {
+                            Text(
+                                text = stringResource(id = R.string.delete_for_everyone),
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showDeleteDialog = false }) {
+                    Text(stringResource(id = R.string.confirm_cancel))
+                }
+            }
+        )
     }
 
     if (previewImageBytes != null) {

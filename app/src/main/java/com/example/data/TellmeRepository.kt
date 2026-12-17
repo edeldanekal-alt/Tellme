@@ -688,6 +688,62 @@ class TellmeRepository(
             }
         }
 
+    suspend fun blockUserByUsername(myUid: String, rawUsername: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            try {
+                val targetUid = lookupUidByPinOrUsername(rawUsername.trim())
+                    ?: return@withContext Result.failure(
+                        NoSuchElementException("Pengguna \"$rawUsername\" tidak ditemukan")
+                    )
+                if (targetUid == myUid) {
+                    return@withContext Result.failure(
+                        IllegalArgumentException("Tidak dapat memblokir diri sendiri")
+                    )
+                }
+                blockUser(myUid, targetUid).getOrThrow()
+                Result.success(rawUsername.trim())
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun hideMessageForUser(myUid: String, messageId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (myUid.isBlank() || messageId.isBlank() || messageId.startsWith("pending_")) {
+                    return@withContext Result.success(Unit)
+                }
+                putJson(
+                    "$BASE_URL/users/${encodeSegment(myUid)}/deleted_msgs/${encodeSegment(messageId)}.json",
+                    "true"
+                )
+                Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun fetchHiddenMessageIds(myUid: String): Result<Set<String>> =
+        withContext(Dispatchers.IO) {
+            try {
+                val body = getRawJson("$BASE_URL/users/${encodeSegment(myUid)}/deleted_msgs.json")
+                if (body == null || body == "null") {
+                    return@withContext Result.success(emptySet())
+                }
+                val obj = JSONObject(body)
+                val ids = buildSet {
+                    val iter = obj.keys()
+                    while (iter.hasNext()) {
+                        val k = iter.next()
+                        if (obj.optBoolean(k, false)) add(k)
+                    }
+                }
+                Result.success(ids)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
     suspend fun fetchBlockedUsers(myUid: String): Result<List<TellmeUser>> =
         withContext(Dispatchers.IO) {
             try {
@@ -1249,5 +1305,149 @@ class TellmeRepository(
             return sender.ifBlank { "Anonim" } to message
         }
         return "Anonim" to trimmed
+    }
+
+    // =====================================================================
+    // ENCRYPTED CLOUD BACKUP & RESTORE PAYLOAD (FOR GOOGLE DRIVE)
+    // =====================================================================
+
+    suspend fun exportCloudBackupPayload(myUid: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            try {
+                require(myUid.isNotBlank()) { "User belum login" }
+                val userRaw = getRawJson("$BASE_URL/users/${encodeSegment(myUid)}.json")
+                val userObj = if (!userRaw.isNullOrBlank() && userRaw != "null") {
+                    runCatching { JSONObject(userRaw) }.getOrNull() ?: JSONObject()
+                } else {
+                    JSONObject()
+                }
+
+                val publicRaw = getRawJson(CHAT_ENDPOINT)
+                val publicObj = if (!publicRaw.isNullOrBlank() && publicRaw != "null") {
+                    runCatching { JSONObject(publicRaw) }.getOrNull() ?: JSONObject()
+                } else {
+                    JSONObject()
+                }
+
+                val privateChatsObj = JSONObject()
+                val roomKeysRaw = getRawJson("$BASE_URL/private_chat.json?shallow=true")
+                if (!roomKeysRaw.isNullOrBlank() && roomKeysRaw != "null") {
+                    val keysObj = runCatching { JSONObject(roomKeysRaw) }.getOrNull()
+                    if (keysObj != null) {
+                        val iter = keysObj.keys()
+                        while (iter.hasNext()) {
+                            val roomId = iter.next()
+                            if (isParticipant(myUid, roomId)) {
+                                val roomRaw = getRawJson("$BASE_URL/private_chat/${encodeSegment(roomId)}.json")
+                                if (!roomRaw.isNullOrBlank() && roomRaw != "null") {
+                                    runCatching { JSONObject(roomRaw) }.getOrNull()?.let { roomJson ->
+                                        privateChatsObj.put(roomId, roomJson)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val plainBackup = JSONObject().apply {
+                    put("uid", myUid)
+                    put("exportedAt", System.currentTimeMillis())
+                    put("friends", userObj.optJSONObject("friends") ?: JSONObject())
+                    put("blocked", userObj.optJSONObject("blocked") ?: JSONObject())
+                    put("deleted_msgs", userObj.optJSONObject("deleted_msgs") ?: JSONObject())
+                    put("publicChat", publicObj)
+                    put("privateChats", privateChatsObj)
+                }.toString()
+
+                val encryptedEnvelope = JSONObject().apply {
+                    put("v", 1)
+                    put("app", "tellme")
+                    put("uid", myUid)
+                    put("exportedAt", System.currentTimeMillis())
+                    put("enc", TellmeCrypto.encryptText(plainBackup, TellmeCrypto.backupScope(myUid)))
+                }.toString()
+
+                Result.success(encryptedEnvelope)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun restoreCloudBackupPayload(
+        myUid: String,
+        rawEnvelopeJson: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            require(myUid.isNotBlank()) { "User belum login" }
+            val envelope = JSONObject(rawEnvelopeJson)
+            val enc = envelope.optString("enc", "")
+            if (!TellmeCrypto.isEncrypted(enc)) {
+                return@withContext Result.failure(
+                    IllegalStateException("Format file backup Google Drive tidak valid")
+                )
+            }
+            val plain = TellmeCrypto.decryptText(enc, TellmeCrypto.backupScope(myUid))
+            if (plain.isBlank()) {
+                return@withContext Result.failure(
+                    IllegalStateException("Backup tidak dapat didekripsi oleh akun Tellme ini")
+                )
+            }
+            val backup = JSONObject(plain)
+            val backupUid = backup.optString("uid", "")
+            if (backupUid != myUid) {
+                return@withContext Result.failure(
+                    IllegalStateException("Backup ini milik akun Tellme yang berbeda")
+                )
+            }
+
+            var restoredPublic = 0
+            var restoredPrivateRooms = 0
+
+            val friendsObj = backup.optJSONObject("friends")
+            if (friendsObj != null && friendsObj.length() > 0) {
+                patchJson("$BASE_URL/users/${encodeSegment(myUid)}/friends.json", friendsObj.toString())
+            }
+            val blockedObj = backup.optJSONObject("blocked")
+            if (blockedObj != null && blockedObj.length() > 0) {
+                patchJson("$BASE_URL/users/${encodeSegment(myUid)}/blocked.json", blockedObj.toString())
+            }
+            val deletedObj = backup.optJSONObject("deleted_msgs")
+            if (deletedObj != null && deletedObj.length() > 0) {
+                patchJson(
+                    "$BASE_URL/users/${encodeSegment(myUid)}/deleted_msgs.json",
+                    deletedObj.toString()
+                )
+            }
+
+            val publicObj = backup.optJSONObject("publicChat")
+            if (publicObj != null && publicObj.length() > 0) {
+                patchJson(CHAT_ENDPOINT, publicObj.toString())
+                restoredPublic = publicObj.length()
+            }
+
+            val privateChats = backup.optJSONObject("privateChats")
+            if (privateChats != null) {
+                val iter = privateChats.keys()
+                while (iter.hasNext()) {
+                    val roomId = iter.next()
+                    if (isParticipant(myUid, roomId)) {
+                        val roomData = privateChats.optJSONObject(roomId)
+                        if (roomData != null && roomData.length() > 0) {
+                            patchJson(
+                                "$BASE_URL/private_chat/${encodeSegment(roomId)}.json",
+                                roomData.toString()
+                            )
+                            restoredPrivateRooms++
+                        }
+                    }
+                }
+            }
+
+            Result.success(
+                "Restore berhasil ($restoredPublic pesan umum & $restoredPrivateRooms ruang chat pribadi)"
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 }

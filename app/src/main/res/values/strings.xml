@@ -58,7 +58,7 @@
     <string name="my_profile_label_email">Email</string>
     <string name="my_profile_label_pin">Kode PIN</string>
     <string name="stealth_mode_title">Mode Stealth (Siluman)</string>
-    <string name="stealth_mode_desc">Aktifkan agar Anda terlihat Offline di daftar teman &amp; lawan bicara, seperti Yahoo Messenger.</string>
+    <string name="stealth_mode_desc">Aktifkan agar Anda terlihat Offline di daftar teman &amp; lawan bicara.</string>
 
     <!-- Chat, Emoji, Voice Note & Attachments -->
     <string name="chat_input_placeholder">Ketik pesan…</string>
@@ -81,18 +81,28 @@
     <string name="notif_channel_name">Pesan Tellme</string>
     <string name="notif_channel_desc">Notifikasi real-time saat ada pesan baru masuk di Tellme</string>
 
-    <!-- Settings & About -->
+    <!-- Settings, Security, Drive Backup & About -->
     <string name="settings_title">Setting</string>
     <string name="settings_ringtone_title">Ringtone Pesan Masuk</string>
-    <string name="settings_ringtone_desc">Pilih nada notifikasi real-time di atas layar ponsel</string>
+    <string name="settings_ringtone_desc">Pilih nada notifikasi real-time saat pesan baru masuk</string>
+    <string name="settings_call_ringtone_title">Ringtone Telepon Masuk (VoIP)</string>
+    <string name="settings_call_ringtone_desc">Pilih nada dering khusus saat ada panggilan suara masuk</string>
     <string name="settings_theme_title">Tema Tampilan</string>
     <string name="settings_theme_default">Default (Glass Glossy Green)</string>
     <string name="settings_theme_dark">Dark (Mode Gelap)</string>
+    <string name="settings_applock_title">Kunci Aplikasi (App Lock)</string>
+    <string name="settings_applock_desc">Amankan Tellme dengan PIN 6 digit atau Password</string>
+    <string name="settings_backup_title">Backup &amp; Restore Google Drive</string>
+    <string name="settings_backup_desc">Simpan dan pulihkan riwayat chat terenkripsi ke akun Google Drive Anda</string>
     <string name="settings_about_title">About</string>
     <string name="settings_about_body">Tellme - Faster and closer to your friends, family, beloved one or your community. Author : indra.nightsky - Copyright: inCorp@2026</string>
 
-    <!-- Profile Edit, Friend Requests, Block, Media Actions & VoIP -->
+    <!-- Profile Edit, Logout Confirm, Friend Requests, Block, Media Actions & VoIP -->
     <string name="my_profile_edit_name">Ubah Nama</string>
+    <string name="logout_confirm_title">Keluar dari Tellme?</string>
+    <string name="logout_confirm_message">Apakah Anda yakin ingin keluar dari akun ini?</string>
+    <string name="confirm_yes">Ya</string>
+    <string name="confirm_cancel">Batal</string>
     <string name="friend_requests_title">Permintaan Pertemanan Masuk</string>
     <string name="friend_request_accept">Terima</string>
     <string name="friend_request_decline">Tolak</string>
@@ -102,6 +112,9 @@
     <string name="action_save_device">Simpan ke Perangkat</string>
     <string name="action_forward">Teruskan</string>
     <string name="action_delete">Hapus Pesan</string>
+    <string name="delete_dialog_title">Hapus Pesan?</string>
+    <string name="delete_for_me">Hapus untuk saya</string>
+    <string name="delete_for_everyone">Hapus untuk semua orang</string>
     <string name="voip_call_cd">Panggilan Suara (VoIP)</string>
     <string name="voip_incoming_title">Panggilan Suara Masuk</string>
     <string name="voip_outgoing_status">Memanggil…</string>

@@ -97,6 +97,7 @@ fun MyProfileScreen(
     val context = LocalContext.current
     var localCopied by remember { mutableStateOf(false) }
     var showEditNameDialog by remember { mutableStateOf(false) }
+    var showLogoutConfirmDialog by remember { mutableStateOf(false) }
     var editedName by remember(user.nama) { mutableStateOf(user.nama) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -524,7 +525,7 @@ fun MyProfileScreen(
                 Spacer(modifier = Modifier.height(22.dp))
 
                 Button(
-                    onClick = onLogoutClick,
+                    onClick = { showLogoutConfirmDialog = true },
                     shape = RoundedCornerShape(24.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = TellmeErrorRed.copy(alpha = 0.12f),
@@ -586,7 +587,35 @@ fun MyProfileScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showEditNameDialog = false }) {
-                    Text("Batal")
+                    Text(stringResource(id = R.string.confirm_cancel))
+                }
+            }
+        )
+    }
+
+    if (showLogoutConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showLogoutConfirmDialog = false },
+            title = { Text(stringResource(id = R.string.logout_confirm_title)) },
+            text = { Text(stringResource(id = R.string.logout_confirm_message)) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showLogoutConfirmDialog = false
+                        onLogoutClick()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TellmeErrorRed),
+                    modifier = Modifier.testTag("logout_confirm_yes_button")
+                ) {
+                    Text(stringResource(id = R.string.confirm_yes), color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showLogoutConfirmDialog = false },
+                    modifier = Modifier.testTag("logout_confirm_cancel_button")
+                ) {
+                    Text(stringResource(id = R.string.confirm_cancel))
                 }
             }
         )

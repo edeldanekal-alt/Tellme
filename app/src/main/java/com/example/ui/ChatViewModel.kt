@@ -4,6 +4,8 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AppLockConfig
+import com.example.data.AppLockMode
 import com.example.data.AppThemeMode
 import com.example.data.AttachmentType
 import com.example.data.ChatAttachment
@@ -11,8 +13,10 @@ import com.example.data.ChatMessage
 import com.example.data.FirebasePushIdDecoder
 import com.example.data.ForwardPayload
 import com.example.data.FriendRequest
+import com.example.data.GoogleDriveBackupHelper
 import com.example.data.MediaAttachmentHelper
 import com.example.data.PrivateMessage
+import com.example.data.TellmeCrypto
 import com.example.data.TellmePreferences
 import com.example.data.TellmeRepository
 import com.example.data.TellmeRingtone
@@ -23,6 +27,7 @@ import com.example.notifications.TellmeNotificationHelper
 import com.example.notifications.TellmeSoundPlayer
 import com.example.voip.TellmeVoipEngine
 import com.google.firebase.auth.FirebaseUser
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,8 +55,22 @@ data class TellmeUiState(
     val activePrivateFriend: TellmeUser? = null,
 
     // App Settings (DataStore)
-    val selectedRingtone: TellmeRingtone = TellmeRingtone.CHIME,
+    val selectedRingtone: TellmeRingtone = TellmeRingtone.DEFAULT_MESSAGE,
+    val selectedCallRingtone: TellmeRingtone = TellmeRingtone.DEFAULT_CALL,
     val themeMode: AppThemeMode = AppThemeMode.DEFAULT,
+
+    // App Lock (PIN 6 Digit / Password)
+    val appLockConfig: AppLockConfig = AppLockConfig(),
+    val isAppLocked: Boolean = false,
+    val appLockError: String? = null,
+
+    // Per-user hidden ("Delete for me") messages
+    val hiddenMessageIds: Set<String> = emptySet(),
+
+    // Google Drive Cloud Backup & Restore
+    val isDriveBusy: Boolean = false,
+    val driveStatusMessage: String? = null,
+    val lastBackupMillis: Long = 0L,
 
     // Create profile form
     val isCreatingProfile: Boolean = false,
@@ -114,6 +133,9 @@ class ChatViewModel @JvmOverloads constructor(
     private var pendingPublicMessages = listOf<ChatMessage>()
     private var pendingPrivateMessages = listOf<PrivateMessage>()
     private var activeAuthUid: String? = null
+    private var hiddenMessagesJob: Job? = null
+    private var appLockInitialized = false
+    private var suppressNextBackgroundLock = false
 
     // Notification tracking sets (seeded on first fetch so old history does not notify)
     private var publicInitialized = false
@@ -125,14 +147,30 @@ class ChatViewModel @JvmOverloads constructor(
     private var pollTick = 0
 
     init {
-        TellmeNotificationHelper.ensureChannels(application.applicationContext, TellmeRingtone.CHIME)
+        TellmeNotificationHelper.ensureChannels(
+            context = application.applicationContext,
+            messageRingtone = TellmeRingtone.DEFAULT_MESSAGE,
+            callRingtone = TellmeRingtone.DEFAULT_CALL
+        )
 
         viewModelScope.launch {
             preferences.selectedRingtoneFlow.collect { ringtone ->
                 _uiState.update { it.copy(selectedRingtone = ringtone) }
                 TellmeNotificationHelper.ensureChannels(
-                    getApplication<Application>().applicationContext,
-                    ringtone
+                    context = getApplication<Application>().applicationContext,
+                    messageRingtone = ringtone,
+                    callRingtone = _uiState.value.selectedCallRingtone
+                )
+            }
+        }
+
+        viewModelScope.launch {
+            preferences.selectedCallRingtoneFlow.collect { callRingtone ->
+                _uiState.update { it.copy(selectedCallRingtone = callRingtone) }
+                TellmeNotificationHelper.ensureChannels(
+                    context = getApplication<Application>().applicationContext,
+                    messageRingtone = _uiState.value.selectedRingtone,
+                    callRingtone = callRingtone
                 )
             }
         }
@@ -140,6 +178,32 @@ class ChatViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             preferences.themeModeFlow.collect { mode ->
                 _uiState.update { it.copy(themeMode = mode) }
+            }
+        }
+
+        viewModelScope.launch {
+            preferences.appLockConfigFlow.collect { config ->
+                _uiState.update { state ->
+                    val shouldLock = if (!config.enabled) {
+                        false
+                    } else if (!appLockInitialized) {
+                        true
+                    } else {
+                        state.isAppLocked
+                    }
+                    appLockInitialized = true
+                    state.copy(
+                        appLockConfig = config,
+                        isAppLocked = shouldLock,
+                        appLockError = if (!config.enabled) null else state.appLockError
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            preferences.lastBackupMillisFlow.collect { millis ->
+                _uiState.update { it.copy(lastBackupMillis = millis) }
             }
         }
 
@@ -187,6 +251,8 @@ class ChatViewModel @JvmOverloads constructor(
         val newUid = firebaseUser?.uid
         if (newUid == null) {
             activeAuthUid = null
+            hiddenMessagesJob?.cancel()
+            hiddenMessagesJob = null
             voipEngine.stop()
             voipStartedCallId = null
             TellmeSoundPlayer.stopCallRingTone()
@@ -202,7 +268,11 @@ class ChatViewModel @JvmOverloads constructor(
                 TellmeUiState(
                     showSplash = state.showSplash,
                     selectedRingtone = state.selectedRingtone,
-                    themeMode = state.themeMode
+                    selectedCallRingtone = state.selectedCallRingtone,
+                    themeMode = state.themeMode,
+                    appLockConfig = state.appLockConfig,
+                    isAppLocked = false,
+                    lastBackupMillis = state.lastBackupMillis
                 )
             }
             return
@@ -212,6 +282,12 @@ class ChatViewModel @JvmOverloads constructor(
             return
         }
         activeAuthUid = newUid
+        hiddenMessagesJob?.cancel()
+        hiddenMessagesJob = viewModelScope.launch {
+            preferences.hiddenMessageIdsFlow(newUid).collect { hiddenIds ->
+                _uiState.update { it.copy(hiddenMessageIds = hiddenIds) }
+            }
+        }
         loadUserProfile(newUid)
     }
 
@@ -244,6 +320,10 @@ class ChatViewModel @JvmOverloads constructor(
                             isOnline = true,
                             stealthMode = profile.stealthMode
                         )
+                        val remoteHidden = repository.fetchHiddenMessageIds(profile.uid).getOrNull()
+                        if (!remoteHidden.isNullOrEmpty()) {
+                            preferences.hideMessagesForUser(profile.uid, remoteHidden)
+                        }
                         refreshFriendsAndRequests(profile.uid)
                         refreshPublicMessages(profile)
                     }
@@ -354,11 +434,17 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     fun openSettings() {
-        _uiState.update { it.copy(showSettings = true, showMyProfile = false) }
+        _uiState.update {
+            it.copy(
+                showSettings = true,
+                showMyProfile = false,
+                driveStatusMessage = null
+            )
+        }
     }
 
     fun closeSettings() {
-        _uiState.update { it.copy(showSettings = false) }
+        _uiState.update { it.copy(showSettings = false, driveStatusMessage = null) }
     }
 
     fun selectRingtone(ringtone: TellmeRingtone) {
@@ -367,9 +453,185 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    fun selectCallRingtone(ringtone: TellmeRingtone) {
+        viewModelScope.launch {
+            preferences.setCallRingtone(ringtone)
+        }
+    }
+
     fun selectThemeMode(mode: AppThemeMode) {
         viewModelScope.launch {
             preferences.setThemeMode(mode)
+        }
+    }
+
+    fun saveAppLock(mode: AppLockMode, secret: String) {
+        viewModelScope.launch {
+            val salt = TellmeCrypto.generateSaltHex()
+            val hash = TellmeCrypto.hashAppLockSecret(salt, secret)
+            preferences.setAppLock(mode, salt, hash)
+            _uiState.update {
+                it.copy(
+                    isAppLocked = false,
+                    appLockError = null,
+                    toastFeedback = "Kunci aplikasi (${mode.label}) aktif"
+                )
+            }
+        }
+    }
+
+    fun disableAppLock() {
+        viewModelScope.launch {
+            preferences.disableAppLock()
+            _uiState.update {
+                it.copy(
+                    isAppLocked = false,
+                    appLockError = null,
+                    toastFeedback = "Kunci aplikasi dimatikan"
+                )
+            }
+        }
+    }
+
+    fun verifyUnlockSecret(secret: String) {
+        val config = _uiState.value.appLockConfig
+        val valid = TellmeCrypto.verifyAppLockSecret(config.salt, secret, config.secretHash)
+        if (valid) {
+            _uiState.update { it.copy(isAppLocked = false, appLockError = null) }
+        } else {
+            _uiState.update {
+                it.copy(
+                    appLockError = if (config.mode == AppLockMode.PIN_6) {
+                        "PIN 6 digit salah. Coba lagi."
+                    } else {
+                        "Password salah. Coba lagi."
+                    }
+                )
+            }
+        }
+    }
+
+    fun clearAppLockError() {
+        _uiState.update { it.copy(appLockError = null) }
+    }
+
+    fun suppressNextBackgroundLockOnce() {
+        suppressNextBackgroundLock = true
+    }
+
+    fun onAppBackgrounded() {
+        if (suppressNextBackgroundLock) {
+            suppressNextBackgroundLock = false
+            return
+        }
+        val state = _uiState.value
+        if (state.appLockConfig.enabled && state.currentUser != null && !state.isDriveBusy) {
+            _uiState.update { it.copy(isAppLocked = true, appLockError = null) }
+        }
+    }
+
+    fun setDriveStatusError(message: String) {
+        _uiState.update { it.copy(isDriveBusy = false, driveStatusMessage = message) }
+    }
+
+    fun backupChatsToGoogleDrive(accessToken: String) {
+        val user = _uiState.value.currentUser ?: return
+        if (_uiState.value.isDriveBusy) return
+        _uiState.update {
+            it.copy(
+                isDriveBusy = true,
+                driveStatusMessage = "Mengenkripsi & mengunggah backup ke Google Drive…"
+            )
+        }
+        viewModelScope.launch {
+            val exportRes = repository.exportCloudBackupPayload(user.uid)
+            exportRes.fold(
+                onSuccess = { envelope ->
+                    val uploadRes = GoogleDriveBackupHelper.uploadEncryptedBackup(accessToken, envelope)
+                    uploadRes.fold(
+                        onSuccess = {
+                            val now = System.currentTimeMillis()
+                            preferences.setLastBackupMillis(now)
+                            _uiState.update {
+                                it.copy(
+                                    isDriveBusy = false,
+                                    lastBackupMillis = now,
+                                    driveStatusMessage = "Backup terenkripsi berhasil disimpan di Google Drive Anda.",
+                                    toastFeedback = "Backup Google Drive berhasil"
+                                )
+                            }
+                        },
+                        onFailure = { err ->
+                            _uiState.update {
+                                it.copy(
+                                    isDriveBusy = false,
+                                    driveStatusMessage = err.message ?: "Gagal mengunggah backup ke Google Drive"
+                                )
+                            }
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isDriveBusy = false,
+                            driveStatusMessage = err.message ?: "Gagal menyiapkan data backup"
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun restoreChatsFromGoogleDrive(accessToken: String) {
+        val user = _uiState.value.currentUser ?: return
+        if (_uiState.value.isDriveBusy) return
+        _uiState.update {
+            it.copy(
+                isDriveBusy = true,
+                driveStatusMessage = "Mengunduh & memulihkan backup dari Google Drive…"
+            )
+        }
+        viewModelScope.launch {
+            val downloadRes = GoogleDriveBackupHelper.downloadEncryptedBackup(accessToken)
+            downloadRes.fold(
+                onSuccess = { encryptedJson ->
+                    val restoreRes = repository.restoreCloudBackupPayload(user.uid, encryptedJson)
+                    restoreRes.fold(
+                        onSuccess = { summary ->
+                            val remoteHidden = repository.fetchHiddenMessageIds(user.uid).getOrNull()
+                            if (!remoteHidden.isNullOrEmpty()) {
+                                preferences.hideMessagesForUser(user.uid, remoteHidden)
+                            }
+                            refreshFriendsAndRequests(user.uid)
+                            refreshPublicMessages(user)
+                            _uiState.update {
+                                it.copy(
+                                    isDriveBusy = false,
+                                    driveStatusMessage = summary,
+                                    toastFeedback = "Data chat berhasil dipulihkan"
+                                )
+                            }
+                        },
+                        onFailure = { err ->
+                            _uiState.update {
+                                it.copy(
+                                    isDriveBusy = false,
+                                    driveStatusMessage = err.message ?: "Gagal memulihkan data backup"
+                                )
+                            }
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isDriveBusy = false,
+                            driveStatusMessage = err.message ?: "Gagal mengunduh backup dari Google Drive"
+                        )
+                    }
+                }
+            )
         }
     }
 
@@ -639,6 +901,31 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    fun blockUserByUsername(rawUsername: String) {
+        val user = _uiState.value.currentUser ?: return
+        val clean = rawUsername.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            val result = repository.blockUserByUsername(user.uid, clean)
+            result.fold(
+                onSuccess = { blockedName ->
+                    if (_uiState.value.activePrivateFriend?.username.equals(blockedName, ignoreCase = true)) {
+                        closePrivateChat()
+                    }
+                    _uiState.update {
+                        it.copy(toastFeedback = "$blockedName telah diblokir")
+                    }
+                    refreshFriendsAndRequests(user.uid)
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(toastFeedback = err.message ?: "Gagal memblokir $clean")
+                    }
+                }
+            )
+        }
+    }
+
     fun unblockUser(target: TellmeUser) {
         val user = _uiState.value.currentUser ?: return
         viewModelScope.launch {
@@ -794,7 +1081,24 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
-    fun deletePublicMessage(messageId: String) {
+    fun deleteMessageForMe(messageId: String) {
+        val user = _uiState.value.currentUser ?: return
+        if (messageId.isBlank()) return
+        viewModelScope.launch {
+            preferences.hideMessageForUser(user.uid, messageId)
+            repository.hideMessageForUser(user.uid, messageId)
+            _uiState.update {
+                it.copy(
+                    hiddenMessageIds = it.hiddenMessageIds + messageId,
+                    publicMessages = it.publicMessages.filterNot { m -> m.id == messageId },
+                    privateMessages = it.privateMessages.filterNot { m -> m.id == messageId },
+                    toastFeedback = "Pesan dihapus untuk Anda"
+                )
+            }
+        }
+    }
+
+    fun deletePublicMessageForEveryone(messageId: String) {
         val user = _uiState.value.currentUser ?: return
         viewModelScope.launch {
             val res = repository.deletePublicMessage(messageId)
@@ -803,7 +1107,7 @@ class ChatViewModel @JvmOverloads constructor(
                     _uiState.update {
                         it.copy(
                             publicMessages = it.publicMessages.filterNot { m -> m.id == messageId },
-                            toastFeedback = "Pesan dihapus"
+                            toastFeedback = "Pesan dihapus untuk semua orang"
                         )
                     }
                     refreshPublicMessages(user)
@@ -815,7 +1119,7 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
-    fun deletePrivateMessage(messageId: String) {
+    fun deletePrivateMessageForEveryone(messageId: String) {
         val user = _uiState.value.currentUser ?: return
         val friend = _uiState.value.activePrivateFriend ?: return
         viewModelScope.launch {
@@ -825,7 +1129,7 @@ class ChatViewModel @JvmOverloads constructor(
                     _uiState.update {
                         it.copy(
                             privateMessages = it.privateMessages.filterNot { m -> m.id == messageId },
-                            toastFeedback = "Pesan dihapus"
+                            toastFeedback = "Pesan dihapus untuk semua orang"
                         )
                     }
                     refreshPrivateMessages(user, friend)
@@ -1268,7 +1572,7 @@ class ChatViewModel @JvmOverloads constructor(
                     }
                     TellmeSoundPlayer.startCallRingTone(
                         getApplication<Application>().applicationContext,
-                        _uiState.value.selectedRingtone,
+                        _uiState.value.selectedCallRingtone,
                         isIncoming = false
                     )
                 },
@@ -1359,13 +1663,15 @@ class ChatViewModel @JvmOverloads constructor(
                             isCallSpeakerOn = false
                         )
                     }
+                    val callRingtone = _uiState.value.selectedCallRingtone
                     TellmeNotificationHelper.showIncomingCallNotification(
                         context = getApplication<Application>().applicationContext,
-                        callerName = incoming.callerName
+                        callerName = incoming.callerName,
+                        callRingtone = callRingtone
                     )
                     TellmeSoundPlayer.startCallRingTone(
                         context = getApplication<Application>().applicationContext,
-                        ringtone = _uiState.value.selectedRingtone,
+                        ringtone = callRingtone,
                         isIncoming = true
                     )
                 }

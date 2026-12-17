@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -24,22 +28,40 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.VolumeOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,26 +71,122 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aistudio.tellme.kqmtxz.R
+import com.example.auth.findActivity
+import com.example.data.AppLockConfig
+import com.example.data.AppLockMode
 import com.example.data.AppThemeMode
+import com.example.data.DriveAuthOutcome
+import com.example.data.GoogleDriveBackupHelper
+import com.example.data.TellmeCrypto
 import com.example.data.TellmeRingtone
+import com.example.data.TellmeUser
 import com.example.notifications.TellmeSoundPlayer
+import com.example.ui.theme.TellmeErrorRed
 import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeTealGreen
 import com.example.ui.theme.TellmeThemeColors
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private enum class PendingDriveAction {
+    BACKUP,
+    RESTORE
+}
 
 @Composable
 fun SettingsScreen(
     selectedRingtone: TellmeRingtone,
+    selectedCallRingtone: TellmeRingtone,
     themeMode: AppThemeMode,
+    appLockConfig: AppLockConfig,
+    blockedUsers: List<TellmeUser>,
+    isDriveBusy: Boolean,
+    driveStatusMessage: String?,
+    lastBackupMillis: Long,
     onSelectRingtone: (TellmeRingtone) -> Unit,
+    onSelectCallRingtone: (TellmeRingtone) -> Unit,
     onSelectThemeMode: (AppThemeMode) -> Unit,
+    onSaveAppLock: (AppLockMode, String) -> Unit,
+    onDisableAppLock: () -> Unit,
+    onRunDriveBackup: (String) -> Unit,
+    onRunDriveRestore: (String) -> Unit,
+    onDriveAuthError: (String) -> Unit,
+    onUnblockUser: (TellmeUser) -> Unit,
+    onBeforeExternalDriveAuth: () -> Unit = {},
     onBackClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var showAppLockSetupDialog by remember { mutableStateOf(false) }
+    var showVerifyDisableLockDialog by remember { mutableStateOf(false) }
+    var verifySecretInput by remember { mutableStateOf("") }
+    var verifySecretError by remember { mutableStateOf<String?>(null) }
+    var pendingDriveAction by remember { mutableStateOf<PendingDriveAction?>(null) }
+
+    val driveAuthLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        val action = pendingDriveAction
+        pendingDriveAction = null
+        val activity = context.findActivity()
+        if (activity == null || action == null) return@rememberLauncherForActivityResult
+
+        val tokenRes = GoogleDriveBackupHelper.extractAccessTokenFromIntent(activity, activityResult.data)
+        tokenRes.fold(
+            onSuccess = { token ->
+                when (action) {
+                    PendingDriveAction.BACKUP -> onRunDriveBackup(token)
+                    PendingDriveAction.RESTORE -> onRunDriveRestore(token)
+                }
+            },
+            onFailure = { err ->
+                onDriveAuthError(err.message ?: "Izin Google Drive dibatalkan")
+            }
+        )
+    }
+
+    val startDriveFlow: (PendingDriveAction) -> Unit = { action ->
+        val activity = context.findActivity()
+        if (activity == null) {
+            onDriveAuthError("Activity tidak tersedia untuk otorisasi Google Drive")
+        } else {
+            scope.launch {
+                val res = GoogleDriveBackupHelper.requestDriveAuthorization(activity)
+                res.fold(
+                    onSuccess = { outcome ->
+                        when (outcome) {
+                            is DriveAuthOutcome.Authorized -> {
+                                when (action) {
+                                    PendingDriveAction.BACKUP -> onRunDriveBackup(outcome.accessToken)
+                                    PendingDriveAction.RESTORE -> onRunDriveRestore(outcome.accessToken)
+                                }
+                            }
+                            is DriveAuthOutcome.NeedsResolution -> {
+                                pendingDriveAction = action
+                                onBeforeExternalDriveAuth()
+                                driveAuthLauncher.launch(
+                                    IntentSenderRequest.Builder(outcome.pendingIntent.intentSender).build()
+                                )
+                            }
+                        }
+                    },
+                    onFailure = { err ->
+                        onDriveAuthError(
+                            err.localizedMessage ?: "Gagal terhubung ke layanan otorisasi Google Drive"
+                        )
+                    }
+                )
+            }
+        }
+    }
 
     BackHandler(onBack = {
         TellmeSoundPlayer.stopPreview()
@@ -134,7 +252,7 @@ fun SettingsScreen(
                 modifier = Modifier.widthIn(max = 540.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                // Theme Card: Default vs Dark
+                // 1. Theme Card: Default vs Dark
                 Surface(
                     shape = RoundedCornerShape(22.dp),
                     color = TellmeThemeColors.glassCard,
@@ -180,7 +298,7 @@ fun SettingsScreen(
                     }
                 }
 
-                // Incoming Message Ringtone Card
+                // 2. App Lock Card (PIN 6 Digit / Password)
                 Surface(
                     shape = RoundedCornerShape(22.dp),
                     color = TellmeThemeColors.glassCard,
@@ -198,7 +316,7 @@ fun SettingsScreen(
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = Icons.Rounded.NotificationsActive,
+                                        imageVector = Icons.Rounded.Lock,
                                         contentDescription = null,
                                         tint = TellmeThemeColors.accentDarkOrMint,
                                         modifier = Modifier.size(20.dp)
@@ -208,83 +326,288 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = stringResource(id = R.string.settings_ringtone_title),
-                                    style = MaterialTheme.typography.titleMedium.copy(
-                                        fontWeight = FontWeight.Bold
-                                    ),
+                                    text = stringResource(id = R.string.settings_applock_title),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                     color = TellmeThemeColors.textPrimary
                                 )
                                 Text(
-                                    text = stringResource(id = R.string.settings_ringtone_desc),
+                                    text = if (appLockConfig.enabled) {
+                                        "Aktif (${appLockConfig.mode.label})"
+                                    } else {
+                                        stringResource(id = R.string.settings_applock_desc)
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (appLockConfig.enabled) TellmeSendGreen else TellmeThemeColors.textSecondary
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = { showAppLockSetupDialog = true },
+                                shape = RoundedCornerShape(18.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TellmeSendGreen),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_applock_setup_button")
+                            ) {
+                                Text(
+                                    text = if (appLockConfig.enabled) "Ubah PIN / Password" else "Aktifkan Kunci",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            if (appLockConfig.enabled) {
+                                OutlinedButton(
+                                    onClick = {
+                                        verifySecretInput = ""
+                                        verifySecretError = null
+                                        showVerifyDisableLockDialog = true
+                                    },
+                                    shape = RoundedCornerShape(18.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_applock_disable_button")
+                                ) {
+                                    Text(
+                                        text = "Matikan",
+                                        color = TellmeErrorRed,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Google Drive Cloud Backup & Restore Card
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = TellmeThemeColors.glassCard,
+                    shadowElevation = 3.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = TellmeThemeColors.softMint,
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CloudDone,
+                                        contentDescription = null,
+                                        tint = TellmeThemeColors.accentDarkOrMint,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(id = R.string.settings_backup_title),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = TellmeThemeColors.textPrimary
+                                )
+                                Text(
+                                    text = stringResource(id = R.string.settings_backup_desc),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = TellmeThemeColors.textSecondary
                                 )
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(12.dp))
+                        if (lastBackupMillis > 0L) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            val formattedDate = remember(lastBackupMillis) {
+                                SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
+                                    .format(Date(lastBackupMillis))
+                            }
+                            Text(
+                                text = "Backup terakhir: $formattedDate",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = TellmeSendGreen
+                            )
+                        }
 
-                        TellmeRingtone.entries.forEachIndexed { idx, ringtone ->
-                            if (idx > 0) {
-                                HorizontalDivider(
-                                    color = TellmeThemeColors.divider,
-                                    modifier = Modifier.padding(vertical = 4.dp)
+                        if (!driveStatusMessage.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = TellmeThemeColors.softMint,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = driveStatusMessage,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TellmeThemeColors.textPrimary,
+                                    modifier = Modifier.padding(10.dp)
                                 )
                             }
-                            val isSelected = selectedRingtone == ringtone
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = { startDriveFlow(PendingDriveAction.BACKUP) },
+                                enabled = !isDriveBusy,
+                                shape = RoundedCornerShape(18.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TellmeSendGreen),
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable {
-                                        onSelectRingtone(ringtone)
-                                        TellmeSoundPlayer.previewRingtone(context, ringtone)
-                                    }
-                                    .padding(vertical = 6.dp, horizontal = 4.dp)
-                                    .testTag("ringtone_option_${ringtone.id}")
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_drive_backup_button")
                             ) {
-                                RadioButton(
-                                    selected = isSelected,
-                                    onClick = {
-                                        onSelectRingtone(ringtone)
-                                        TellmeSoundPlayer.previewRingtone(context, ringtone)
-                                    },
-                                    colors = RadioButtonDefaults.colors(
-                                        selectedColor = TellmeSendGreen
+                                if (isDriveBusy) {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp)
                                     )
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = ringtone.label,
-                                        style = MaterialTheme.typography.bodyLarge.copy(
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                                        ),
-                                        color = TellmeThemeColors.textPrimary
-                                    )
-                                    Text(
-                                        text = ringtone.description,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = TellmeThemeColors.textSecondary
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CloudUpload,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Backup", color = Color.White, fontWeight = FontWeight.Bold)
+                            }
+
+                            OutlinedButton(
+                                onClick = { startDriveFlow(PendingDriveAction.RESTORE) },
+                                enabled = !isDriveBusy,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_drive_restore_button")
+                            ) {
                                 Icon(
-                                    imageVector = if (ringtone == TellmeRingtone.SILENT) {
-                                        Icons.Rounded.VolumeOff
-                                    } else {
-                                        Icons.Rounded.MusicNote
-                                    },
+                                    imageVector = Icons.Rounded.CloudDownload,
                                     contentDescription = null,
-                                    tint = if (isSelected) TellmeSendGreen else TellmeThemeColors.textSecondary,
-                                    modifier = Modifier.size(20.dp)
+                                    tint = TellmeThemeColors.accentDarkOrMint,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Restore",
+                                    color = TellmeThemeColors.accentDarkOrMint,
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
                         }
                     }
                 }
 
-                // About Card
+                // 4. Incoming Message Ringtone Card (Default: Tellme Chime)
+                RingtonePickerCard(
+                    title = stringResource(id = R.string.settings_ringtone_title),
+                    subtitle = stringResource(id = R.string.settings_ringtone_desc),
+                    headerIcon = Icons.Rounded.NotificationsActive,
+                    selected = selectedRingtone,
+                    testTagPrefix = "ringtone_option",
+                    onSelect = { ringtone ->
+                        onSelectRingtone(ringtone)
+                        TellmeSoundPlayer.previewRingtone(context, ringtone)
+                    }
+                )
+
+                // 5. Incoming Call Ringtone Card (Default: Dering Klasik — distinct from message ringtone)
+                RingtonePickerCard(
+                    title = stringResource(id = R.string.settings_call_ringtone_title),
+                    subtitle = stringResource(id = R.string.settings_call_ringtone_desc),
+                    headerIcon = Icons.Rounded.Call,
+                    selected = selectedCallRingtone,
+                    testTagPrefix = "call_ringtone_option",
+                    onSelect = { ringtone ->
+                        onSelectCallRingtone(ringtone)
+                        TellmeSoundPlayer.previewRingtone(context, ringtone)
+                    }
+                )
+
+                // 6. Blocked Users Management inside Settings (alongside Friends tab)
+                if (blockedUsers.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = TellmeThemeColors.glassCard,
+                        shadowElevation = 3.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, TellmeErrorRed.copy(alpha = 0.4f), RoundedCornerShape(22.dp))
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Block,
+                                    contentDescription = null,
+                                    tint = TellmeErrorRed,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "${stringResource(id = R.string.blocked_users_title)} (${blockedUsers.size})",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = TellmeErrorRed
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            blockedUsers.forEachIndexed { idx, blocked ->
+                                if (idx > 0) {
+                                    HorizontalDivider(
+                                        color = TellmeThemeColors.divider,
+                                        modifier = Modifier.padding(vertical = 4.dp)
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = blocked.username.ifBlank { blocked.nama },
+                                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                            color = TellmeThemeColors.textPrimary
+                                        )
+                                        Text(
+                                            text = "Diblokir",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TellmeErrorRed
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { onUnblockUser(blocked) },
+                                        modifier = Modifier.testTag("settings_unblock_${blocked.username}")
+                                    ) {
+                                        Text(
+                                            text = stringResource(id = R.string.unblock_user_action),
+                                            color = TellmeSendGreen,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 7. About Card
                 Surface(
                     shape = RoundedCornerShape(22.dp),
                     color = TellmeThemeColors.glassCard,
@@ -355,6 +678,185 @@ fun SettingsScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    if (showAppLockSetupDialog) {
+        AppLockSetupDialog(
+            initialMode = appLockConfig.mode,
+            onDismiss = { showAppLockSetupDialog = false },
+            onConfirmSave = { mode, secret ->
+                showAppLockSetupDialog = false
+                onSaveAppLock(mode, secret)
+            }
+        )
+    }
+
+    if (showVerifyDisableLockDialog) {
+        AlertDialog(
+            onDismissRequest = { showVerifyDisableLockDialog = false },
+            title = { Text("Nonaktifkan Kunci Aplikasi?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (appLockConfig.mode == AppLockMode.PIN_6) {
+                            "Masukkan PIN 6 digit saat ini untuk menonaktifkan kunci:"
+                        } else {
+                            "Masukkan Password saat ini untuk menonaktifkan kunci:"
+                        }
+                    )
+                    OutlinedTextField(
+                        value = verifySecretInput,
+                        onValueChange = {
+                            verifySecretError = null
+                            verifySecretInput = it
+                        },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        label = { Text(appLockConfig.mode.label) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (!verifySecretError.isNullOrBlank()) {
+                        Text(
+                            text = verifySecretError.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TellmeErrorRed
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val valid = TellmeCrypto.verifyAppLockSecret(
+                            salt = appLockConfig.salt,
+                            candidate = verifySecretInput,
+                            expectedHash = appLockConfig.secretHash
+                        )
+                        if (valid) {
+                            showVerifyDisableLockDialog = false
+                            onDisableAppLock()
+                        } else {
+                            verifySecretError = "PIN / Password salah"
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TellmeErrorRed)
+                ) {
+                    Text("Matikan", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showVerifyDisableLockDialog = false }) {
+                    Text(stringResource(id = R.string.confirm_cancel))
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun RingtonePickerCard(
+    title: String,
+    subtitle: String,
+    headerIcon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: TellmeRingtone,
+    testTagPrefix: String,
+    onSelect: (TellmeRingtone) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = TellmeThemeColors.glassCard,
+        shadowElevation = 3.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
+    ) {
+        Column(modifier = Modifier.padding(18.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = TellmeThemeColors.softMint,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = headerIcon,
+                            contentDescription = null,
+                            tint = TellmeThemeColors.accentDarkOrMint,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = TellmeThemeColors.textPrimary
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TellmeThemeColors.textSecondary
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            TellmeRingtone.entries.forEachIndexed { idx, ringtone ->
+                if (idx > 0) {
+                    HorizontalDivider(
+                        color = TellmeThemeColors.divider,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+                }
+                val isSelected = selected == ringtone
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onSelect(ringtone) }
+                        .padding(vertical = 6.dp, horizontal = 4.dp)
+                        .testTag("${testTagPrefix}_${ringtone.id}")
+                ) {
+                    RadioButton(
+                        selected = isSelected,
+                        onClick = { onSelect(ringtone) },
+                        colors = RadioButtonDefaults.colors(
+                            selectedColor = TellmeSendGreen
+                        )
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = ringtone.label,
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            ),
+                            color = TellmeThemeColors.textPrimary
+                        )
+                        Text(
+                            text = ringtone.description,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TellmeThemeColors.textSecondary
+                        )
+                    }
+                    Icon(
+                        imageVector = if (ringtone == TellmeRingtone.SILENT) {
+                            Icons.Rounded.VolumeOff
+                        } else {
+                            Icons.Rounded.MusicNote
+                        },
+                        contentDescription = null,
+                        tint = if (isSelected) TellmeSendGreen else TellmeThemeColors.textSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
         }

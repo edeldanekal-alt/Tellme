@@ -52,6 +52,7 @@ import com.example.data.AppThemeMode
 import com.example.ui.ChatViewModel
 import com.example.ui.components.ForwardMessageDialog
 import com.example.ui.components.FriendProfilePhotoDialog
+import com.example.ui.screens.AppLockGateScreen
 import com.example.ui.screens.CreateProfileScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LoginScreen
@@ -66,6 +67,7 @@ import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeTheme
 import com.example.ui.theme.TellmeThemeColors
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
@@ -73,12 +75,20 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val viewModel: ChatViewModel by viewModels()
 
+    override fun onStop() {
+        super.onStop()
+        viewModel.onAppBackgrounded()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
-        )
+        runCatching { FirebaseApp.initializeApp(this) }
+        runCatching {
+            enableEdgeToEdge(
+                statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+                navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+            )
+        }
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -154,6 +164,7 @@ class MainActivity : ComponentActivity() {
                     uiState.profileLoadError != null -> "profile_error"
                     uiState.currentUser == null -> "create_profile"
                     uiState.showProfileCreatedBanner -> "profile_created"
+                    uiState.appLockConfig.enabled && uiState.isAppLocked -> "app_lock"
                     uiState.activeCall != null -> "voice_call"
                     uiState.showSettings -> "settings"
                     uiState.showMyProfile -> "my_profile"
@@ -162,11 +173,13 @@ class MainActivity : ComponentActivity() {
                 }
 
                 SideEffect {
-                    val window = (view.context as? android.app.Activity)?.window
-                    if (window != null) {
-                        val controller = WindowCompat.getInsetsController(window, view)
-                        controller.isAppearanceLightStatusBars =
-                            !isDarkMode && (screenKey == "splash" || screenKey == "loading_profile" || screenKey == "profile_error")
+                    runCatching {
+                        val window = (view.context as? android.app.Activity)?.window
+                        if (window != null) {
+                            val controller = WindowCompat.getInsetsController(window, view)
+                            controller.isAppearanceLightStatusBars =
+                                !isDarkMode && (screenKey == "splash" || screenKey == "loading_profile" || screenKey == "profile_error")
+                        }
                     }
                 }
 
@@ -269,6 +282,13 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
 
+                            "app_lock" -> AppLockGateScreen(
+                                mode = uiState.appLockConfig.mode,
+                                errorMessage = uiState.appLockError,
+                                onClearError = viewModel::clearAppLockError,
+                                onVerifySecret = viewModel::verifyUnlockSecret
+                            )
+
                             "voice_call" -> {
                                 val call = uiState.activeCall
                                 val me = uiState.currentUser
@@ -299,9 +319,23 @@ class MainActivity : ComponentActivity() {
 
                             "settings" -> SettingsScreen(
                                 selectedRingtone = uiState.selectedRingtone,
+                                selectedCallRingtone = uiState.selectedCallRingtone,
                                 themeMode = uiState.themeMode,
+                                appLockConfig = uiState.appLockConfig,
+                                blockedUsers = uiState.blockedUsers,
+                                isDriveBusy = uiState.isDriveBusy,
+                                driveStatusMessage = uiState.driveStatusMessage,
+                                lastBackupMillis = uiState.lastBackupMillis,
                                 onSelectRingtone = viewModel::selectRingtone,
+                                onSelectCallRingtone = viewModel::selectCallRingtone,
                                 onSelectThemeMode = viewModel::selectThemeMode,
+                                onSaveAppLock = viewModel::saveAppLock,
+                                onDisableAppLock = viewModel::disableAppLock,
+                                onRunDriveBackup = viewModel::backupChatsToGoogleDrive,
+                                onRunDriveRestore = viewModel::restoreChatsFromGoogleDrive,
+                                onDriveAuthError = viewModel::setDriveStatusError,
+                                onUnblockUser = viewModel::unblockUser,
+                                onBeforeExternalDriveAuth = viewModel::suppressNextBackgroundLockOnce,
                                 onBackClick = viewModel::closeSettings
                             )
 
@@ -343,6 +377,7 @@ class MainActivity : ComponentActivity() {
                                         myUser = me,
                                         friend = friend,
                                         messages = uiState.privateMessages,
+                                        hiddenMessageIds = uiState.hiddenMessageIds,
                                         messageInput = uiState.privateMessageInput,
                                         isSending = uiState.isSendingPrivate,
                                         isInitialLoading = uiState.isInitialPrivateLoading,
@@ -356,7 +391,8 @@ class MainActivity : ComponentActivity() {
                                         onSendVoiceNote = viewModel::sendPrivateVoiceNote,
                                         onSaveAttachment = viewModel::saveAttachmentToDevice,
                                         onForwardMessage = viewModel::openForwardPicker,
-                                        onDeleteMessage = viewModel::deletePrivateMessage,
+                                        onDeleteForMe = viewModel::deleteMessageForMe,
+                                        onDeleteForEveryone = viewModel::deletePrivateMessageForEveryone,
                                         onInspectFriendProfile = viewModel::inspectFriendProfile,
                                         onStartVoiceCall = viewModel::startVoiceCall,
                                         onBlockFriend = viewModel::blockUser,
@@ -376,6 +412,8 @@ class MainActivity : ComponentActivity() {
                                 onAddFriendClick = viewModel::addFriend,
                                 onAcceptFriendRequest = viewModel::acceptFriendRequest,
                                 onDeclineFriendRequest = viewModel::declineFriendRequest,
+                                onBlockFriend = viewModel::blockUser,
+                                onBlockSenderByUsername = viewModel::blockUserByUsername,
                                 onUnblockUser = viewModel::unblockUser,
                                 onPublicMessageInputChanged = viewModel::onPublicMessageInputChanged,
                                 onAppendPublicEmoji = viewModel::appendEmojiToPublicInput,
@@ -385,7 +423,8 @@ class MainActivity : ComponentActivity() {
                                 onSendPublicVoiceNote = viewModel::sendPublicVoiceNote,
                                 onSaveAttachment = viewModel::saveAttachmentToDevice,
                                 onForwardMessage = viewModel::openForwardPicker,
-                                onDeletePublicMessage = viewModel::deletePublicMessage,
+                                onDeletePublicMessageForMe = viewModel::deleteMessageForMe,
+                                onDeletePublicMessageForEveryone = viewModel::deletePublicMessageForEveryone,
                                 onDismissPublicError = viewModel::clearPublicChatError
                             )
                         }

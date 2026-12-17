@@ -146,5 +146,30 @@ class TellmeParserTest {
         assertEquals(AppThemeMode.DEFAULT, AppThemeMode.fromId(null))
         assertEquals(VoipCallStatus.CONNECTED, VoipCallStatus.fromWire("connected"))
         assertEquals(VoipCallStatus.NONE, VoipCallStatus.fromWire("invalid"))
+        assertNotEquals(TellmeRingtone.DEFAULT_MESSAGE, TellmeRingtone.DEFAULT_CALL)
+    }
+
+    @Test
+    fun `appLock secret hashing and verification work for PIN and password`() {
+        val salt = TellmeCrypto.generateSaltHex()
+        val pinHash = TellmeCrypto.hashAppLockSecret(salt, "482910")
+        assertTrue(TellmeCrypto.verifyAppLockSecret(salt, "482910", pinHash))
+        assertFalse(TellmeCrypto.verifyAppLockSecret(salt, "000000", pinHash))
+
+        val passHash = TellmeCrypto.hashAppLockSecret(salt, "Tellme#2026")
+        assertTrue(TellmeCrypto.verifyAppLockSecret(salt, "Tellme#2026", passHash))
+        assertFalse(TellmeCrypto.verifyAppLockSecret(salt, "tellme#2026", passHash))
+    }
+
+    @Test
+    fun `backupScope encrypts and isolates backup data per user`() {
+        val scopeUser1 = TellmeCrypto.backupScope("uid_user_1")
+        val scopeUser2 = TellmeCrypto.backupScope("uid_user_2")
+        val jsonPayload = """{"uid":"uid_user_1","publicChat":{"k1":"msg"}}"""
+
+        val enc = TellmeCrypto.encryptText(jsonPayload, scopeUser1)
+        assertTrue(TellmeCrypto.isEncrypted(enc))
+        assertEquals(jsonPayload, TellmeCrypto.decryptText(enc, scopeUser1))
+        assertNotEquals(jsonPayload, TellmeCrypto.decryptText(enc, scopeUser2))
     }
 }
