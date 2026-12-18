@@ -6,15 +6,14 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
-import com.example.data.TellmeRepository
-import com.google.firebase.database.FirebaseDatabase
+import com.example.data.db
 
 class TellmeApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         if (TellmeFirebaseBootstrap.ensureInitialized(this)) {
             runCatching {
-                FirebaseDatabase.getInstance(TellmeRepository.BASE_URL).setPersistenceEnabled(true)
+                db.setPersistenceEnabled(true)
             }
         }
     }

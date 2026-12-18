@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AppLockConfig
@@ -24,6 +25,7 @@ import com.example.data.MessageDeliveryState
 import com.example.data.PinGenerator
 import com.example.data.PrivateMessage
 import com.example.data.TellmeCrypto
+import com.example.data.TellmeDatabase
 import com.example.data.TellmeGroup
 import com.example.data.TellmeOfflineCache
 import com.example.data.TellmePreferences
@@ -36,6 +38,7 @@ import com.example.data.VoipCallType
 import com.example.notifications.TellmeNotificationHelper
 import com.example.notifications.TellmeSoundPlayer
 import com.example.voip.TellmeVoipEngine
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -2623,6 +2626,18 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     private fun startCall(friend: TellmeUser, callType: VoipCallType) {
+        val authUid = runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull()
+        val authCheckLog = "AUTH CHECK uid=$authUid dbUrl=${TellmeDatabase.DATABASE_URL}"
+        Log.d("TellmeCall", authCheckLog)
+        println(authCheckLog)
+        if (authUid.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    toastFeedback = "Sesi login belum aktif (uid=null). Silakan login terlebih dahulu."
+                )
+            }
+            return
+        }
         val user = _uiState.value.currentUser ?: return
         if (_uiState.value.activeCall != null) return
         viewModelScope.launch {

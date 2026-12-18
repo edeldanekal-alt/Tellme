@@ -8,6 +8,7 @@ import com.example.data.MediaAttachmentHelper
 import com.example.data.MessageDeliveryState
 import com.example.data.PinGenerator
 import com.example.data.TellmeCrypto
+import com.example.data.TellmeDatabase
 import com.example.data.TellmeRepository
 import com.example.data.TellmeRingtone
 import com.example.data.TellmeUser
@@ -335,5 +336,15 @@ class TellmeParserTest {
         val user = TellmeUser(uid = "u1", username = "Budi", statusText = "Lagi santai ☕", statusUpdatedAt = 123456L)
         assertEquals("Lagi santai ☕", user.statusText)
         assertEquals(123456L, user.statusUpdatedAt)
+    }
+
+    @Test
+    fun `tellmeDatabase points exclusively to asia-southeast1 RTDB URL`() {
+        assertEquals(
+            "https://tellme-a51e3-default-rtdb.asia-southeast1.firebasedatabase.app",
+            TellmeDatabase.DATABASE_URL
+        )
+        assertEquals(TellmeDatabase.DATABASE_URL, TellmeRepository.BASE_URL)
+        assertFalse(TellmeDatabase.DATABASE_URL.contains("firebaseio.com"))
     }
 }
