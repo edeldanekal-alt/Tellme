@@ -5,7 +5,9 @@ enum class AttachmentType {
     VOICE,
     IMAGE,
     VIDEO,
-    OFFICE;
+    OFFICE,
+    AUDIO,
+    FILE;
 
     companion object {
         fun fromWire(value: String?): AttachmentType {

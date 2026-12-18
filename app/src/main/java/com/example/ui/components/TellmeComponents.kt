@@ -48,9 +48,11 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Forward
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Crop
@@ -59,17 +61,23 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SentimentSatisfiedAlt
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
@@ -276,6 +284,10 @@ fun WhatsAppBubbleItem(
         MessageDeliveryState.DELIVERED_DOUBLE_GRAY
     },
     canDeleteForEveryone: Boolean = isMine,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null,
+    onEnterSelectionMode: (() -> Unit)? = null,
     onSaveAttachment: ((String, ChatAttachment) -> Unit)? = null,
     onForwardMessage: ((ForwardPayload) -> Unit)? = null,
     onDeleteForMe: ((String) -> Unit)? = null,
@@ -309,46 +321,85 @@ fun WhatsAppBubbleItem(
     }
 
     val canDeleteAny = onDeleteForMe != null || (canDeleteForEveryone && onDeleteForEveryone != null)
+    val canSelectMessage = !isPending && onEnterSelectionMode != null
     val canCopyText = text.isNotBlank()
-    val hasActions = canCopyText || (
+    val hasActions = !isSelectionMode && (canCopyText || canSelectMessage || (
         !isPending && (
             (attachment != null && onSaveAttachment != null) ||
                 onForwardMessage != null ||
                 canDeleteAny ||
                 (!isMine && onBlockSender != null && sender.isNotBlank() && sender != "Anonim")
             )
-        )
+        ))
 
-    Box(
-        modifier = Modifier.fillMaxWidth(),
-        contentAlignment = if (isMine) Alignment.CenterEnd else Alignment.CenterStart
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (isSelected) {
+                    Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(TellmeSendGreen.copy(alpha = 0.16f))
+                } else {
+                    Modifier
+                }
+            )
+            .then(
+                if (isSelectionMode && onToggleSelect != null) {
+                    Modifier.clickable(onClick = onToggleSelect)
+                } else {
+                    Modifier
+                }
+            )
+            .padding(vertical = if (isSelectionMode) 2.dp else 0.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start
     ) {
-        Box {
+        if (isSelectionMode && !isMine) {
+            Icon(
+                imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                contentDescription = if (isSelected) "Terpilih" else "Pilih pesan",
+                tint = if (isSelected) TellmeSendGreen else TellmeThemeColors.textSecondary,
+                modifier = Modifier
+                    .padding(end = 8.dp)
+                    .size(22.dp)
+                    .testTag("msg_select_indicator_$messageId")
+            )
+        }
+        Box(modifier = Modifier.weight(1f, fill = false)) {
             Surface(
                 shape = bubbleShape,
                 color = Color.Transparent,
                 shadowElevation = 2.dp,
                 modifier = Modifier
                     .padding(
-                        start = if (isMine) 52.dp else 0.dp,
-                        end = if (isMine) 0.dp else 52.dp
+                        start = if (isMine && !isSelectionMode) 52.dp else 0.dp,
+                        end = if (!isMine && !isSelectionMode) 52.dp else 0.dp
                     )
-                    .widthIn(min = 96.dp, max = 316.dp)
+                    .widthIn(min = 96.dp, max = 304.dp)
                     .clip(bubbleShape)
                     .then(
                         if (isMine) {
                             Modifier
                                 .background(TellmeThemeColors.mineBubbleBrush, bubbleShape)
-                                .border(1.dp, TellmeThemeColors.borderGreen, bubbleShape)
+                                .border(1.dp, if (isSelected) TellmeSendGreen else TellmeThemeColors.borderGreen, bubbleShape)
                         } else {
                             Modifier
                                 .background(TellmeThemeColors.incomingBubble, bubbleShape)
-                                .border(1.dp, TellmeThemeColors.glassHighlight, bubbleShape)
+                                .border(1.dp, if (isSelected) TellmeSendGreen else TellmeThemeColors.glassHighlight, bubbleShape)
                         }
                     )
                     .combinedClickable(
-                        onClick = {},
-                        onLongClick = { if (hasActions) showActionMenu = true }
+                        onClick = {
+                            if (isSelectionMode) onToggleSelect?.invoke()
+                        },
+                        onLongClick = {
+                            if (isSelectionMode) {
+                                onToggleSelect?.invoke()
+                            } else if (hasActions) {
+                                showActionMenu = true
+                            }
+                        }
                     )
             ) {
                 Column(
@@ -430,6 +481,24 @@ fun WhatsAppBubbleItem(
                                 Spacer(modifier = Modifier.height(6.dp))
                             }
 
+                            AttachmentType.AUDIO -> {
+                                VoiceNoteBubblePlayer(
+                                    messageId = messageId,
+                                    attachment = attachment,
+                                    label = attachment.fileName.ifBlank { "Audio" },
+                                    accentColor = Color(0xFF0EA5E9),
+                                    isMusic = true,
+                                    onOpenExternal = {
+                                        MediaAttachmentHelper.openAttachmentWithViewer(
+                                            context,
+                                            messageId,
+                                            attachment
+                                        )
+                                    }
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                            }
+
                             AttachmentType.OFFICE -> {
                                 val ext = attachment.fileName.substringAfterLast('.', "").uppercase()
                                 val badgeColor = when (ext) {
@@ -443,7 +512,34 @@ fun WhatsAppBubbleItem(
                                     icon = Icons.Rounded.Description,
                                     badgeText = ext.ifBlank { "DOC" },
                                     badgeColor = badgeColor,
-                                    fileName = attachment.fileName.ifBlank { "Dokumen Office" },
+                                    fileName = attachment.fileName.ifBlank { "Dokumen" },
+                                    sizeBytes = attachment.sizeBytes,
+                                    onClick = {
+                                        MediaAttachmentHelper.openAttachmentWithViewer(
+                                            context,
+                                            messageId,
+                                            attachment
+                                        )
+                                    }
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                            }
+
+                            AttachmentType.FILE -> {
+                                val ext = attachment.fileName.substringAfterLast('.', "").uppercase()
+                                val (fileIcon, badgeColor) = when (ext) {
+                                    "APK" -> Icons.Rounded.Android to Color(0xFF16A34A)
+                                    "ZIP", "RAR", "7Z", "TAR", "GZ" -> Icons.Rounded.FolderZip to Color(0xFFD97706)
+                                    "EXE", "MSI" -> Icons.Rounded.Terminal to Color(0xFF475569)
+                                    "PDF" -> Icons.Rounded.Description to Color(0xFFDC2626)
+                                    "MP3", "WAV", "OGG", "M4A", "FLAC", "AAC" -> Icons.Rounded.MusicNote to Color(0xFF0EA5E9)
+                                    else -> Icons.Rounded.InsertDriveFile to TellmeTealGreen
+                                }
+                                AttachmentFileCard(
+                                    icon = fileIcon,
+                                    badgeText = ext.ifBlank { "FILE" },
+                                    badgeColor = badgeColor,
+                                    fileName = attachment.fileName.ifBlank { "File" },
                                     sizeBytes = attachment.sizeBytes,
                                     onClick = {
                                         MediaAttachmentHelper.openAttachmentWithViewer(
@@ -467,7 +563,11 @@ fun WhatsAppBubbleItem(
                         ) && !(
                         attachment?.type == AttachmentType.VIDEO && text == "🎬 Video"
                         ) && !(
+                        attachment?.type == AttachmentType.AUDIO && text.startsWith("🎵 ")
+                        ) && !(
                         attachment?.type == AttachmentType.OFFICE && text.startsWith("📄 ")
+                        ) && !(
+                        attachment?.type == AttachmentType.FILE && text.startsWith("📎 ")
                         )
 
                     if (showTextLine) {
@@ -622,6 +722,22 @@ fun WhatsAppBubbleItem(
                         }
                     )
                 }
+                if (canSelectMessage) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(id = R.string.select_messages_action)) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = TellmeSendGreen
+                            )
+                        },
+                        onClick = {
+                            showActionMenu = false
+                            onEnterSelectionMode?.invoke()
+                        }
+                    )
+                }
                 if (canDeleteAny) {
                     DropdownMenuItem(
                         text = {
@@ -644,6 +760,17 @@ fun WhatsAppBubbleItem(
                     )
                 }
             }
+        }
+        if (isSelectionMode && isMine) {
+            Icon(
+                imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                contentDescription = if (isSelected) "Terpilih" else "Pilih pesan",
+                tint = if (isSelected) TellmeSendGreen else TellmeThemeColors.textSecondary,
+                modifier = Modifier
+                    .padding(start = 8.dp)
+                    .size(22.dp)
+                    .testTag("msg_select_indicator_$messageId")
+            )
         }
     }
 
@@ -1808,11 +1935,16 @@ fun TypingIndicatorBubble(
 @Composable
 private fun VoiceNoteBubblePlayer(
     messageId: String,
-    attachment: ChatAttachment
+    attachment: ChatAttachment,
+    label: String = "Voice Note",
+    accentColor: Color = TellmeSendGreen,
+    isMusic: Boolean = false,
+    onOpenExternal: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     var isPlaying by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
+    var totalDurationMs by remember { mutableStateOf(attachment.durationSec * 1000) }
     val playerHolder = remember { mutableStateOf<MediaPlayer?>(null) }
 
     DisposableEffect(messageId) {
@@ -1829,15 +1961,22 @@ private fun VoiceNoteBubblePlayer(
         while (isPlaying) {
             val mp = playerHolder.value
             if (mp != null && mp.isPlaying && mp.duration > 0) {
+                totalDurationMs = mp.duration
                 progress = (mp.currentPosition.toFloat() / mp.duration.toFloat()).coerceIn(0f, 1f)
             }
             delay(150L)
         }
     }
 
-    val durationText = remember(attachment.durationSec) {
-        val total = attachment.durationSec.coerceAtLeast(1)
-        String.format("%d:%02d", total / 60, total % 60)
+    val durationText = remember(totalDurationMs, attachment.sizeBytes, isMusic) {
+        val totalSec = (totalDurationMs / 1000).coerceAtLeast(0)
+        if (totalSec > 0) {
+            String.format("%d:%02d", totalSec / 60, totalSec % 60)
+        } else if (isMusic) {
+            MediaAttachmentHelper.formatFileSize(attachment.sizeBytes).ifBlank { "Audio" }
+        } else {
+            "0:01"
+        }
     }
 
     Row(
@@ -1848,7 +1987,7 @@ private fun VoiceNoteBubblePlayer(
     ) {
         Surface(
             shape = CircleShape,
-            color = TellmeSendGreen,
+            color = accentColor,
             modifier = Modifier
                 .minimumInteractiveComponentSize()
                 .size(40.dp)
@@ -1875,6 +2014,7 @@ private fun VoiceNoteBubblePlayer(
                                     val mp = MediaPlayer().apply {
                                         setDataSource(file.absolutePath)
                                         prepare()
+                                        totalDurationMs = duration
                                         setOnCompletionListener {
                                             isPlaying = false
                                             progress = 0f
@@ -1884,6 +2024,8 @@ private fun VoiceNoteBubblePlayer(
                                     playerHolder.value = mp
                                     isPlaying = true
                                 }
+                            } else {
+                                onOpenExternal?.invoke()
                             }
                         }
                     }
@@ -1891,8 +2033,11 @@ private fun VoiceNoteBubblePlayer(
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (isPlaying) "Jeda" else "Putar Voice Note",
+                    imageVector = when {
+                        isPlaying -> Icons.Rounded.Pause
+                        else -> Icons.Rounded.PlayArrow
+                    },
+                    contentDescription = if (isPlaying) "Jeda" else "Putar",
                     tint = Color.White,
                     modifier = Modifier.size(22.dp)
                 )
@@ -1902,10 +2047,32 @@ private fun VoiceNoteBubblePlayer(
         Spacer(modifier = Modifier.width(10.dp))
 
         Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isMusic) {
+                    Icon(
+                        imageVector = Icons.Rounded.MusicNote,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = if (isMusic) FontWeight.Bold else FontWeight.Normal
+                    ),
+                    color = if (isMusic) TellmeThemeColors.textPrimary else TellmeThemeColors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(modifier = Modifier.height(5.dp))
             LinearProgressIndicator(
                 progress = { progress },
-                color = TellmeThemeColors.accentDarkOrMint,
-                trackColor = TellmeThemeColors.accentDarkOrMint.copy(alpha = 0.2f),
+                color = if (isMusic) accentColor else TellmeThemeColors.accentDarkOrMint,
+                trackColor = accentColor.copy(alpha = 0.2f),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(4.dp)
@@ -1914,17 +2081,36 @@ private fun VoiceNoteBubblePlayer(
             Spacer(modifier = Modifier.height(4.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                val subText = if (isMusic) {
+                    attachment.fileName.substringAfterLast('.', "AUDIO").uppercase()
+                } else {
+                    "Voice Note"
+                }
                 Text(
-                    text = "Voice Note",
+                    text = subText,
                     style = MaterialTheme.typography.labelSmall,
                     color = TellmeThemeColors.textSecondary
                 )
                 Text(
                     text = durationText,
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = TellmeThemeColors.accentDarkOrMint
+                    color = if (isMusic) accentColor else TellmeThemeColors.accentDarkOrMint
+                )
+            }
+        }
+
+        if (onOpenExternal != null) {
+            IconButton(
+                onClick = onOpenExternal
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.OpenInNew,
+                    contentDescription = "Buka dengan aplikasi lain",
+                    tint = TellmeThemeColors.textSecondary,
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }
@@ -2290,7 +2476,9 @@ fun AttachmentPickerSheet(
     onDismiss: () -> Unit,
     onPickImage: () -> Unit,
     onPickVideo: () -> Unit,
-    onPickOfficeDocument: () -> Unit
+    onPickAudio: () -> Unit = {},
+    onPickOfficeDocument: () -> Unit,
+    onPickAnyFile: () -> Unit = {}
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -2299,7 +2487,7 @@ fun AttachmentPickerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 12.dp)
+                .padding(horizontal = 20.dp, vertical = 12.dp)
                 .navigationBarsPadding(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -2308,7 +2496,14 @@ fun AttachmentPickerSheet(
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                 color = TellmeThemeColors.accentDarkOrMint
             )
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Maks. 3 MB • Foto, Video, Musik (MP3/WAV/OGG/MP4), PDF, APK, ZIP, RAR, EXE",
+                style = MaterialTheme.typography.labelSmall,
+                color = TellmeThemeColors.textSecondary,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(18.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly
@@ -2334,6 +2529,22 @@ fun AttachmentPickerSheet(
                     }
                 )
                 AttachOptionTile(
+                    icon = Icons.Rounded.MusicNote,
+                    label = stringResource(id = R.string.attach_audio),
+                    color = Color(0xFFEC4899),
+                    testTag = "attach_option_audio",
+                    onClick = {
+                        onDismiss()
+                        onPickAudio()
+                    }
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                AttachOptionTile(
                     icon = Icons.Rounded.Description,
                     label = stringResource(id = R.string.attach_office),
                     color = TellmeSendGreen,
@@ -2341,6 +2552,16 @@ fun AttachmentPickerSheet(
                     onClick = {
                         onDismiss()
                         onPickOfficeDocument()
+                    }
+                )
+                AttachOptionTile(
+                    icon = Icons.Rounded.FolderZip,
+                    label = stringResource(id = R.string.attach_any_file),
+                    color = Color(0xFFD97706),
+                    testTag = "attach_option_any_file",
+                    onClick = {
+                        onDismiss()
+                        onPickAnyFile()
                     }
                 )
             }
@@ -2360,7 +2581,7 @@ private fun AttachOptionTile(
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .widthIn(min = 82.dp)
+            .widthIn(min = 96.dp, max = 128.dp)
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick)
             .padding(8.dp)
@@ -2370,14 +2591,14 @@ private fun AttachOptionTile(
             shape = CircleShape,
             color = color,
             shadowElevation = 4.dp,
-            modifier = Modifier.size(56.dp)
+            modifier = Modifier.size(54.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = icon,
                     contentDescription = label,
                     tint = Color.White,
-                    modifier = Modifier.size(26.dp)
+                    modifier = Modifier.size(25.dp)
                 )
             }
         }
@@ -2385,7 +2606,9 @@ private fun AttachOptionTile(
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-            color = TellmeThemeColors.textPrimary
+            color = TellmeThemeColors.textPrimary,
+            textAlign = TextAlign.Center,
+            maxLines = 2
         )
     }
 }

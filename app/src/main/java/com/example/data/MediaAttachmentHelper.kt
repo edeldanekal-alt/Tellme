@@ -16,7 +16,7 @@ import java.io.FileOutputStream
 import kotlin.math.max
 
 object MediaAttachmentHelper {
-    private const val MAX_ATTACHMENT_BYTES = 2_500_000L // ~2.5 MB raw limit for RTDB safety
+    private const val MAX_ATTACHMENT_BYTES = 3_000_000L // ~3 MB raw limit for RTDB safety
 
     fun toCoilImageModel(photoOrDataUri: String?): Any? {
         if (photoOrDataUri.isNullOrBlank()) return null
@@ -179,10 +179,18 @@ object MediaAttachmentHelper {
             val resolver = context.contentResolver
             val name = queryDisplayName(context, uri) ?: when (type) {
                 AttachmentType.VIDEO -> "video_${System.currentTimeMillis()}.mp4"
-                AttachmentType.OFFICE -> "dokumen_${System.currentTimeMillis()}.docx"
+                AttachmentType.AUDIO -> "audio_${System.currentTimeMillis()}.mp3"
+                AttachmentType.OFFICE -> "dokumen_${System.currentTimeMillis()}.pdf"
+                AttachmentType.FILE -> "file_${System.currentTimeMillis()}"
                 else -> "file_${System.currentTimeMillis()}"
             }
-            val mime = resolver.getType(uri) ?: guessMimeType(name, type)
+            val effectiveType = if (type == AttachmentType.FILE || type == AttachmentType.OFFICE) {
+                resolveAttachmentTypeByFileName(name, resolver.getType(uri), fallback = type)
+            } else {
+                type
+            }
+            val mime = resolver.getType(uri)?.takeIf { it.isNotBlank() && it != "*/*" }
+                ?: guessMimeType(name, effectiveType)
             val bytes = resolver.openInputStream(uri)?.use { input ->
                 val buffer = ByteArrayOutputStream()
                 val chunk = ByteArray(16 * 1024)
@@ -193,7 +201,7 @@ object MediaAttachmentHelper {
                     total += read
                     if (total > MAX_ATTACHMENT_BYTES) {
                         return@withContext Result.failure(
-                            IllegalArgumentException("Ukuran file maksimal 2.5 MB")
+                            IllegalArgumentException("Ukuran file maksimal 3 MB")
                         )
                     }
                     buffer.write(chunk, 0, read)
@@ -204,7 +212,7 @@ object MediaAttachmentHelper {
             val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
             Result.success(
                 ChatAttachment(
-                    type = type,
+                    type = effectiveType,
                     fileName = name,
                     mimeType = mime,
                     dataBase64 = b64,
@@ -306,7 +314,9 @@ object MediaAttachmentHelper {
                         AttachmentType.IMAGE -> "tellme_${System.currentTimeMillis()}.jpg"
                         AttachmentType.VIDEO -> "tellme_${System.currentTimeMillis()}.mp4"
                         AttachmentType.VOICE -> "tellme_voice_${System.currentTimeMillis()}.m4a"
+                        AttachmentType.AUDIO -> "tellme_audio_${System.currentTimeMillis()}.mp3"
                         AttachmentType.OFFICE -> "tellme_doc_${System.currentTimeMillis()}.pdf"
+                        AttachmentType.FILE -> "tellme_file_${System.currentTimeMillis()}"
                         AttachmentType.NONE -> "tellme_file_${System.currentTimeMillis()}"
                     }
                 }
@@ -321,7 +331,7 @@ object MediaAttachmentHelper {
                     AttachmentType.VIDEO ->
                         android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI to
                             (android.os.Environment.DIRECTORY_MOVIES + "/Tellme")
-                    AttachmentType.VOICE ->
+                    AttachmentType.VOICE, AttachmentType.AUDIO ->
                         android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to
                             (android.os.Environment.DIRECTORY_MUSIC + "/Tellme")
                     else ->
@@ -350,7 +360,7 @@ object MediaAttachmentHelper {
                 val subDir = when (attachment.type) {
                     AttachmentType.IMAGE -> android.os.Environment.DIRECTORY_PICTURES
                     AttachmentType.VIDEO -> android.os.Environment.DIRECTORY_MOVIES
-                    AttachmentType.VOICE -> android.os.Environment.DIRECTORY_MUSIC
+                    AttachmentType.VOICE, AttachmentType.AUDIO -> android.os.Environment.DIRECTORY_MUSIC
                     else -> android.os.Environment.DIRECTORY_DOWNLOADS
                 }
                 val baseDir = context.getExternalFilesDir(subDir) ?: context.filesDir
@@ -499,7 +509,25 @@ object MediaAttachmentHelper {
         }
     }
 
-    private fun guessMimeType(fileName: String, type: AttachmentType): String {
+    fun resolveAttachmentTypeByFileName(
+        fileName: String,
+        mimeType: String? = null,
+        fallback: AttachmentType = AttachmentType.FILE
+    ): AttachmentType {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val mime = mimeType.orEmpty().lowercase()
+        return when {
+            ext in setOf("mp3", "wav", "ogg", "m4a", "aac", "flac", "wma", "opus", "amr", "mid", "midi") ->
+                AttachmentType.AUDIO
+            mime.startsWith("audio/") -> AttachmentType.AUDIO
+            ext in setOf("doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf") -> AttachmentType.OFFICE
+            ext in setOf("apk", "zip", "rar", "7z", "tar", "gz", "exe", "msi") -> AttachmentType.FILE
+            ext == "mp4" && fallback == AttachmentType.AUDIO -> AttachmentType.AUDIO
+            else -> fallback
+        }
+    }
+
+    fun guessMimeType(fileName: String, type: AttachmentType): String {
         val lower = fileName.lowercase()
         return when {
             lower.endsWith(".doc") -> "application/msword"
@@ -512,7 +540,22 @@ object MediaAttachmentHelper {
             lower.endsWith(".pptx") ->
                 "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             lower.endsWith(".pdf") -> "application/pdf"
+            lower.endsWith(".mp3") -> "audio/mpeg"
+            lower.endsWith(".wav") -> "audio/wav"
+            lower.endsWith(".ogg") -> "audio/ogg"
+            lower.endsWith(".opus") -> "audio/opus"
+            lower.endsWith(".flac") -> "audio/flac"
+            lower.endsWith(".aac") -> "audio/aac"
+            lower.endsWith(".m4a") -> "audio/mp4"
+            lower.endsWith(".wma") -> "audio/x-ms-wma"
+            lower.endsWith(".mp4") -> if (type == AttachmentType.AUDIO) "audio/mp4" else "video/mp4"
+            lower.endsWith(".apk") -> "application/vnd.android.package-archive"
+            lower.endsWith(".zip") -> "application/zip"
+            lower.endsWith(".rar") -> "application/vnd.rar"
+            lower.endsWith(".7z") -> "application/x-7z-compressed"
+            lower.endsWith(".exe") -> "application/octet-stream"
             type == AttachmentType.VIDEO -> "video/mp4"
+            type == AttachmentType.AUDIO -> "audio/mpeg"
             type == AttachmentType.IMAGE -> "image/jpeg"
             type == AttachmentType.VOICE -> "audio/mp4"
             else -> "application/octet-stream"

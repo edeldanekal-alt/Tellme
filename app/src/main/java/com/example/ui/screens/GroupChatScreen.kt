@@ -37,10 +37,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ExitToApp
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -110,6 +113,14 @@ private val GROUP_OFFICE_MIME_TYPES = arrayOf(
     "application/pdf"
 )
 
+private val GROUP_AUDIO_MIME_TYPES = arrayOf(
+    "audio/*",
+    "application/ogg",
+    "video/mp4"
+)
+
+private val GROUP_ANY_FILE_MIME_TYPES = arrayOf("*/*")
+
 @Composable
 fun GroupChatScreen(
     myUser: TellmeUser,
@@ -134,6 +145,8 @@ fun GroupChatScreen(
     onForwardMessage: (ForwardPayload) -> Unit,
     onDeleteForMe: (String) -> Unit,
     onDeleteForEveryone: (String) -> Unit,
+    onDeleteMultipleForMe: (Set<String>) -> Unit = {},
+    onDeleteMultipleForEveryone: (Set<String>) -> Unit = {},
     onInviteFriendsToGroup: (TellmeGroup, List<String>) -> Unit,
     onLeaveGroup: (TellmeGroup) -> Unit,
     onDismissError: () -> Unit,
@@ -156,7 +169,22 @@ fun GroupChatScreen(
     var showGroupInfoDialog by remember { mutableStateOf(false) }
     var showInviteDialog by remember { mutableStateOf(false) }
     var showLeaveConfirm by remember { mutableStateOf(false) }
+    var isSelectionMode by remember { mutableStateOf(false) }
+    var selectedMessageIds by remember { mutableStateOf(setOf<String>()) }
+    var showMultiDeleteDialog by remember { mutableStateOf(false) }
     val recorder = remember { VoiceNoteRecorderState(context) }
+
+    val selectableIds = remember(visibleMessages) {
+        visibleMessages.filterNot { it.isPending }.map { it.id }.toSet()
+    }
+    LaunchedEffect(selectableIds) {
+        if (isSelectionMode) {
+            selectedMessageIds = selectedMessageIds.intersect(selectableIds)
+            if (selectedMessageIds.isEmpty() && selectableIds.isEmpty()) {
+                isSelectionMode = false
+            }
+        }
+    }
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -166,9 +194,17 @@ fun GroupChatScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri -> if (uri != null) onSendMediaAttachment(uri, AttachmentType.VIDEO) }
 
+    val audioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) onSendMediaAttachment(uri, AttachmentType.AUDIO) }
+
     val officeDocPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri -> if (uri != null) onSendMediaAttachment(uri, AttachmentType.OFFICE) }
+
+    val anyFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) onSendMediaAttachment(uri, AttachmentType.FILE) }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -191,10 +227,13 @@ fun GroupChatScreen(
     }
 
     BackHandler {
-        if (isEmojiOpen) {
-            isEmojiOpen = false
-        } else {
-            onBackClick()
+        when {
+            isSelectionMode -> {
+                isSelectionMode = false
+                selectedMessageIds = emptySet()
+            }
+            isEmojiOpen -> isEmojiOpen = false
+            else -> onBackClick()
         }
     }
 
@@ -224,6 +263,63 @@ fun GroupChatScreen(
                 .background(TellmeThemeColors.headerBrush)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
+                if (isSelectionMode) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(start = 4.dp, end = 6.dp, top = 6.dp, bottom = 8.dp)
+                            .testTag("group_chat_selection_bar"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = {
+                                isSelectionMode = false
+                                selectedMessageIds = emptySet()
+                            },
+                            modifier = Modifier.testTag("group_chat_cancel_select")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Batal pilih",
+                                tint = Color.White
+                            )
+                        }
+                        Text(
+                            text = stringResource(id = R.string.selected_count_format, selectedMessageIds.size),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                selectedMessageIds = if (selectedMessageIds.size == selectableIds.size) {
+                                    emptySet()
+                                } else {
+                                    selectableIds
+                                }
+                            },
+                            modifier = Modifier.testTag("group_chat_select_all")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SelectAll,
+                                contentDescription = stringResource(id = R.string.select_all_action),
+                                tint = Color.White
+                            )
+                        }
+                        IconButton(
+                            enabled = selectedMessageIds.isNotEmpty(),
+                            onClick = { showMultiDeleteDialog = true },
+                            modifier = Modifier.testTag("group_chat_delete_selected")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Delete,
+                                contentDescription = stringResource(id = R.string.action_delete),
+                                tint = if (selectedMessageIds.isNotEmpty()) Color.White else Color.White.copy(alpha = 0.4f)
+                            )
+                        }
+                    }
+                } else {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -319,6 +415,7 @@ fun GroupChatScreen(
                             tint = Color.White
                         )
                     }
+                }
                 }
                 Box(
                     modifier = Modifier
@@ -431,6 +528,26 @@ fun GroupChatScreen(
                                     attachment = msg.attachment,
                                     deliveryState = msg.deliveryState,
                                     canDeleteForEveryone = isMine,
+                                    isSelectionMode = isSelectionMode,
+                                    isSelected = msg.id in selectedMessageIds,
+                                    onToggleSelect = {
+                                        if (!msg.isPending) {
+                                            selectedMessageIds = if (msg.id in selectedMessageIds) {
+                                                selectedMessageIds - msg.id
+                                            } else {
+                                                selectedMessageIds + msg.id
+                                            }
+                                            if (selectedMessageIds.isEmpty()) {
+                                                isSelectionMode = false
+                                            }
+                                        }
+                                    },
+                                    onEnterSelectionMode = {
+                                        if (!msg.isPending) {
+                                            isSelectionMode = true
+                                            selectedMessageIds = setOf(msg.id)
+                                        }
+                                    },
                                     onSaveAttachment = onSaveAttachment,
                                     onForwardMessage = onForwardMessage,
                                     onDeleteForMe = onDeleteForMe,
@@ -534,8 +651,101 @@ fun GroupChatScreen(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
                 )
             },
+            onPickAudio = {
+                audioPicker.launch(GROUP_AUDIO_MIME_TYPES)
+            },
             onPickOfficeDocument = {
                 officeDocPicker.launch(GROUP_OFFICE_MIME_TYPES)
+            },
+            onPickAnyFile = {
+                anyFilePicker.launch(GROUP_ANY_FILE_MIME_TYPES)
+            }
+        )
+    }
+
+    if (showMultiDeleteDialog && selectedMessageIds.isNotEmpty()) {
+        val selectedMineCount = visibleMessages.count { msg ->
+            msg.id in selectedMessageIds && (
+                msg.senderUid == myUser.uid ||
+                    (msg.senderUid.isBlank() && msg.senderName.equals(myUser.username, ignoreCase = true))
+                )
+        }
+        val totalSelected = selectedMessageIds.size
+        AlertDialog(
+            onDismissRequest = { showMultiDeleteDialog = false },
+            title = {
+                Text(
+                    text = stringResource(id = R.string.delete_multiple_title, totalSelected),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (selectedMineCount in 1 until totalSelected) {
+                            "Anda memilih $selectedMineCount pesan Anda dan ${totalSelected - selectedMineCount} pesan anggota lain."
+                        } else {
+                            "Pilih cara menghapus $totalSelected pesan terpilih:"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TellmeThemeColors.textSecondary
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val ids = selectedMessageIds
+                            showMultiDeleteDialog = false
+                            isSelectionMode = false
+                            selectedMessageIds = emptySet()
+                            onDeleteMultipleForMe(ids)
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("group_multi_delete_for_me_button")
+                    ) {
+                        Text(
+                            text = "${stringResource(id = R.string.delete_for_me)} ($totalSelected)",
+                            fontWeight = FontWeight.SemiBold,
+                            color = TellmeThemeColors.textPrimary
+                        )
+                    }
+                    if (selectedMineCount > 0) {
+                        Button(
+                            onClick = {
+                                val ids = selectedMessageIds
+                                showMultiDeleteDialog = false
+                                isSelectionMode = false
+                                selectedMessageIds = emptySet()
+                                onDeleteMultipleForEveryone(ids)
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = TellmeErrorRed,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("group_multi_delete_for_everyone_button")
+                        ) {
+                            Text(
+                                text = if (selectedMineCount == totalSelected) {
+                                    "${stringResource(id = R.string.delete_for_everyone)} ($selectedMineCount)"
+                                } else {
+                                    "Hapus $selectedMineCount untuk semua"
+                                },
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showMultiDeleteDialog = false }) {
+                    Text(stringResource(id = R.string.confirm_cancel))
+                }
             }
         )
     }

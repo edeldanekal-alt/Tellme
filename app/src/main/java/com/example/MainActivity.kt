@@ -562,6 +562,8 @@ class MainActivity : ComponentActivity() {
                                         onForwardMessage = viewModel::openForwardPicker,
                                         onDeleteForMe = viewModel::deleteMessageForMe,
                                         onDeleteForEveryone = viewModel::deletePrivateMessageForEveryone,
+                                        onDeleteMultipleForMe = viewModel::deleteMultipleMessagesForMe,
+                                        onDeleteMultipleForEveryone = viewModel::deleteMultiplePrivateMessagesForEveryone,
                                         onInspectFriendProfile = viewModel::inspectFriendProfile,
                                         onStartVoiceCall = viewModel::startVoiceCall,
                                         onStartVideoCall = viewModel::startVideoCall,
@@ -598,6 +600,8 @@ class MainActivity : ComponentActivity() {
                                         onForwardMessage = viewModel::openForwardPicker,
                                         onDeleteForMe = viewModel::deleteMessageForMe,
                                         onDeleteForEveryone = viewModel::deleteGroupMessageForEveryone,
+                                        onDeleteMultipleForMe = viewModel::deleteMultipleMessagesForMe,
+                                        onDeleteMultipleForEveryone = viewModel::deleteMultipleGroupMessagesForEveryone,
                                         onInviteFriendsToGroup = viewModel::inviteFriendsToGroup,
                                         onLeaveGroup = viewModel::leaveGroup,
                                         onDismissError = viewModel::clearGroupChatError
@@ -625,7 +629,8 @@ class MainActivity : ComponentActivity() {
                                 onDeclineGroupInvite = viewModel::declineGroupInvite,
                                 onStartVoiceCallFromLog = viewModel::startVoiceCall,
                                 onStartVideoCallFromLog = viewModel::startVideoCall,
-                                onDeleteCallLog = viewModel::deleteCallLog
+                                onDeleteCallLog = viewModel::deleteCallLog,
+                                onDeleteRecentChats = viewModel::deleteRecentChats
                             )
                         }
 

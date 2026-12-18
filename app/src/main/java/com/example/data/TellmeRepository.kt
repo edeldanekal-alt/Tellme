@@ -919,6 +919,23 @@ class TellmeRepository(
             }
         }
 
+    suspend fun hideMessagesForUser(myUid: String, messageIds: Collection<String>): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                val clean = messageIds.filter { it.isNotBlank() && !it.startsWith("pending_") }.distinct()
+                if (myUid.isBlank() || clean.isEmpty()) {
+                    return@withContext Result.success(Unit)
+                }
+                val updates = HashMap<String, Any>(clean.size)
+                clean.forEach { id -> updates[id] = true }
+                requireDatabase().getReference("users").child(myUid).child("deleted_msgs")
+                    .updateChildren(updates).awaitResult()
+                Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
     suspend fun fetchHiddenMessageIds(myUid: String): Result<Set<String>> =
         withContext(Dispatchers.IO) {
             try {
@@ -1871,7 +1888,9 @@ class TellmeRepository(
             AttachmentType.VOICE -> "🎤 Voice Note (${attachment.durationSec}d)"
             AttachmentType.IMAGE -> "📷 Gambar"
             AttachmentType.VIDEO -> "🎬 Video"
+            AttachmentType.AUDIO -> "🎵 ${attachment.fileName.ifBlank { "Audio" }}"
             AttachmentType.OFFICE -> "📄 ${attachment.fileName}"
+            AttachmentType.FILE -> "📎 ${attachment.fileName.ifBlank { "File" }}"
             AttachmentType.NONE -> ""
         }
     }

@@ -126,6 +126,9 @@ class TellmePreferences(private val context: Context) {
     private fun hiddenMessagesKey(uid: String) =
         stringSetPreferencesKey("hidden_msgs_${uid.ifBlank { "anon" }}")
 
+    private fun hiddenRecentChatsKey(uid: String) =
+        stringSetPreferencesKey("hidden_recent_chats_${uid.ifBlank { "anon" }}")
+
     val selectedRingtoneFlow: Flow<TellmeRingtone> = context.tellmeDataStore.data.map { prefs ->
         TellmeRingtone.fromId(prefs[keyMessageRingtone], TellmeRingtone.DEFAULT_MESSAGE)
     }
@@ -166,6 +169,17 @@ class TellmePreferences(private val context: Context) {
     suspend fun getHiddenMessageIdsSnapshot(uid: String): Set<String> {
         return runCatching {
             context.tellmeDataStore.data.first()[hiddenMessagesKey(uid)] ?: emptySet()
+        }.getOrDefault(emptySet())
+    }
+
+    fun hiddenRecentChatUidsFlow(uid: String): Flow<Set<String>> =
+        context.tellmeDataStore.data.map { prefs ->
+            prefs[hiddenRecentChatsKey(uid)] ?: emptySet()
+        }
+
+    suspend fun getHiddenRecentChatUidsSnapshot(uid: String): Set<String> {
+        return runCatching {
+            context.tellmeDataStore.data.first()[hiddenRecentChatsKey(uid)] ?: emptySet()
         }.getOrDefault(emptySet())
     }
 
@@ -237,6 +251,26 @@ class TellmePreferences(private val context: Context) {
             val key = hiddenMessagesKey(uid)
             val existing = prefs[key] ?: emptySet()
             prefs[key] = existing + messageIds
+        }
+    }
+
+    suspend fun hideRecentChatsForUser(uid: String, friendUids: Set<String>) {
+        if (friendUids.isEmpty()) return
+        context.tellmeDataStore.edit { prefs ->
+            val key = hiddenRecentChatsKey(uid)
+            val existing = prefs[key] ?: emptySet()
+            prefs[key] = existing + friendUids
+        }
+    }
+
+    suspend fun unhideRecentChatForUser(uid: String, friendUid: String) {
+        if (friendUid.isBlank()) return
+        context.tellmeDataStore.edit { prefs ->
+            val key = hiddenRecentChatsKey(uid)
+            val existing = prefs[key] ?: emptySet()
+            if (friendUid in existing) {
+                prefs[key] = existing - friendUid
+            }
         }
     }
 

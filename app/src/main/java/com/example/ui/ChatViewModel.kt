@@ -102,8 +102,10 @@ data class TellmeUiState(
     val isAppLocked: Boolean = false,
     val appLockError: String? = null,
 
-    // Per-user hidden ("Delete for me") messages
+    // Per-user hidden ("Delete for me") messages & hidden Recent chats
     val hiddenMessageIds: Set<String> = emptySet(),
+    val hiddenRecentChatUids: Set<String> = emptySet(),
+    val privateChatSearchIndex: Map<String, String> = emptyMap(),
 
     // Google Drive Cloud Backup & Restore
     val isDriveBusy: Boolean = false,
@@ -189,6 +191,7 @@ class ChatViewModel @JvmOverloads constructor(
     private var pendingPrivateMessages = listOf<PrivateMessage>()
     private var activeAuthUid: String? = null
     private var hiddenMessagesJob: Job? = null
+    private var hiddenRecentChatsJob: Job? = null
     private var bannerDismissJob: Job? = null
     private var typingIdleJob: Job? = null
     private var incomingCallObserverJob: Job? = null
@@ -511,6 +514,8 @@ class ChatViewModel @JvmOverloads constructor(
             stopRealtimeObservers()
             hiddenMessagesJob?.cancel()
             hiddenMessagesJob = null
+            hiddenRecentChatsJob?.cancel()
+            hiddenRecentChatsJob = null
             bannerDismissJob?.cancel()
             voipEngine.stop()
             voipStartedCallId = null
@@ -556,6 +561,12 @@ class ChatViewModel @JvmOverloads constructor(
                 _uiState.update { it.copy(hiddenMessageIds = hiddenIds) }
             }
         }
+        hiddenRecentChatsJob?.cancel()
+        hiddenRecentChatsJob = viewModelScope.launch {
+            preferences.hiddenRecentChatUidsFlow(newUid).collect { hiddenUids ->
+                _uiState.update { it.copy(hiddenRecentChatUids = hiddenUids) }
+            }
+        }
         loadUserProfile(newUid)
     }
 
@@ -567,6 +578,8 @@ class ChatViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             val cached = offlineCache.loadSnapshot(uid)
             val localHidden = preferences.getHiddenMessageIdsSnapshot(uid)
+            val localHiddenRecent = preferences.getHiddenRecentChatUidsSnapshot(uid)
+            val cachedSearchIndex = buildSearchIndexFromCache(uid, cached?.privateChats.orEmpty())
             if (cached?.user != null) {
                 seenFriendUids.addAll(cached.friends.map { it.uid })
                 _uiState.update {
@@ -577,6 +590,8 @@ class ChatViewModel @JvmOverloads constructor(
                         groups = cached.groups,
                         callLogs = cached.callLogs,
                         hiddenMessageIds = it.hiddenMessageIds + localHidden,
+                        hiddenRecentChatUids = it.hiddenRecentChatUids + localHiddenRecent,
+                        privateChatSearchIndex = cachedSearchIndex,
                         isOnline = false,
                         isOfflineMode = true,
                         showProfileCreatedBanner = false,
@@ -587,6 +602,8 @@ class ChatViewModel @JvmOverloads constructor(
                 _uiState.update {
                     it.copy(
                         isProfileLoading = true,
+                        hiddenRecentChatUids = it.hiddenRecentChatUids + localHiddenRecent,
+                        privateChatSearchIndex = cachedSearchIndex,
                         profileLoadError = null
                     )
                 }
@@ -1775,6 +1792,113 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    fun deleteMultipleMessagesForMe(messageIds: Set<String>) {
+        val user = _uiState.value.currentUser ?: return
+        val cleanIds = messageIds.filter { it.isNotBlank() }.toSet()
+        if (cleanIds.isEmpty()) return
+        viewModelScope.launch {
+            preferences.hideMessagesForUser(user.uid, cleanIds)
+            repository.hideMessagesForUser(user.uid, cleanIds)
+            _uiState.update {
+                it.copy(
+                    hiddenMessageIds = it.hiddenMessageIds + cleanIds,
+                    groupMessages = it.groupMessages.filterNot { m -> m.id in cleanIds },
+                    privateMessages = it.privateMessages.filterNot { m -> m.id in cleanIds },
+                    toastFeedback = "${cleanIds.size} pesan dihapus untuk Anda"
+                )
+            }
+        }
+    }
+
+    fun deleteMultiplePrivateMessagesForEveryone(messageIds: Set<String>) {
+        val user = _uiState.value.currentUser ?: return
+        val friend = _uiState.value.activePrivateFriend ?: return
+        val cleanIds = messageIds.filter { it.isNotBlank() }.toSet()
+        if (cleanIds.isEmpty()) return
+        val currentMsgs = _uiState.value.privateMessages
+        val (mineIds, otherIds) = cleanIds.partition { id ->
+            val m = currentMsgs.firstOrNull { it.id == id }
+            m != null && (m.senderUid == user.uid || (m.senderUid.isBlank() && m.senderName.equals(user.username, ignoreCase = true)))
+        }
+        viewModelScope.launch {
+            preferences.hideMessagesForUser(user.uid, cleanIds)
+            if (otherIds.isNotEmpty()) {
+                repository.hideMessagesForUser(user.uid, otherIds)
+            }
+            var failed = 0
+            mineIds.forEach { msgId ->
+                val res = repository.deletePrivateMessage(user.uid, friend.uid, msgId)
+                if (res.isFailure) failed++
+            }
+            _uiState.update {
+                it.copy(
+                    hiddenMessageIds = it.hiddenMessageIds + cleanIds,
+                    privateMessages = it.privateMessages.filterNot { m -> m.id in cleanIds },
+                    toastFeedback = when {
+                        failed > 0 -> "${mineIds.size - failed} pesan dihapus untuk semua, $failed gagal"
+                        otherIds.isNotEmpty() -> "${mineIds.size} pesan dihapus untuk semua orang, ${otherIds.size} disembunyikan untuk Anda"
+                        else -> "${mineIds.size} pesan dihapus untuk semua orang"
+                    }
+                )
+            }
+            refreshPrivateMessages(user, friend)
+        }
+    }
+
+    fun deleteMultipleGroupMessagesForEveryone(messageIds: Set<String>) {
+        val user = _uiState.value.currentUser ?: return
+        val group = _uiState.value.activeGroup ?: return
+        val cleanIds = messageIds.filter { it.isNotBlank() }.toSet()
+        if (cleanIds.isEmpty()) return
+        val currentMsgs = _uiState.value.groupMessages
+        val (mineIds, otherIds) = cleanIds.partition { id ->
+            val m = currentMsgs.firstOrNull { it.id == id }
+            m != null && (m.senderUid == user.uid || (m.senderUid.isBlank() && m.senderName.equals(user.username, ignoreCase = true)))
+        }
+        viewModelScope.launch {
+            preferences.hideMessagesForUser(user.uid, cleanIds)
+            if (otherIds.isNotEmpty()) {
+                repository.hideMessagesForUser(user.uid, otherIds)
+            }
+            var failed = 0
+            mineIds.forEach { msgId ->
+                val res = repository.deleteGroupMessageForEveryone(user.uid, group.groupId, msgId)
+                if (res.isFailure) failed++
+            }
+            _uiState.update {
+                it.copy(
+                    hiddenMessageIds = it.hiddenMessageIds + cleanIds,
+                    groupMessages = it.groupMessages.filterNot { m -> m.id in cleanIds },
+                    toastFeedback = when {
+                        failed > 0 -> "${mineIds.size - failed} pesan grup dihapus, $failed gagal"
+                        otherIds.isNotEmpty() -> "${mineIds.size} pesan dihapus untuk semua anggota, ${otherIds.size} disembunyikan untuk Anda"
+                        else -> "${mineIds.size} pesan grup dihapus untuk semua anggota"
+                    }
+                )
+            }
+            refreshGroupMessages(user, group)
+        }
+    }
+
+    fun deleteRecentChats(friendUids: Set<String>) {
+        val user = _uiState.value.currentUser ?: return
+        val clean = friendUids.filter { it.isNotBlank() }.toSet()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            preferences.hideRecentChatsForUser(user.uid, clean)
+            _uiState.update {
+                it.copy(
+                    hiddenRecentChatUids = it.hiddenRecentChatUids + clean,
+                    toastFeedback = if (clean.size == 1) {
+                        "Chat dihapus dari Recent chats"
+                    } else {
+                        "${clean.size} chat dihapus dari Recent chats"
+                    }
+                )
+            }
+        }
+    }
+
     // =====================================================================
     // GROUPS: CREATE, INVITE ALL/SELECTED FRIENDS, ACCEPTANCE GATE & CHAT
     // =====================================================================
@@ -2089,7 +2213,7 @@ class ChatViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             val encoded = when (type) {
                 AttachmentType.IMAGE -> MediaAttachmentHelper.encodeImageAttachment(context, uri)
-                AttachmentType.VIDEO, AttachmentType.OFFICE ->
+                AttachmentType.VIDEO, AttachmentType.OFFICE, AttachmentType.AUDIO, AttachmentType.FILE ->
                     MediaAttachmentHelper.encodeFileAttachment(context, uri, type)
                 else -> Result.failure(IllegalArgumentException("Tipe lampiran tidak didukung"))
             }
@@ -2242,6 +2366,7 @@ class ChatViewModel @JvmOverloads constructor(
                 activeGroup = null,
                 showSettings = false,
                 showMyProfile = false,
+                hiddenRecentChatUids = it.hiddenRecentChatUids - friend.uid,
                 privateMessages = emptyList(),
                 privateMessageInput = "",
                 isInitialPrivateLoading = true,
@@ -2250,6 +2375,7 @@ class ChatViewModel @JvmOverloads constructor(
             )
         }
         viewModelScope.launch {
+            preferences.unhideRecentChatForUser(user.uid, friend.uid)
             val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
             val cachedMsgs = offlineCache.loadSnapshot(user.uid)?.privateChats?.get(roomId)
             val hiddenSet = _uiState.value.hiddenMessageIds
@@ -2432,7 +2558,7 @@ class ChatViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             val encoded = when (type) {
                 AttachmentType.IMAGE -> MediaAttachmentHelper.encodeImageAttachment(context, uri)
-                AttachmentType.VIDEO, AttachmentType.OFFICE ->
+                AttachmentType.VIDEO, AttachmentType.OFFICE, AttachmentType.AUDIO, AttachmentType.FILE ->
                     MediaAttachmentHelper.encodeFileAttachment(context, uri, type)
                 else -> Result.failure(IllegalArgumentException("Tipe lampiran tidak didukung"))
             }
@@ -2523,11 +2649,13 @@ class ChatViewModel @JvmOverloads constructor(
 
                 val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
                 offlineCache.savePrivateChat(user.uid, roomId, serverMessages)
+                val updatedSearchChunk = buildSearchBlobForMessages(serverMessages)
 
                 _uiState.update { state ->
                     if (state.activePrivateFriend?.uid != friend.uid) return@update state
                     state.copy(
                         privateMessages = serverMessages + pendingPrivateMessages,
+                        privateChatSearchIndex = state.privateChatSearchIndex + (friend.uid to updatedSearchChunk),
                         isPrivateFriendTyping = snapshot.isFriendTyping,
                         isOnline = true,
                         isOfflineMode = false,
@@ -2573,6 +2701,10 @@ class ChatViewModel @JvmOverloads constructor(
                 seenSet.addAll(msgs.map { it.id })
                 val latest = incoming.lastOrNull()
                 if (latest != null) {
+                    if (friend.uid in _uiState.value.hiddenRecentChatUids) {
+                        preferences.unhideRecentChatForUser(user.uid, friend.uid)
+                        _uiState.update { it.copy(hiddenRecentChatUids = it.hiddenRecentChatUids - friend.uid) }
+                    }
                     if (!user.stealthMode) {
                         val maxTs = incoming.maxOfOrNull { it.timestampMillis } ?: System.currentTimeMillis()
                         repository.markPrivateChatDelivered(user.uid, friend.uid, maxTs)
@@ -2976,9 +3108,38 @@ class ChatViewModel @JvmOverloads constructor(
             AttachmentType.VOICE -> "🎤 Voice Note (${attachment.durationSec}d)"
             AttachmentType.IMAGE -> "📷 Gambar"
             AttachmentType.VIDEO -> "🎬 Video"
+            AttachmentType.AUDIO -> "🎵 ${attachment.fileName.ifBlank { "Audio" }}"
             AttachmentType.OFFICE -> "📄 ${attachment.fileName}"
+            AttachmentType.FILE -> "📎 ${attachment.fileName.ifBlank { "File" }}"
             else -> ""
         }
+    }
+
+    private fun buildSearchBlobForMessages(messages: List<PrivateMessage>): String {
+        if (messages.isEmpty()) return ""
+        return messages.takeLast(80).joinToString(" ") { m ->
+            buildString {
+                if (m.text.isNotBlank()) append(m.text)
+                m.attachment?.fileName?.takeIf { it.isNotBlank() }?.let {
+                    if (isNotEmpty()) append(' ')
+                    append(it)
+                }
+            }
+        }.lowercase()
+    }
+
+    private fun buildSearchIndexFromCache(
+        myUid: String,
+        privateChats: Map<String, List<PrivateMessage>>
+    ): Map<String, String> {
+        if (privateChats.isEmpty()) return emptyMap()
+        val result = mutableMapOf<String, String>()
+        privateChats.forEach { (roomId, msgs) ->
+            val parts = roomId.split("_")
+            val peerUid = parts.firstOrNull { it != myUid } ?: return@forEach
+            result[peerUid] = buildSearchBlobForMessages(msgs)
+        }
+        return result
     }
 }
 

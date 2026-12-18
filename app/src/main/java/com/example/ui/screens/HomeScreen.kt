@@ -2,11 +2,14 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,8 +50,12 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Videocam
@@ -60,6 +67,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -143,6 +152,7 @@ fun HomeScreen(
     onStartVoiceCallFromLog: (TellmeUser) -> Unit = {},
     onStartVideoCallFromLog: (TellmeUser) -> Unit = {},
     onDeleteCallLog: (String) -> Unit = {},
+    onDeleteRecentChats: (Set<String>) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val currentUser = uiState.currentUser ?: return
@@ -441,6 +451,8 @@ fun HomeScreen(
                 MainTab.CHATS -> ChatsTabContent(
                     currentUser = currentUser,
                     friends = uiState.friends,
+                    hiddenRecentChatUids = uiState.hiddenRecentChatUids,
+                    chatSearchIndex = uiState.privateChatSearchIndex,
                     incomingGroupInvitesCount = uiState.incomingGroupInvites.size,
                     callLogs = uiState.callLogs,
                     isLoadingFriends = uiState.isLoadingFriends,
@@ -451,7 +463,8 @@ fun HomeScreen(
                     onInspectFriendProfile = onInspectFriendProfile,
                     onStartVoiceCallFromLog = onStartVoiceCallFromLog,
                     onStartVideoCallFromLog = onStartVideoCallFromLog,
-                    onDeleteCallLog = onDeleteCallLog
+                    onDeleteCallLog = onDeleteCallLog,
+                    onDeleteRecentChats = onDeleteRecentChats
                 )
 
                 MainTab.GROUPS -> GroupsTabContent(
@@ -494,6 +507,8 @@ fun HomeScreen(
 private fun ChatsTabContent(
     currentUser: TellmeUser,
     friends: List<TellmeUser>,
+    hiddenRecentChatUids: Set<String>,
+    chatSearchIndex: Map<String, String>,
     incomingGroupInvitesCount: Int,
     callLogs: List<CallLogEntry>,
     isLoadingFriends: Boolean,
@@ -504,10 +519,54 @@ private fun ChatsTabContent(
     onInspectFriendProfile: (TellmeUser) -> Unit,
     onStartVoiceCallFromLog: (TellmeUser) -> Unit,
     onStartVideoCallFromLog: (TellmeUser) -> Unit,
-    onDeleteCallLog: (String) -> Unit
+    onDeleteCallLog: (String) -> Unit,
+    onDeleteRecentChats: (Set<String>) -> Unit
 ) {
     val context = LocalContext.current
     var showCallLogs by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var isSelectionMode by remember { mutableStateOf(false) }
+    var selectedRecentUids by remember { mutableStateOf(setOf<String>()) }
+    var pendingDeleteUids by remember { mutableStateOf<Set<String>?>(null) }
+
+    val recentFriends = remember(friends, hiddenRecentChatUids) {
+        if (hiddenRecentChatUids.isEmpty()) friends
+        else friends.filterNot { it.uid in hiddenRecentChatUids }
+    }
+    val filteredRecentFriends = remember(recentFriends, searchQuery, chatSearchIndex) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            recentFriends
+        } else {
+            recentFriends.filter { f ->
+                val presenceText = if (f.isVisibleOnline) "online" else "offline"
+                val msgBlob = chatSearchIndex[f.uid].orEmpty()
+                f.username.lowercase().contains(q) ||
+                    f.nama.lowercase().contains(q) ||
+                    f.pin.lowercase().contains(q) ||
+                    f.email.lowercase().contains(q) ||
+                    f.statusText.lowercase().contains(q) ||
+                    presenceText.contains(q) ||
+                    msgBlob.contains(q)
+            }
+        }
+    }
+
+    LaunchedEffect(recentFriends) {
+        val validUids = recentFriends.map { it.uid }.toSet()
+        if (isSelectionMode) {
+            selectedRecentUids = selectedRecentUids.intersect(validUids)
+            if (selectedRecentUids.isEmpty() && validUids.isEmpty()) {
+                isSelectionMode = false
+            }
+        }
+    }
+
+    BackHandler(enabled = isSelectionMode && !showCallLogs) {
+        isSelectionMode = false
+        selectedRecentUids = emptySet()
+    }
+
     val missedCount = remember(callLogs) {
         callLogs.count { it.direction == CallLogDirection.MISSED }
     }
@@ -868,16 +927,158 @@ private fun ChatsTabContent(
             }
         }
 
-        item(key = "friends_header") {
-            Text(
-                text = stringResource(id = R.string.friends_section_title),
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.5.sp
-                ),
-                color = TellmeTealGreen,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-            )
+        item(key = "recent_chats_header") {
+            if (isSelectionMode) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = TellmeThemeColors.softMint,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .border(1.dp, TellmeSendGreen.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                        .testTag("recent_chats_selection_bar")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = {
+                                isSelectionMode = false
+                                selectedRecentUids = emptySet()
+                            },
+                            modifier = Modifier.testTag("recent_chats_cancel_select")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Batal pilih",
+                                tint = TellmeThemeColors.textPrimary
+                            )
+                        }
+                        Text(
+                            text = stringResource(id = R.string.selected_count_format, selectedRecentUids.size),
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = TellmeThemeColors.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                val targetUids = filteredRecentFriends.map { it.uid }.toSet()
+                                selectedRecentUids = if (targetUids.isNotEmpty() && selectedRecentUids.containsAll(targetUids)) {
+                                    emptySet()
+                                } else {
+                                    targetUids
+                                }
+                            },
+                            modifier = Modifier.testTag("recent_chats_select_all")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SelectAll,
+                                contentDescription = stringResource(id = R.string.select_all_action),
+                                tint = TellmeThemeColors.accentDarkOrMint
+                            )
+                        }
+                        IconButton(
+                            enabled = selectedRecentUids.isNotEmpty(),
+                            onClick = { pendingDeleteUids = selectedRecentUids },
+                            modifier = Modifier.testTag("recent_chats_delete_selected")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = stringResource(id = R.string.recent_chat_delete_single),
+                                tint = if (selectedRecentUids.isNotEmpty()) TellmeErrorRed else TellmeThemeColors.textSecondary
+                            )
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = stringResource(id = R.string.recent_chats_section_title),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.5.sp
+                        ),
+                        color = TellmeTealGreen,
+                        modifier = Modifier.testTag("recent_chats_header_text")
+                    )
+                    if (recentFriends.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                isSelectionMode = true
+                                selectedRecentUids = emptySet()
+                            },
+                            modifier = Modifier.testTag("recent_chats_enter_select_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = stringResource(id = R.string.recent_chat_select_multiple),
+                                tint = TellmeTealGreen,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (recentFriends.isNotEmpty()) {
+            item(key = "recent_chats_search") {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = {
+                        Text(
+                            text = stringResource(id = R.string.recent_chats_search_placeholder),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = TellmeTealGreen,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(
+                                onClick = { searchQuery = "" },
+                                modifier = Modifier.testTag("recent_chats_search_clear")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Hapus pencarian",
+                                    tint = TellmeThemeColors.textSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = TellmeThemeColors.accentDarkOrMint,
+                        unfocusedBorderColor = TellmeThemeColors.borderGreen,
+                        cursorColor = TellmeThemeColors.accentDarkOrMint,
+                        focusedContainerColor = TellmeThemeColors.glassCard,
+                        unfocusedContainerColor = TellmeThemeColors.glassCard
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                        .testTag("recent_chats_search_input")
+                )
+            }
         }
 
         when {
@@ -949,12 +1150,104 @@ private fun ChatsTabContent(
                 }
             }
 
+            recentFriends.isEmpty() -> {
+                item(key = "recent_chats_empty") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 28.dp, vertical = 28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = stringResource(id = R.string.recent_chats_empty_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TellmeThemeColors.textPrimary,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = stringResource(id = R.string.recent_chats_empty_subtitle),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TellmeThemeColors.textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        OutlinedButton(
+                            onClick = onOpenFriendsTab,
+                            shape = RoundedCornerShape(20.dp),
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("Buka Tab Teman", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            filteredRecentFriends.isEmpty() -> {
+                item(key = "recent_chats_search_empty") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 28.dp, vertical = 28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = TellmeThemeColors.textSecondary,
+                            modifier = Modifier.size(34.dp)
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "${stringResource(id = R.string.recent_chats_search_empty)} \"$searchQuery\"",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TellmeThemeColors.textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+
             else -> {
-                items(items = friends, key = { it.uid }) { friend ->
+                items(items = filteredRecentFriends, key = { it.uid }) { friend ->
+                    val isSelected = friend.uid in selectedRecentUids
                     FriendChatListRow(
                         friend = friend,
-                        onClick = { onFriendClick(friend) },
-                        onAvatarClick = { onInspectFriendProfile(friend) }
+                        isSelectionMode = isSelectionMode,
+                        isSelected = isSelected,
+                        onClick = {
+                            if (isSelectionMode) {
+                                selectedRecentUids = if (isSelected) {
+                                    selectedRecentUids - friend.uid
+                                } else {
+                                    selectedRecentUids + friend.uid
+                                }
+                                if (selectedRecentUids.isEmpty()) isSelectionMode = false
+                            } else {
+                                onFriendClick(friend)
+                            }
+                        },
+                        onLongClick = {
+                            isSelectionMode = true
+                            selectedRecentUids = selectedRecentUids + friend.uid
+                        },
+                        onAvatarClick = {
+                            if (isSelectionMode) {
+                                selectedRecentUids = if (isSelected) {
+                                    selectedRecentUids - friend.uid
+                                } else {
+                                    selectedRecentUids + friend.uid
+                                }
+                                if (selectedRecentUids.isEmpty()) isSelectionMode = false
+                            } else {
+                                onInspectFriendProfile(friend)
+                            }
+                        },
+                        onDeleteSingle = { pendingDeleteUids = setOf(friend.uid) },
+                        onEnterSelectMode = {
+                            isSelectionMode = true
+                            selectedRecentUids = setOf(friend.uid)
+                        }
                     )
                     HorizontalDivider(
                         color = TellmeThemeColors.divider,
@@ -963,6 +1256,52 @@ private fun ChatsTabContent(
                 }
             }
         }
+    }
+
+    val confirmUids = pendingDeleteUids
+    if (!confirmUids.isNullOrEmpty()) {
+        AlertDialog(
+            onDismissRequest = { pendingDeleteUids = null },
+            title = {
+                Text(
+                    text = if (confirmUids.size == 1) {
+                        stringResource(id = R.string.recent_chat_delete_single) + "?"
+                    } else {
+                        "Hapus ${confirmUids.size} Recent chats?"
+                    },
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                )
+            },
+            text = {
+                Text(
+                    text = "Daftar ini hanya dihapus dari Recent chats (pertemanan di tab Teman tetap tersimpan, dan chat dapat dibuka kembali kapan saja).",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TellmeThemeColors.textSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDeleteUids = null
+                        isSelectionMode = false
+                        selectedRecentUids = emptySet()
+                        onDeleteRecentChats(confirmUids)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TellmeErrorRed,
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.testTag("confirm_delete_recent_chats_button")
+                ) {
+                    Text("Hapus", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteUids = null }) {
+                    Text(stringResource(id = R.string.confirm_cancel))
+                }
+            }
+        )
     }
 }
 
@@ -1096,21 +1435,50 @@ private fun CallLogListRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FriendChatListRow(
     friend: TellmeUser,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
     onClick: () -> Unit,
-    onAvatarClick: () -> Unit
+    onLongClick: () -> Unit = {},
+    onAvatarClick: () -> Unit,
+    onDeleteSingle: () -> Unit = {},
+    onEnterSelectMode: () -> Unit = {}
 ) {
     val friendOnline = friend.isVisibleOnline
+    var showMenu by remember { mutableStateOf(false) }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .then(
+                if (isSelected) {
+                    Modifier.background(TellmeSendGreen.copy(alpha = 0.14f))
+                } else {
+                    Modifier
+                }
+            )
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
+            .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp)
             .testTag("friend_row_${friend.username}"),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        if (isSelectionMode) {
+            Icon(
+                imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                contentDescription = if (isSelected) "Terpilih" else "Pilih chat",
+                tint = if (isSelected) TellmeSendGreen else TellmeThemeColors.textSecondary,
+                modifier = Modifier
+                    .padding(end = 10.dp)
+                    .size(22.dp)
+                    .testTag("recent_select_indicator_${friend.username}")
+            )
+        }
         Box(
             contentAlignment = Alignment.BottomEnd,
             modifier = Modifier
@@ -1161,12 +1529,59 @@ private fun FriendChatListRow(
                 )
             }
         }
-        Icon(
-            imageVector = Icons.AutoMirrored.Rounded.Chat,
-            contentDescription = null,
-            tint = TellmeTealGreen,
-            modifier = Modifier.size(20.dp)
-        )
+        if (!isSelectionMode) {
+            Box {
+                IconButton(
+                    onClick = { showMenu = true },
+                    modifier = Modifier.testTag("recent_chat_menu_${friend.username}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "Opsi chat",
+                        tint = TellmeTealGreen,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = showMenu,
+                    onDismissRequest = { showMenu = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(id = R.string.recent_chat_select_multiple)) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = TellmeSendGreen
+                            )
+                        },
+                        onClick = {
+                            showMenu = false
+                            onEnterSelectMode()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = stringResource(id = R.string.recent_chat_delete_single),
+                                color = TellmeErrorRed
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = TellmeErrorRed
+                            )
+                        },
+                        onClick = {
+                            showMenu = false
+                            onDeleteSingle()
+                        }
+                    )
+                }
+            }
+        }
     }
 }
 

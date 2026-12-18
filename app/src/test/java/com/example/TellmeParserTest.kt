@@ -364,4 +364,62 @@ class TellmeParserTest {
         assertEquals("SVJT8B", pending.toPin)
         assertEquals("", pending.toFoto)
     }
+
+    @Test
+    fun `attachmentType and MediaAttachmentHelper support audio and file formats`() {
+        assertEquals(AttachmentType.AUDIO, AttachmentType.fromWire("audio"))
+        assertEquals(AttachmentType.FILE, AttachmentType.fromWire("file"))
+
+        assertEquals(
+            AttachmentType.AUDIO,
+            MediaAttachmentHelper.resolveAttachmentTypeByFileName("lagu.mp3", "application/octet-stream", AttachmentType.FILE)
+        )
+        assertEquals(
+            AttachmentType.AUDIO,
+            MediaAttachmentHelper.resolveAttachmentTypeByFileName("rekaman.wav", "", AttachmentType.FILE)
+        )
+        assertEquals(
+            AttachmentType.AUDIO,
+            MediaAttachmentHelper.resolveAttachmentTypeByFileName("suara.ogg", "", AttachmentType.FILE)
+        )
+        assertEquals(
+            AttachmentType.AUDIO,
+            MediaAttachmentHelper.resolveAttachmentTypeByFileName("track.mp4", "audio/mp4", AttachmentType.AUDIO)
+        )
+        assertEquals(
+            AttachmentType.OFFICE,
+            MediaAttachmentHelper.resolveAttachmentTypeByFileName("laporan.pdf", "application/pdf", AttachmentType.FILE)
+        )
+        assertEquals(
+            AttachmentType.FILE,
+            MediaAttachmentHelper.resolveAttachmentTypeByFileName("app-release.apk", "", AttachmentType.FILE)
+        )
+        assertEquals(
+            AttachmentType.FILE,
+            MediaAttachmentHelper.resolveAttachmentTypeByFileName("backup.zip", "", AttachmentType.FILE)
+        )
+        assertEquals(
+            AttachmentType.FILE,
+            MediaAttachmentHelper.resolveAttachmentTypeByFileName("arsip.rar", "", AttachmentType.FILE)
+        )
+        assertEquals(
+            AttachmentType.FILE,
+            MediaAttachmentHelper.resolveAttachmentTypeByFileName("installer.exe", "", AttachmentType.FILE)
+        )
+
+        assertEquals("audio/mpeg", MediaAttachmentHelper.guessMimeType("song.mp3", AttachmentType.AUDIO))
+        assertEquals("audio/wav", MediaAttachmentHelper.guessMimeType("sound.wav", AttachmentType.AUDIO))
+        assertEquals("audio/ogg", MediaAttachmentHelper.guessMimeType("note.ogg", AttachmentType.AUDIO))
+        assertEquals("audio/mp4", MediaAttachmentHelper.guessMimeType("music.mp4", AttachmentType.AUDIO))
+        assertEquals("video/mp4", MediaAttachmentHelper.guessMimeType("clip.mp4", AttachmentType.VIDEO))
+        assertEquals(
+            "application/vnd.android.package-archive",
+            MediaAttachmentHelper.guessMimeType("tellme.apk", AttachmentType.FILE)
+        )
+        assertEquals("application/pdf", MediaAttachmentHelper.guessMimeType("doc.pdf", AttachmentType.OFFICE))
+        assertEquals("application/zip", MediaAttachmentHelper.guessMimeType("bundle.zip", AttachmentType.FILE))
+        assertEquals("application/vnd.rar", MediaAttachmentHelper.guessMimeType("bundle.rar", AttachmentType.FILE))
+        assertEquals("application/octet-stream", MediaAttachmentHelper.guessMimeType("setup.exe", AttachmentType.FILE))
+    }
 }
+
