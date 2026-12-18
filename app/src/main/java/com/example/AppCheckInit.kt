@@ -32,13 +32,14 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             val intentDebugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)?.trim()
             val storedToken = prefs.getString(DEBUG_SECRET_KEY, null)?.trim()
 
-            when {
+            val activeDebugToken = when {
                 !intentDebugToken.isNullOrEmpty() -> {
                     // Must use synchronous commit() before installing DebugAppCheckProviderFactory.
                     prefs.edit()
                         .putString(DEBUG_SECRET_KEY, intentDebugToken)
                         .commit()
-                    Log.d(TAG, "App Check debug secret configured from Intent extra.")
+                    Log.w(TAG, "App Check debug secret loaded from Intent extra.")
+                    intentDebugToken
                 }
                 storedToken.isNullOrEmpty() -> {
                     // Generate a stable debug secret on physical devices so the user can whitelist it once.
@@ -46,17 +47,44 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     prefs.edit()
                         .putString(DEBUG_SECRET_KEY, generated)
                         .commit()
-                    Log.w(TAG, "Generated local App Check debug secret: $generated")
+                    Log.w(TAG, "Generated new App Check debug token.")
+                    generated
                 }
                 else -> {
                     Log.d(TAG, "Using existing local App Check debug secret.")
+                    storedToken
                 }
             }
 
-            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+            // Always log the debug token in DEBUG builds so it can be copied from Logcat
+            // into Firebase Console > App Check > Apps > Manage debug tokens.
+            Log.w(
+                TAG,
+                "APP_CHECK_DEBUG_TOKEN (register in Firebase Console > App Check > Debug tokens): $activeDebugToken"
+            )
+            Log.w(
+                "FirebaseAppCheckDebug",
+                "Enter this debug secret into the allow list in the Firebase Console for your project: $activeDebugToken"
+            )
+
+            val appCheck = FirebaseAppCheck.getInstance()
+            appCheck.installAppCheckProviderFactory(
                 DebugAppCheckProviderFactory.getInstance()
             )
-            Log.d(TAG, "DebugAppCheckProviderFactory installed.")
+            Log.d(TAG, "DebugAppCheckProviderFactory installed (Play Integrity is NOT used).")
+
+            // Log token exchange outcome in Logcat to make debugging immediate.
+            appCheck.getAppCheckToken(false)
+                .addOnSuccessListener { token ->
+                    Log.d(TAG, "App Check debug token exchange succeeded (expires=${token.expireTimeMillis}).")
+                }
+                .addOnFailureListener { err ->
+                    Log.e(
+                        TAG,
+                        "App Check debug token rejected. Register this token in Firebase Console > App Check > Debug tokens: $activeDebugToken",
+                        err
+                    )
+                }
         } else {
             val resId = context.resources.getIdentifier(
                 RECAPTCHA_SITE_KEY_RES,
