@@ -169,12 +169,12 @@ object TellmeSoundPlayer {
 
     fun startCallRingTone(context: Context, ringtone: TellmeRingtone, isIncoming: Boolean) {
         stopCallRingTone()
-        val effectiveRingtone = if (ringtone == TellmeRingtone.SILENT && !isIncoming) {
-            TellmeRingtone.DEFAULT_CALL
+        val resId = if (isIncoming) {
+            rawResForRingtone(ringtone) ?: return
         } else {
-            ringtone
+            // Soft, calm conventional landline ringback tone ("tuut... tuut...") for outgoing calls
+            R.raw.ringback_classic
         }
-        val resId = rawResForRingtone(effectiveRingtone) ?: return
         mainHandler.post {
             try {
                 val usage = if (isIncoming) {
