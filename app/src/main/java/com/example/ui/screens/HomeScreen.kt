@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Videocam
@@ -100,6 +101,7 @@ import com.example.data.CallLogDirection
 import com.example.data.CallLogEntry
 import com.example.data.FriendRequest
 import com.example.data.GroupInvite
+import com.example.data.OutgoingFriendRequest
 import com.example.data.TellmeGroup
 import com.example.data.TellmeUser
 import com.example.data.VoipCallType
@@ -132,6 +134,7 @@ fun HomeScreen(
     onAddFriendClick: () -> Unit,
     onAcceptFriendRequest: (FriendRequest) -> Unit,
     onDeclineFriendRequest: (FriendRequest) -> Unit,
+    onCancelOutgoingFriendRequest: (OutgoingFriendRequest) -> Unit = {},
     onBlockFriend: (TellmeUser) -> Unit,
     onUnblockUser: (TellmeUser) -> Unit,
     onCreateGroup: (String, List<String>) -> Unit,
@@ -466,6 +469,7 @@ fun HomeScreen(
                     currentUser = currentUser,
                     friends = uiState.friends,
                     incomingRequests = uiState.incomingFriendRequests,
+                    outgoingRequests = uiState.outgoingFriendRequests,
                     blockedUsers = uiState.blockedUsers,
                     addFriendInput = uiState.addFriendInput,
                     isAddingFriend = uiState.isAddingFriend,
@@ -475,6 +479,7 @@ fun HomeScreen(
                     onAddFriendClick = onAddFriendClick,
                     onAcceptRequest = onAcceptFriendRequest,
                     onDeclineRequest = onDeclineFriendRequest,
+                    onCancelOutgoingRequest = onCancelOutgoingFriendRequest,
                     onBlockFriend = onBlockFriend,
                     onUnblockUser = onUnblockUser,
                     onFriendClick = onOpenPrivateChat,
@@ -1636,6 +1641,7 @@ private fun FriendsTabContent(
     currentUser: TellmeUser,
     friends: List<TellmeUser>,
     incomingRequests: List<FriendRequest>,
+    outgoingRequests: List<OutgoingFriendRequest> = emptyList(),
     blockedUsers: List<TellmeUser>,
     addFriendInput: String,
     isAddingFriend: Boolean,
@@ -1645,6 +1651,7 @@ private fun FriendsTabContent(
     onAddFriendClick: () -> Unit,
     onAcceptRequest: (FriendRequest) -> Unit,
     onDeclineRequest: (FriendRequest) -> Unit,
+    onCancelOutgoingRequest: (OutgoingFriendRequest) -> Unit = {},
     onBlockFriend: (TellmeUser) -> Unit,
     onUnblockUser: (TellmeUser) -> Unit,
     onFriendClick: (TellmeUser) -> Unit,
@@ -1961,6 +1968,117 @@ private fun FriendsTabContent(
                                     fontWeight = FontWeight.Bold
                                 )
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Outgoing Pending Friend Requests sent by current user awaiting recipient approval
+        if (outgoingRequests.isNotEmpty()) {
+            item(key = "pending_friend_requests_label") {
+                Text(
+                    text = "${stringResource(id = R.string.pending_friend_requests_title)} (${outgoingRequests.size})",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.5.sp
+                    ),
+                    color = Color(0xFFD97706),
+                    modifier = Modifier
+                        .padding(top = 4.dp, start = 4.dp)
+                        .testTag("pending_friend_requests_header")
+                )
+            }
+
+            items(items = outgoingRequests, key = { "pending_req_${it.toUid}" }) { req ->
+                val pendingAmber = Color(0xFFD97706)
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = TellmeThemeColors.glassCard,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, pendingAmber.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
+                        .testTag("pending_request_card_${req.toUsername}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TellmeUserAvatar(
+                            photoUrl = req.toFoto,
+                            displayName = req.toUsername.ifBlank { req.toNama },
+                            size = 44.dp
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = req.toUsername,
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = TellmeThemeColors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val subInfo = buildString {
+                                if (req.toNama.isNotBlank()) append(req.toNama)
+                                if (req.toPin.isNotBlank()) {
+                                    if (isNotEmpty()) append(" • ")
+                                    append("PIN: ${req.toPin}")
+                                }
+                            }
+                            if (subInfo.isNotBlank()) {
+                                Text(
+                                    text = subInfo,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TellmeThemeColors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = pendingAmber.copy(alpha = 0.14f)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Schedule,
+                                        contentDescription = null,
+                                        tint = pendingAmber,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = stringResource(id = R.string.pending_friend_request_badge),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        color = pendingAmber
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = { onCancelOutgoingRequest(req) },
+                            shape = RoundedCornerShape(18.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("cancel_pending_req_${req.toUsername}")
+                        ) {
+                            Text(
+                                text = stringResource(id = R.string.pending_friend_request_cancel),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = TellmeErrorRed
+                            )
                         }
                     }
                 }

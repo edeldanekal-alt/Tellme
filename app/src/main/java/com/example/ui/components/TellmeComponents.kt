@@ -9,6 +9,7 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -43,6 +44,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Forward
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -307,11 +309,14 @@ fun WhatsAppBubbleItem(
     }
 
     val canDeleteAny = onDeleteForMe != null || (canDeleteForEveryone && onDeleteForEveryone != null)
-    val hasActions = !isPending && (
-        (attachment != null && onSaveAttachment != null) ||
-            onForwardMessage != null ||
-            canDeleteAny ||
-            (!isMine && onBlockSender != null && sender.isNotBlank() && sender != "Anonim")
+    val canCopyText = text.isNotBlank()
+    val hasActions = canCopyText || (
+        !isPending && (
+            (attachment != null && onSaveAttachment != null) ||
+                onForwardMessage != null ||
+                canDeleteAny ||
+                (!isMine && onBlockSender != null && sender.isNotBlank() && sender != "Anonim")
+            )
         )
 
     Box(
@@ -466,14 +471,16 @@ fun WhatsAppBubbleItem(
                         )
 
                     if (showTextLine) {
-                        Text(
-                            text = text,
-                            style = MaterialTheme.typography.bodyLarge.copy(
-                                fontSize = 15.sp,
-                                lineHeight = 20.sp
-                            ),
-                            color = TellmeThemeColors.textPrimary
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = text,
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontSize = 15.sp,
+                                    lineHeight = 20.sp
+                                ),
+                                color = TellmeThemeColors.textPrimary
+                            )
+                        }
                         Spacer(modifier = Modifier.height(3.dp))
                     }
 
@@ -540,7 +547,29 @@ fun WhatsAppBubbleItem(
                 expanded = showActionMenu,
                 onDismissRequest = { showActionMenu = false }
             ) {
-                if (attachment != null && onSaveAttachment != null) {
+                if (canCopyText) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(id = R.string.action_copy_text)) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = null,
+                                tint = TellmeThemeColors.accentDarkOrMint
+                            )
+                        },
+                        onClick = {
+                            showActionMenu = false
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("Tellme Chat", text))
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.chat_text_copied),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
+                }
+                if (!isPending && attachment != null && onSaveAttachment != null) {
                     DropdownMenuItem(
                         text = { Text(stringResource(id = R.string.action_save_device)) },
                         leadingIcon = {
@@ -556,7 +585,7 @@ fun WhatsAppBubbleItem(
                         }
                     )
                 }
-                if (onForwardMessage != null) {
+                if (!isPending && onForwardMessage != null) {
                     DropdownMenuItem(
                         text = { Text(stringResource(id = R.string.action_forward)) },
                         leadingIcon = {
@@ -572,7 +601,7 @@ fun WhatsAppBubbleItem(
                         }
                     )
                 }
-                if (!isMine && onBlockSender != null && sender.isNotBlank() && sender != "Anonim") {
+                if (!isPending && !isMine && onBlockSender != null && sender.isNotBlank() && sender != "Anonim") {
                     DropdownMenuItem(
                         text = {
                             Text(

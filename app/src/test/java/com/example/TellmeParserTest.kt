@@ -14,6 +14,7 @@ import com.example.data.TellmeRingtone
 import com.example.data.TellmeUser
 import com.example.data.ChatBackgroundStyle
 import com.example.data.GroupInvite
+import com.example.data.OutgoingFriendRequest
 import com.example.data.TellmeGroup
 import com.example.data.VoipCallStatus
 import com.example.data.VoipCallType
@@ -346,5 +347,21 @@ class TellmeParserTest {
         )
         assertEquals(TellmeDatabase.DATABASE_URL, TellmeRepository.BASE_URL)
         assertFalse(TellmeDatabase.DATABASE_URL.contains("firebaseio.com"))
+    }
+
+    @Test
+    fun `outgoingFriendRequest stores target user metadata for pending list`() {
+        val pending = OutgoingFriendRequest(
+            toUid = "uid_target_1",
+            toUsername = "Siti_99",
+            toNama = "Siti Aminah",
+            toPin = "SVJT8B",
+            createdAt = 1_750_000_000_000L
+        )
+        assertEquals("uid_target_1", pending.toUid)
+        assertEquals("Siti_99", pending.toUsername)
+        assertEquals("Siti Aminah", pending.toNama)
+        assertEquals("SVJT8B", pending.toPin)
+        assertEquals("", pending.toFoto)
     }
 }

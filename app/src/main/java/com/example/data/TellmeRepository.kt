@@ -6,6 +6,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.ChildEventListener
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
+import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
 import com.google.firebase.messaging.FirebaseMessaging
@@ -774,6 +775,78 @@ class TellmeRepository(
             }
         }
 
+    suspend fun fetchOutgoingFriendRequests(myUid: String): Result<List<OutgoingFriendRequest>> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (myUid.isBlank()) return@withContext Result.success(emptyList())
+                val database = requireDatabase()
+                val snap = database.getReference("users").child(myUid)
+                    .child("friend_requests_out").get().awaitResult()
+                if (!snap.exists()) {
+                    return@withContext Result.success(emptyList())
+                }
+                val friendSnap = runCatching {
+                    database.getReference("users").child(myUid).child("friends").get().awaitResult()
+                }.getOrNull()
+                val alreadyFriendSet = buildSet {
+                    friendSnap?.children?.forEach { c ->
+                        val k = c.key.orEmpty()
+                        if (k.isNotBlank() && (c.value == true || c.value?.toString() == "true")) {
+                            add(k)
+                        }
+                    }
+                }
+                val pendingEntries = snap.children.mapNotNull { child ->
+                    val toUid = child.key.orEmpty()
+                    if (toUid.isBlank() || toUid == myUid || child.value == null || toUid in alreadyFriendSet) {
+                        null
+                    } else {
+                        val ts = child.readLong("createdAt", 0L)
+                        toUid to ts
+                    }
+                }
+                if (pendingEntries.isEmpty()) {
+                    return@withContext Result.success(emptyList())
+                }
+                val items = coroutineScope {
+                    pendingEntries.map { (toUid, ts) ->
+                        async {
+                            val profile = fetchUserProfile(toUid, useCache = true).getOrNull()
+                            OutgoingFriendRequest(
+                                toUid = toUid,
+                                toUsername = profile?.username?.takeIf { it.isNotBlank() }
+                                    ?: "User (${toUid.take(6)})",
+                                toNama = profile?.nama.orEmpty(),
+                                toFoto = profile?.foto.orEmpty(),
+                                toPin = profile?.pin.orEmpty(),
+                                createdAt = ts
+                            )
+                        }
+                    }.awaitAll()
+                }.sortedBy { it.toUsername.lowercase() }
+                Result.success(items)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun cancelOutgoingFriendRequest(myUid: String, targetUid: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (myUid.isBlank() || targetUid.isBlank()) return@withContext Result.success(Unit)
+                val database = requireDatabase()
+                database.getReference("users").child(myUid).child("friend_requests_out")
+                    .child(targetUid).removeValue().awaitResult()
+                runCatching {
+                    database.getReference("users").child(targetUid).child("friend_requests_in")
+                        .child(myUid).removeValue().awaitResult()
+                }
+                Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
     suspend fun blockUser(myUid: String, targetUid: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
@@ -1183,15 +1256,28 @@ class TellmeRepository(
         }.getOrNull()
     }
 
+    private fun logCallDebug(ref: DatabaseReference, database: FirebaseDatabase? = databaseOrNull()) {
+        val currentUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
+        val url = database?.databaseURL ?: TellmeDatabase.DATABASE_URL
+        val msg = "CALL DEBUG path=${ref.path} uid=${currentUser?.uid} email=${currentUser?.email} dbUrl=$url"
+        Log.d("TellmeCall", msg)
+        println(msg)
+    }
+
     fun observeIncomingCall(myUid: String): Flow<VoipCallSession?> = callbackFlow {
         val db = databaseOrNull()
         if (db == null || myUid.isBlank()) {
+            val currentUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
+            val msg = "CALL DEBUG path=/voip_calls uid=${currentUser?.uid} email=${currentUser?.email} dbUrl=${TellmeDatabase.DATABASE_URL} (listener skipped: myUidBlank=${myUid.isBlank()} dbNull=${db == null})"
+            Log.w("TellmeCall", msg)
+            println(msg)
             close()
             return@callbackFlow
         }
 
+        val callsRef = db.getReference("voip_calls")
         val incomingRef = db.getReference("users/$myUid/incoming_call")
-        val callsQuery = db.getReference("voip_calls").orderByChild("calleeUid").equalTo(myUid)
+        val callsQuery = callsRef.orderByChild("calleeUid").equalTo(myUid)
 
         fun handleSessionSnapshot(snapshot: DataSnapshot) {
             val session = parseCallSnapshot(snapshot)
@@ -1211,7 +1297,9 @@ class TellmeRepository(
                     trySend(null)
                     return
                 }
-                db.getReference("voip_calls").child(callId).get()
+                val sessionRef = callsRef.child(callId)
+                logCallDebug(sessionRef, db)
+                sessionRef.get()
                     .addOnSuccessListener { callSnap ->
                         val session = parseCallSnapshot(callSnap)
                         if (session != null &&
@@ -1226,9 +1314,18 @@ class TellmeRepository(
                             trySend(null)
                         }
                     }
+                    .addOnFailureListener { err ->
+                        val msg = "CALL DEBUG read failed path=${sessionRef.path} error=${err.message}"
+                        Log.e("TellmeCall", msg, err)
+                        println(msg)
+                    }
             }
 
-            override fun onCancelled(error: DatabaseError) = Unit
+            override fun onCancelled(error: DatabaseError) {
+                val msg = "CALL DEBUG listener cancelled path=${incomingRef.path} code=${error.code} message=${error.message}"
+                Log.e("TellmeCall", msg, error.toException())
+                println(msg)
+            }
         }
 
         val callsChildListener = object : ChildEventListener {
@@ -1242,9 +1339,15 @@ class TellmeRepository(
 
             override fun onChildRemoved(snapshot: DataSnapshot) = Unit
             override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
-            override fun onCancelled(error: DatabaseError) = Unit
+            override fun onCancelled(error: DatabaseError) {
+                val msg = "CALL DEBUG listener cancelled path=${callsRef.path} code=${error.code} message=${error.message}"
+                Log.e("TellmeCall", msg, error.toException())
+                println(msg)
+            }
         }
 
+        logCallDebug(callsRef, db)
+        logCallDebug(incomingRef, db)
         incomingRef.addValueEventListener(incomingListener)
         callsQuery.addChildEventListener(callsChildListener)
 
@@ -1270,8 +1373,13 @@ class TellmeRepository(
                 }
             }
 
-            override fun onCancelled(error: DatabaseError) = Unit
+            override fun onCancelled(error: DatabaseError) {
+                val msg = "CALL DEBUG session listener cancelled path=${ref.path} code=${error.code} message=${error.message}"
+                Log.e("TellmeCall", msg, error.toException())
+                println(msg)
+            }
         }
+        logCallDebug(ref, db)
         ref.addValueEventListener(listener)
         awaitClose { runCatching { ref.removeEventListener(listener) } }
     }
@@ -1283,6 +1391,24 @@ class TellmeRepository(
             return@callbackFlow
         }
         val ref = db.getReference("users/$myUid/friend_requests_in")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                trySend(System.currentTimeMillis())
+            }
+
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
+
+    fun observeOutgoingFriendRequestsSignal(myUid: String): Flow<Long> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || myUid.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference("users/$myUid/friend_requests_out")
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 trySend(System.currentTimeMillis())
@@ -1412,6 +1538,16 @@ class TellmeRepository(
         callType: VoipCallType = VoipCallType.AUDIO
     ): Result<VoipCallSession> = withContext(Dispatchers.IO) {
         try {
+            val activeDb = databaseOrNull()
+            if (activeDb != null) {
+                logCallDebug(activeDb.getReference("voip_calls"), activeDb)
+            } else {
+                val u = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
+                val msg = "CALL DEBUG path=/voip_calls uid=${u?.uid} email=${u?.email} dbUrl=${TellmeDatabase.DATABASE_URL}"
+                Log.d("TellmeCall", msg)
+                println(msg)
+            }
+
             val authUid = runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull()
             val authCheckMsg = "AUTH CHECK uid=$authUid dbUrl=${TellmeDatabase.DATABASE_URL}"
             Log.d("TellmeCall", authCheckMsg)
@@ -1427,8 +1563,9 @@ class TellmeRepository(
                 )
             runCatching { firebaseUser.getIdToken(false).awaitResult() }
 
-            val activeDb = databaseOrNull()
-                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap."))
+            if (activeDb == null) {
+                return@withContext Result.failure(IllegalStateException("Firebase Database belum siap."))
+            }
 
             if (isUserBlockedSdk(activeDb, caller.uid, callee.uid) ||
                 isUserBlockedSdk(activeDb, callee.uid, caller.uid)
@@ -1486,10 +1623,24 @@ class TellmeRepository(
             if (callerFcm.isNotBlank()) payload["callerFcmToken"] = callerFcm
             if (calleeFcm.isNotBlank()) payload["calleeFcmToken"] = calleeFcm
 
-            activeDb.getReference("voip_calls").child(callId).setValue(payload).awaitResult()
-            activeDb.getReference("users").child(callee.uid).child("incoming_call").setValue(callId).awaitResult()
+            val callRef = activeDb.getReference("voip_calls").child(callId)
+            logCallDebug(callRef, activeDb)
+            callRef.setValue(payload).awaitResult()
+
+            val incomingRef = activeDb.getReference("users").child(callee.uid).child("incoming_call")
+            logCallDebug(incomingRef, activeDb)
+            runCatching {
+                incomingRef.setValue(callId).awaitResult()
+            }.onFailure { err ->
+                val msg = "CALL DEBUG secondary incoming_call write failed path=${incomingRef.path} error=${err.message}"
+                Log.w("TellmeCall", msg, err)
+                println(msg)
+            }
             Result.success(session)
         } catch (e: Exception) {
+            val msg = "CALL DEBUG initiateVoipCall failed error=${e.message}"
+            Log.e("TellmeCall", msg, e)
+            println(msg)
             Result.failure(e)
         }
     }

@@ -120,9 +120,14 @@
     <string name="friend_requests_title">Permintaan Pertemanan Masuk</string>
     <string name="friend_request_accept">Terima</string>
     <string name="friend_request_decline">Tolak</string>
+    <string name="pending_friend_requests_title">Pending Request (Menunggu Persetujuan)</string>
+    <string name="pending_friend_request_badge">Menunggu persetujuan</string>
+    <string name="pending_friend_request_cancel">Batalkan</string>
     <string name="blocked_users_title">Pengguna Diblokir</string>
     <string name="block_user_action">Blokir Pengguna</string>
     <string name="unblock_user_action">Buka Blokir</string>
+    <string name="action_copy_text">Salin Teks</string>
+    <string name="chat_text_copied">Teks chat disalin</string>
     <string name="action_save_device">Simpan ke Perangkat</string>
     <string name="action_forward">Teruskan</string>
     <string name="action_delete">Hapus Pesan</string>

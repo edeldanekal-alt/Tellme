@@ -1,6 +1,7 @@
 package com.example.data
 
 import com.google.firebase.FirebaseApp
+import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.FirebaseDatabase
 
 /**
@@ -26,3 +27,9 @@ object TellmeDatabase {
  */
 val db: FirebaseDatabase
     get() = TellmeDatabase.db
+
+val FirebaseDatabase.databaseURL: String
+    get() = TellmeDatabase.DATABASE_URL
+
+val DatabaseReference.path: String
+    get() = "/" + toString().removePrefix(TellmeDatabase.DATABASE_URL).trimStart('/')

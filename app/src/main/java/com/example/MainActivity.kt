@@ -617,6 +617,7 @@ class MainActivity : ComponentActivity() {
                                 onAddFriendClick = viewModel::addFriend,
                                 onAcceptFriendRequest = viewModel::acceptFriendRequest,
                                 onDeclineFriendRequest = viewModel::declineFriendRequest,
+                                onCancelOutgoingFriendRequest = viewModel::cancelOutgoingFriendRequest,
                                 onBlockFriend = viewModel::blockUser,
                                 onUnblockUser = viewModel::unblockUser,
                                 onCreateGroup = viewModel::createGroup,

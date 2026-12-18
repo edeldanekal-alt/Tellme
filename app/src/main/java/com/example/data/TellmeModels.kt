@@ -33,6 +33,15 @@ data class FriendRequest(
     val createdAt: Long = 0L
 )
 
+data class OutgoingFriendRequest(
+    val toUid: String,
+    val toUsername: String,
+    val toNama: String = "",
+    val toFoto: String = "",
+    val toPin: String = "",
+    val createdAt: Long = 0L
+)
+
 data class TellmeGroup(
     val groupId: String = "",
     val name: String = "",

@@ -22,6 +22,7 @@ import com.example.data.GoogleDriveBackupHelper
 import com.example.data.GroupInvite
 import com.example.data.MediaAttachmentHelper
 import com.example.data.MessageDeliveryState
+import com.example.data.OutgoingFriendRequest
 import com.example.data.PinGenerator
 import com.example.data.PrivateMessage
 import com.example.data.TellmeCrypto
@@ -123,6 +124,7 @@ data class TellmeUiState(
     // Friends, Requests & Blocklist
     val friends: List<TellmeUser> = emptyList(),
     val incomingFriendRequests: List<FriendRequest> = emptyList(),
+    val outgoingFriendRequests: List<OutgoingFriendRequest> = emptyList(),
     val blockedUsers: List<TellmeUser> = emptyList(),
     val isLoadingFriends: Boolean = false,
     val addFriendInput: String = "",
@@ -193,6 +195,7 @@ class ChatViewModel @JvmOverloads constructor(
     private var activeCallObserverJob: Job? = null
     private var friendsSignalObserverJob: Job? = null
     private var requestsSignalObserverJob: Job? = null
+    private var outgoingRequestsSignalObserverJob: Job? = null
     private var privateRoomsObserverJob: Job? = null
     private var observedPrivateRoomsKey: String = ""
     private var userGroupsObserverJob: Job? = null
@@ -367,6 +370,8 @@ class ChatViewModel @JvmOverloads constructor(
         friendsSignalObserverJob = null
         requestsSignalObserverJob?.cancel()
         requestsSignalObserverJob = null
+        outgoingRequestsSignalObserverJob?.cancel()
+        outgoingRequestsSignalObserverJob = null
         privateRoomsObserverJob?.cancel()
         privateRoomsObserverJob = null
         observedPrivateRoomsKey = ""
@@ -395,6 +400,14 @@ class ChatViewModel @JvmOverloads constructor(
         // 2. Firebase SDK Real-Time Friend Request Listener
         requestsSignalObserverJob = viewModelScope.launch {
             repository.observeIncomingFriendRequestsSignal(user.uid).collect {
+                val activeUser = _uiState.value.currentUser ?: return@collect
+                refreshFriendsAndRequests(activeUser.uid)
+            }
+        }
+
+        // 2b. Firebase SDK Real-Time Outgoing Pending Friend Request Listener
+        outgoingRequestsSignalObserverJob = viewModelScope.launch {
+            repository.observeOutgoingFriendRequestsSignal(user.uid).collect {
                 val activeUser = _uiState.value.currentUser ?: return@collect
                 refreshFriendsAndRequests(activeUser.uid)
             }
@@ -1259,6 +1272,36 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    fun cancelOutgoingFriendRequest(request: OutgoingFriendRequest) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val result = repository.cancelOutgoingFriendRequest(user.uid, request.toUid)
+            result.fold(
+                onSuccess = {
+                    _uiState.update {
+                        it.copy(
+                            toastFeedback = "Permintaan ke ${request.toUsername} dibatalkan",
+                            outgoingFriendRequests = it.outgoingFriendRequests.filterNot { r ->
+                                r.toUid == request.toUid
+                            }
+                        )
+                    }
+                    refreshFriendsAndRequests(user.uid)
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            toastFeedback = TellmeRepository.friendlyNetworkMessage(
+                                err,
+                                "Gagal membatalkan permintaan"
+                            )
+                        )
+                    }
+                }
+            )
+        }
+    }
+
     fun blockUser(target: TellmeUser) {
         val user = _uiState.value.currentUser ?: return
         viewModelScope.launch {
@@ -1337,20 +1380,22 @@ class ChatViewModel @JvmOverloads constructor(
         if (_uiState.value.friends.isEmpty()) {
             _uiState.update { it.copy(isLoadingFriends = true) }
         }
-        val (friendsRes, reqRes, blockedRes, groupsRes, invitesRes) = coroutineScope {
+        val (tuple5, outgoingRes) = coroutineScope {
             val fDeferred = async { repository.fetchFriends(myUid, useProfileCache = true) }
             val rDeferred = async { repository.fetchIncomingFriendRequests(myUid) }
             val bDeferred = async { repository.fetchBlockedUsers(myUid) }
             val gDeferred = async { repository.fetchUserGroups(myUid) }
             val iDeferred = async { repository.fetchIncomingGroupInvites(myUid) }
+            val outDeferred = async { repository.fetchOutgoingFriendRequests(myUid) }
             Tuple5(
                 fDeferred.await(),
                 rDeferred.await(),
                 bDeferred.await(),
                 gDeferred.await(),
                 iDeferred.await()
-            )
+            ) to outDeferred.await()
         }
+        val (friendsRes, reqRes, blockedRes, groupsRes, invitesRes) = tuple5
 
         friendsRes.fold(
             onSuccess = { list ->
@@ -1359,6 +1404,7 @@ class ChatViewModel @JvmOverloads constructor(
                     list.firstOrNull { it.uid == uid }
                 }
                 val newReqs = reqRes.getOrElse { _uiState.value.incomingFriendRequests }
+                val outgoingReqs = outgoingRes.getOrElse { _uiState.value.outgoingFriendRequests }
                 val blocked = blockedRes.getOrElse { _uiState.value.blockedUsers }
                 val groupsList = groupsRes.getOrElse { _uiState.value.groups }
                 val groupInvites = invitesRes.getOrElse { _uiState.value.incomingGroupInvites }
@@ -1459,6 +1505,7 @@ class ChatViewModel @JvmOverloads constructor(
                     state.copy(
                         friends = list,
                         incomingFriendRequests = newReqs,
+                        outgoingFriendRequests = outgoingReqs,
                         blockedUsers = blocked,
                         groups = groupsList,
                         incomingGroupInvites = groupInvites,
