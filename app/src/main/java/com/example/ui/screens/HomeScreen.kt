@@ -53,6 +53,7 @@ import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
@@ -118,8 +119,12 @@ import com.example.data.TellmeGroup
 import com.example.data.TellmeUser
 import com.example.data.VoipCallType
 import com.example.data.resolveEnglishGreeting
+import com.example.ui.GeminiChatSummary
 import com.example.ui.MainTab
 import com.example.ui.TellmeUiState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.example.ui.components.SparkleStarsOverlay
 import com.example.ui.components.TellmeUserAvatar
 import com.example.ui.components.copyPinToClipboard
@@ -157,6 +162,7 @@ fun HomeScreen(
     onStartVideoCallFromLog: (TellmeUser) -> Unit = {},
     onDeleteCallLog: (String) -> Unit = {},
     onDeleteRecentChats: (Set<String>) -> Unit = {},
+    latestGeminiChat: GeminiChatSummary? = null,
     onOpenAskGemini: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -471,7 +477,9 @@ fun HomeScreen(
                     onStartVoiceCallFromLog = onStartVoiceCallFromLog,
                     onStartVideoCallFromLog = onStartVideoCallFromLog,
                     onDeleteCallLog = onDeleteCallLog,
-                    onDeleteRecentChats = onDeleteRecentChats
+                    onDeleteRecentChats = onDeleteRecentChats,
+                    latestGeminiChat = latestGeminiChat,
+                    onOpenAskGemini = onOpenAskGemini
                 )
 
                 MainTab.GROUPS -> GroupsTabContent(
@@ -593,7 +601,9 @@ private fun ChatsTabContent(
     onStartVoiceCallFromLog: (TellmeUser) -> Unit,
     onStartVideoCallFromLog: (TellmeUser) -> Unit,
     onDeleteCallLog: (String) -> Unit,
-    onDeleteRecentChats: (Set<String>) -> Unit
+    onDeleteRecentChats: (Set<String>) -> Unit,
+    latestGeminiChat: GeminiChatSummary?,
+    onOpenAskGemini: () -> Unit
 ) {
     val context = LocalContext.current
     var showCallLogs by remember { mutableStateOf(false) }
@@ -1001,7 +1011,17 @@ private fun ChatsTabContent(
             }
         }
 
-        if (recentFriends.isNotEmpty()) {
+        val normalizedQuery = searchQuery.trim().lowercase()
+        val matchesGeminiSearch = normalizedQuery.isEmpty() ||
+            "gemini".contains(normalizedQuery) ||
+            "ask gemini".contains(normalizedQuery) ||
+            "ai".contains(normalizedQuery) ||
+            "assistant".contains(normalizedQuery) ||
+            "asisten".contains(normalizedQuery) ||
+            latestGeminiChat?.title?.lowercase()?.contains(normalizedQuery) == true ||
+            latestGeminiChat?.lastMessagePreview?.lowercase()?.contains(normalizedQuery) == true
+
+        if (recentFriends.isNotEmpty() || latestGeminiChat != null) {
             item(key = "recent_chats_search") {
                 OutlinedTextField(
                     value = searchQuery,
@@ -1050,6 +1070,20 @@ private fun ChatsTabContent(
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 4.dp)
                         .testTag("recent_chats_search_input")
+                )
+            }
+        }
+
+        // Pinned Ask Gemini conversation history always at the very top of Recent chats
+        if (matchesGeminiSearch && !isSelectionMode) {
+            item(key = "pinned_gemini_chat") {
+                PinnedGeminiChatRow(
+                    latestChat = latestGeminiChat,
+                    onClick = onOpenAskGemini
+                )
+                HorizontalDivider(
+                    color = TellmeThemeColors.divider,
+                    modifier = Modifier.padding(start = 78.dp)
                 )
             }
         }
@@ -1156,7 +1190,7 @@ private fun ChatsTabContent(
                 }
             }
 
-            filteredRecentFriends.isEmpty() -> {
+            filteredRecentFriends.isEmpty() && !matchesGeminiSearch -> {
                 item(key = "recent_chats_search_empty") {
                     Column(
                         modifier = Modifier
@@ -1275,6 +1309,117 @@ private fun ChatsTabContent(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun PinnedGeminiChatRow(
+    latestChat: GeminiChatSummary?,
+    onClick: () -> Unit
+) {
+    val timeLabel = remember(latestChat?.updatedAt) {
+        val ts = latestChat?.updatedAt ?: 0L
+        if (ts <= 0L) ""
+        else SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ts))
+    }
+    val subtitleText = when {
+        latestChat != null && latestChat.lastMessagePreview.isNotBlank() -> latestChat.lastMessagePreview
+        latestChat != null -> latestChat.title
+        else -> stringResource(id = R.string.ask_gemini_empty_subtitle)
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 68.dp)
+            .background(Color(0xFF6366F1).copy(alpha = 0.08f))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("recent_chats_pinned_gemini_row"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(50.dp)
+                .clip(CircleShape)
+                .background(
+                    Brush.linearGradient(
+                        listOf(Color(0xFF38BDF8), Color(0xFF6366F1), Color(0xFFA855F7))
+                    )
+                )
+                .border(1.dp, Color.White.copy(alpha = 0.45f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AutoAwesome,
+                contentDescription = stringResource(id = R.string.ask_gemini_label),
+                tint = Color.White,
+                modifier = Modifier.size(24.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (latestChat != null) latestChat.title else stringResource(id = R.string.ask_gemini_label),
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.5.sp
+                    ),
+                    color = TellmeThemeColors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color(0xFF6366F1).copy(alpha = 0.2f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PushPin,
+                            contentDescription = null,
+                            tint = Color(0xFF818CF8),
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = stringResource(id = R.string.ask_gemini_pinned_label),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = Color(0xFF818CF8),
+                            maxLines = 1
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                if (timeLabel.isNotEmpty()) {
+                    Text(
+                        text = timeLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                        color = TellmeThemeColors.textSecondary,
+                        maxLines = 1
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(3.dp))
+            Text(
+                text = subtitleText,
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                color = TellmeThemeColors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 

@@ -118,6 +118,14 @@
     <string name="ask_gemini_app_check_debug_hint">Token Firebase App Check untuk perangkat ini belum terdaftar. Salin debug token berikut lalu tambahkan di Firebase Console → App Check → Apps → Manage debug tokens:</string>
     <string name="ask_gemini_copy_debug_token">Salin Debug Token</string>
     <string name="ask_gemini_debug_token_copied">Debug token disalin</string>
+    <string name="ask_gemini_new_chat">Chat Baru</string>
+    <string name="ask_gemini_history">Riwayat Chat</string>
+    <string name="ask_gemini_history_empty">Belum ada riwayat chat Gemini</string>
+    <string name="ask_gemini_loading_history">Memuat riwayat…</string>
+    <string name="ask_gemini_pinned_label">Disematkan</string>
+    <string name="ask_gemini_delete_chat">Hapus Chat</string>
+    <string name="ask_gemini_delete_confirm">Hapus percakapan Gemini ini secara permanen?</string>
+    <string name="ask_gemini_delete_action">Hapus</string>
 
     <!-- Settings, Security, Drive Backup & About -->
     <string name="settings_title">Setting</string>

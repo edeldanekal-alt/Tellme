@@ -284,6 +284,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // Bind Ask Gemini local encrypted history to the active user account
+                LaunchedEffect(uiState.currentUser?.uid, firebaseUser?.uid) {
+                    askGeminiViewModel.bindUser(uiState.currentUser?.uid ?: firebaseUser?.uid)
+                }
+
                 // Request POST_NOTIFICATIONS on Android 13+ once user reaches authenticated home
                 LaunchedEffect(uiState.currentUser?.uid) {
                     if (uiState.currentUser != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -577,6 +582,11 @@ class MainActivity : ComponentActivity() {
                                 uiState = askGeminiState,
                                 onInputChanged = askGeminiViewModel::onInputChanged,
                                 onSendClick = { askGeminiViewModel.sendMessage() },
+                                onNewChat = askGeminiViewModel::startNewChat,
+                                onOpenHistory = askGeminiViewModel::openHistorySheet,
+                                onDismissHistory = askGeminiViewModel::dismissHistorySheet,
+                                onSelectChat = askGeminiViewModel::openChat,
+                                onDeleteChat = askGeminiViewModel::deleteChat,
                                 onClearConversation = askGeminiViewModel::clearConversation,
                                 onDismissError = askGeminiViewModel::dismissError,
                                 onBackClick = viewModel::closeAskGemini
@@ -711,6 +721,7 @@ class MainActivity : ComponentActivity() {
                                 onStartVideoCallFromLog = viewModel::startVideoCall,
                                 onDeleteCallLog = viewModel::deleteCallLog,
                                 onDeleteRecentChats = viewModel::deleteRecentChats,
+                                latestGeminiChat = askGeminiState.chatSummaries.firstOrNull(),
                                 onOpenAskGemini = viewModel::openAskGemini
                             )
                         }

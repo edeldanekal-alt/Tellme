@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -31,21 +32,35 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -56,15 +71,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import com.aistudio.tellme.kqmtxz.BuildConfig
 import com.aistudio.tellme.kqmtxz.R
 import com.example.getAppCheckDebugToken
 import com.example.ui.AskGeminiUiState
 import com.example.ui.GeminiChatMessage
+import com.example.ui.GeminiChatSummary
 import com.example.ui.GeminiChatUiStatus
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -73,25 +88,41 @@ import android.widget.Toast
 import com.example.ui.theme.TellmeErrorRed
 import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeThemeColors
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AskGeminiScreen(
     uiState: AskGeminiUiState,
     onInputChanged: (String) -> Unit,
     onSendClick: () -> Unit,
-    onClearConversation: () -> Unit,
+    onNewChat: () -> Unit = {},
+    onOpenHistory: () -> Unit = {},
+    onDismissHistory: () -> Unit = {},
+    onSelectChat: (String) -> Unit = {},
+    onDeleteChat: (String) -> Unit = {},
+    onClearConversation: () -> Unit = {},
     onDismissError: () -> Unit,
     onBackClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
+    var pendingDeleteChatId by remember { mutableStateOf<String?>(null) }
     val isBusy = uiState.status is GeminiChatUiStatus.Loading ||
         uiState.status is GeminiChatUiStatus.Streaming
 
-    BackHandler(onBack = onBackClick)
+    BackHandler {
+        if (uiState.showHistorySheet) {
+            onDismissHistory()
+        } else {
+            onBackClick()
+        }
+    }
 
-    LaunchedEffect(uiState.messages.size, uiState.messages.lastOrNull()?.text?.length) {
+    LaunchedEffect(uiState.activeChatId, uiState.messages.size, uiState.messages.lastOrNull()?.text?.length) {
         if (uiState.messages.isNotEmpty()) {
             listState.animateScrollToItem(uiState.messages.lastIndex)
         }
@@ -163,14 +194,41 @@ fun AskGeminiScreen(
                         color = Color.White.copy(alpha = 0.82f)
                     )
                 }
-                if (uiState.messages.isNotEmpty()) {
+                IconButton(
+                    onClick = onNewChat,
+                    modifier = Modifier.testTag("ask_gemini_new_chat_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AddComment,
+                        contentDescription = stringResource(id = R.string.ask_gemini_new_chat),
+                        tint = Color.White
+                    )
+                }
+                IconButton(
+                    onClick = onOpenHistory,
+                    modifier = Modifier.testTag("ask_gemini_history_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.History,
+                        contentDescription = stringResource(id = R.string.ask_gemini_history),
+                        tint = Color.White
+                    )
+                }
+                if (uiState.activeChatId != null || uiState.messages.isNotEmpty()) {
                     IconButton(
-                        onClick = onClearConversation,
+                        onClick = {
+                            val id = uiState.activeChatId
+                            if (id != null) {
+                                pendingDeleteChatId = id
+                            } else {
+                                onClearConversation()
+                            }
+                        },
                         modifier = Modifier.testTag("ask_gemini_clear_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = stringResource(id = R.string.ask_gemini_clear),
+                            contentDescription = stringResource(id = R.string.ask_gemini_delete_chat),
                             tint = Color.White
                         )
                     }
@@ -262,7 +320,29 @@ fun AskGeminiScreen(
 
         // Messages List
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (uiState.messages.isEmpty()) {
+            if (uiState.isLoadingHistory && uiState.messages.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 28.dp)
+                        .testTag("ask_gemini_history_loading"),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = Color(0xFF818CF8),
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(34.dp)
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = stringResource(id = R.string.ask_gemini_loading_history),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TellmeThemeColors.textSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else if (uiState.messages.isEmpty()) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -422,6 +502,237 @@ fun AskGeminiScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Chat History Bottom Sheet
+    if (uiState.showHistorySheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = onDismissHistory,
+            sheetState = sheetState,
+            containerColor = TellmeThemeColors.surfaceScreenBg,
+            contentColor = TellmeThemeColors.textPrimary,
+            modifier = Modifier.testTag("ask_gemini_history_sheet")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = stringResource(id = R.string.ask_gemini_history),
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = TellmeThemeColors.textPrimary
+                    )
+                    TextButton(
+                        onClick = {
+                            onDismissHistory()
+                            onNewChat()
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("ask_gemini_sheet_new_chat")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AddComment,
+                            contentDescription = null,
+                            tint = Color(0xFF818CF8),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(id = R.string.ask_gemini_new_chat),
+                            color = Color(0xFF818CF8),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                if (uiState.chatSummaries.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(id = R.string.ask_gemini_history_empty),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TellmeThemeColors.textSecondary
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 420.dp)
+                            .testTag("ask_gemini_history_list"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(items = uiState.chatSummaries, key = { it.chatId }) { summary ->
+                            val isActive = summary.chatId == uiState.activeChatId
+                            GeminiHistoryRow(
+                                summary = summary,
+                                isActive = isActive,
+                                onSelect = { onSelectChat(summary.chatId) },
+                                onDelete = { pendingDeleteChatId = summary.chatId }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Delete Chat Confirmation Dialog
+    val deleteTargetId = pendingDeleteChatId
+    if (deleteTargetId != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDeleteChatId = null },
+            containerColor = TellmeThemeColors.surfaceScreenBg,
+            title = {
+                Text(
+                    text = stringResource(id = R.string.ask_gemini_delete_chat),
+                    color = TellmeThemeColors.textPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(id = R.string.ask_gemini_delete_confirm),
+                    color = TellmeThemeColors.textSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDeleteChatId = null
+                        onDeleteChat(deleteTargetId)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TellmeErrorRed),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("ask_gemini_confirm_delete_button")
+                ) {
+                    Text(
+                        text = stringResource(id = R.string.ask_gemini_delete_action),
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteChatId = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(
+                        text = stringResource(id = R.string.confirm_cancel),
+                        color = TellmeThemeColors.textSecondary
+                    )
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun GeminiHistoryRow(
+    summary: GeminiChatSummary,
+    isActive: Boolean,
+    onSelect: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val timeLabel = remember(summary.updatedAt) {
+        if (summary.updatedAt <= 0L) ""
+        else SimpleDateFormat("dd MMM HH:mm", Locale.getDefault()).format(Date(summary.updatedAt))
+    }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (isActive) Color(0xFF6366F1).copy(alpha = 0.16f) else TellmeThemeColors.glassCard,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                color = if (isActive) Color(0xFF818CF8) else TellmeThemeColors.borderGreen,
+                shape = RoundedCornerShape(14.dp)
+            )
+            .clickable(onClick = onSelect)
+            .testTag("ask_gemini_history_item_${summary.chatId}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = Color(0xFF6366F1).copy(alpha = 0.2f),
+                modifier = Modifier.size(36.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = Color(0xFF818CF8),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = summary.title,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = TellmeThemeColors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (timeLabel.isNotEmpty()) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = timeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TellmeThemeColors.textSecondary,
+                            maxLines = 1
+                        )
+                    }
+                }
+                if (summary.lastMessagePreview.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = summary.lastMessagePreview,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TellmeThemeColors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.testTag("ask_gemini_delete_item_${summary.chatId}")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = stringResource(id = R.string.ask_gemini_delete_chat),
+                    tint = TellmeErrorRed,
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
     }
