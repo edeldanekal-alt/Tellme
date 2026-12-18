@@ -33,10 +33,10 @@ private val TellmeLightColorScheme = lightColorScheme(
 
 private val TellmeDarkColorScheme = darkColorScheme(
     primary = TellmeDarkAccentGreen,
-    onPrimary = Color(0xFF04261B),
-    primaryContainer = Color(0xFF0E5A42),
+    onPrimary = Color(0xFF031525),
+    primaryContainer = Color(0xFF123659),
     onPrimaryContainer = TellmeDarkTextPrimary,
-    secondary = TellmeSendGreen,
+    secondary = Color(0xFF0EA5E9),
     onSecondary = Color.White,
     tertiary = TellmeMintOnline,
     background = TellmeDarkBg,
@@ -101,6 +101,11 @@ object TellmeThemeColors {
         @ReadOnlyComposable
         get() = if (LocalTellmeDarkTheme.current) TellmeDarkBorder else TellmeGlassBorderGreen
 
+    val glassHighlight: Color
+        @Composable
+        @ReadOnlyComposable
+        get() = if (LocalTellmeDarkTheme.current) TellmeDarkCrystalSheen else TellmeGlassHighlight
+
     val divider: Color
         @Composable
         @ReadOnlyComposable
@@ -116,11 +121,18 @@ object TellmeThemeColors {
         @ReadOnlyComposable
         get() = if (LocalTellmeDarkTheme.current) TellmeDarkBubbleMineBrush else TellmeGlossyBubbleMineBrush
 
+    val actionBrush: Brush
+        @Composable
+        @ReadOnlyComposable
+        get() = if (LocalTellmeDarkTheme.current) TellmeDarkCrystalActionBrush else TellmeGlossyActionBrush
+
     val listBgBrush: Brush
         @Composable
         @ReadOnlyComposable
         get() = if (LocalTellmeDarkTheme.current) {
-            Brush.verticalGradient(colors = listOf(TellmeDarkBg, Color(0xFF06100C)))
+            Brush.verticalGradient(
+                colors = listOf(TellmeDarkBg, Color(0xFF0A162B), Color(0xFF050B16))
+            )
         } else {
             Brush.verticalGradient(colors = listOf(TellmeChatWallpaper.copy(alpha = 0.6f), Color.White))
         }

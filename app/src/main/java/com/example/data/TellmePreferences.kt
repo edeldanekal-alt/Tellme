@@ -33,10 +33,38 @@ enum class TellmeRingtone(val id: String, val label: String, val description: St
 
 enum class AppThemeMode(val id: String, val label: String) {
     DEFAULT("default", "Default (Glass Glossy Green)"),
-    DARK("dark", "Dark (Mode Gelap)");
+    DARK("dark", "Dark Crystal Glossy Modern");
 
     companion object {
         fun fromId(id: String?): AppThemeMode {
+            return entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: DEFAULT
+        }
+    }
+}
+
+enum class ChatBackgroundStyle(
+    val id: String,
+    val label: String,
+    val description: String,
+    val isDarkArtwork: Boolean = false
+) {
+    DEFAULT("default", "Polos Bawaan", "Kanvas kaca lembut khas Tellme", false),
+    CRYSTAL_MIST("crystal_mist", "Crystal Mist", "Faset kristal mint & biru es lembut", false),
+    AURORA_SILK("aurora_silk", "Aurora Silk", "Gelombang sutra pastel cyan & hijau laut", false),
+    BOTANICAL_DEW("botanical_dew", "Botanical Dew", "Siluet daun sage lembut bernuansa teduh", false),
+    SUNSET_PEARL("sunset_pearl", "Sunset Pearl", "Kabut mutiara lavender & krem lembut", false),
+    OBSIDIAN_NEBULA("obsidian_nebula", "Obsidian Crystal", "Prisma kristal gelap mewah kontras tinggi", true);
+
+    companion object {
+        val WALLPAPER_CHOICES: List<ChatBackgroundStyle> = listOf(
+            CRYSTAL_MIST,
+            AURORA_SILK,
+            BOTANICAL_DEW,
+            SUNSET_PEARL,
+            OBSIDIAN_NEBULA
+        )
+
+        fun fromId(id: String?): ChatBackgroundStyle {
             return entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: DEFAULT
         }
     }
@@ -64,6 +92,7 @@ class TellmePreferences(private val context: Context) {
     private val keyMessageRingtone = stringPreferencesKey("incoming_ringtone_id")
     private val keyCallRingtone = stringPreferencesKey("incoming_call_ringtone_id")
     private val keyTheme = stringPreferencesKey("app_theme_mode")
+    private val keyChatBg = stringPreferencesKey("chat_background_style")
     private val keyLockEnabled = booleanPreferencesKey("app_lock_enabled")
     private val keyLockMode = stringPreferencesKey("app_lock_mode")
     private val keyLockSalt = stringPreferencesKey("app_lock_salt")
@@ -86,6 +115,10 @@ class TellmePreferences(private val context: Context) {
         AppThemeMode.fromId(prefs[keyTheme])
     }
 
+    val chatBackgroundFlow: Flow<ChatBackgroundStyle> = context.tellmeDataStore.data.map { prefs ->
+        ChatBackgroundStyle.fromId(prefs[keyChatBg])
+    }
+
     val appLockConfigFlow: Flow<AppLockConfig> = context.tellmeDataStore.data.map { prefs ->
         val enabled = prefs[keyLockEnabled] ?: false
         val salt = prefs[keyLockSalt].orEmpty()
@@ -106,6 +139,12 @@ class TellmePreferences(private val context: Context) {
         context.tellmeDataStore.data.map { prefs ->
             prefs[hiddenMessagesKey(uid)] ?: emptySet()
         }
+
+    suspend fun getHiddenMessageIdsSnapshot(uid: String): Set<String> {
+        return runCatching {
+            context.tellmeDataStore.data.first()[hiddenMessagesKey(uid)] ?: emptySet()
+        }.getOrDefault(emptySet())
+    }
 
     suspend fun isExplicitlySignedOut(): Boolean {
         return runCatching {
@@ -134,6 +173,12 @@ class TellmePreferences(private val context: Context) {
     suspend fun setThemeMode(mode: AppThemeMode) {
         context.tellmeDataStore.edit { prefs ->
             prefs[keyTheme] = mode.id
+        }
+    }
+
+    suspend fun setChatBackground(style: ChatBackgroundStyle) {
+        context.tellmeDataStore.edit { prefs ->
+            prefs[keyChatBg] = style.id
         }
     }
 

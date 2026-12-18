@@ -3,7 +3,7 @@ package com.example.ui.theme
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 
-// Modern Glass Glossy Green Theme Tokens
+// Modern Glass Glossy Green Theme Tokens (Default)
 val TellmeDarkGreen = Color(0xFF064E3B)       // Deep emerald forest
 val TellmeGlossyGreenMid = Color(0xFF047857)  // Luminous jade
 val TellmeTealGreen = Color(0xFF0D9488)       // Emerald teal highlight
@@ -17,7 +17,7 @@ val TellmeGlassCard = Color(0xEBFFFFFF)       // 92% crisp glass card
 val TellmeGlassGreenTint = Color(0xE0DCFCE7)  // Frosted mint glass
 val TellmeGlassBorderLight = Color(0x80FFFFFF)
 val TellmeGlassBorderGreen = Color(0x6610B981)
-val TellmeGlassHighlight = Color(0x40FFFFFF)
+val TellmeGlassHighlight = Color(0x52FFFFFF)
 
 // Chat Canvas & Bubbles (Glossy Emerald Glass)
 val TellmeChatWallpaper = Color(0xFFE7F3EC)   // Soft misty sage-mint glass canvas
@@ -31,22 +31,23 @@ val TellmeIncomingBubble = Color(0xF0FFFFFF)  // Frosted white incoming bubble
 
 val TellmeTextPrimary = Color(0xFF0F241D)
 val TellmeTextSecondary = Color(0xFF527165)
-val TellmeReadTickBlue = Color(0xFF0EA5E9)
+val TellmeReadTickBlue = Color(0xFF38BDF8)
 val TellmeDivider = Color(0xFFD1E7DC)
 val TellmeErrorRed = Color(0xFFDC2626)
 val TellmeOfflineGray = Color(0xFF94A3B8)
 
-// Dark Emerald Glass Mode Tokens
-val TellmeDarkBg = Color(0xFF091410)
-val TellmeDarkSurface = Color(0xFF11211B)
-val TellmeDarkCard = Color(0xE6162B23)
-val TellmeDarkSoftMint = Color(0xFF18362B)
-val TellmeDarkIncomingBubble = Color(0xEB1A3028)
-val TellmeDarkBorder = Color(0x662DD4BF)
-val TellmeDarkDivider = Color(0xFF213C32)
-val TellmeDarkTextPrimary = Color(0xFFEAF7F1)
-val TellmeDarkTextSecondary = Color(0xFF9BBBAE)
-val TellmeDarkAccentGreen = Color(0xFF34D399)
+// Dark Crystal Glossy Modern Mode Tokens (Obsidian + Ice Cyan Crystal)
+val TellmeDarkBg = Color(0xFF050A14)
+val TellmeDarkSurface = Color(0xFF0B1426)
+val TellmeDarkCard = Color(0xE6101C34)
+val TellmeDarkSoftMint = Color(0xFF132544)
+val TellmeDarkIncomingBubble = Color(0xEB15233E)
+val TellmeDarkBorder = Color(0x8038BDF8)
+val TellmeDarkCrystalSheen = Color(0x47E0F2FE)
+val TellmeDarkDivider = Color(0xFF1E3254)
+val TellmeDarkTextPrimary = Color(0xFFF0F7FF)
+val TellmeDarkTextSecondary = Color(0xFF9DB4D4)
+val TellmeDarkAccentGreen = Color(0xFF38BDF8)
 
 // Glossy Gradient Brushes
 val TellmeGlossyHeaderBrush = Brush.verticalGradient(
@@ -59,9 +60,9 @@ val TellmeGlossyHeaderBrush = Brush.verticalGradient(
 
 val TellmeDarkHeaderBrush = Brush.verticalGradient(
     colors = listOf(
-        Color(0xFF032C21),
-        Color(0xFF054232),
-        Color(0xFF085C53)
+        Color(0xFF040B1A),
+        Color(0xFF0B1D3B),
+        Color(0xFF0F3559)
     )
 )
 
@@ -70,6 +71,14 @@ val TellmeGlossyActionBrush = Brush.verticalGradient(
         Color(0xFF34D399),
         Color(0xFF10B981),
         Color(0xFF059669)
+    )
+)
+
+val TellmeDarkCrystalActionBrush = Brush.verticalGradient(
+    colors = listOf(
+        Color(0xFF38BDF8),
+        Color(0xFF0EA5E9),
+        Color(0xFF0284C7)
     )
 )
 
@@ -82,8 +91,8 @@ val TellmeGlossyBubbleMineBrush = Brush.verticalGradient(
 
 val TellmeDarkBubbleMineBrush = Brush.verticalGradient(
     colors = listOf(
-        Color(0xFF0E5A42),
-        Color(0xFF0A4734)
+        Color(0xFF164E63),
+        Color(0xFF0C3554)
     )
 )
 

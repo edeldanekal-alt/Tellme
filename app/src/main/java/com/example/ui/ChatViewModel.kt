@@ -12,6 +12,7 @@ import com.example.data.AttachmentType
 import com.example.data.CallLogDirection
 import com.example.data.CallLogEntry
 import com.example.data.ChatAttachment
+import com.example.data.ChatBackgroundStyle
 import com.example.data.ChatMessage
 import com.example.data.FirebasePushIdDecoder
 import com.example.data.ForwardPayload
@@ -78,6 +79,7 @@ data class TellmeUiState(
     val selectedRingtone: TellmeRingtone = TellmeRingtone.DEFAULT_MESSAGE,
     val selectedCallRingtone: TellmeRingtone = TellmeRingtone.DEFAULT_CALL,
     val themeMode: AppThemeMode = AppThemeMode.DEFAULT,
+    val chatBackground: ChatBackgroundStyle = ChatBackgroundStyle.DEFAULT,
 
     // App Lock (PIN 6 Digit / Password)
     val appLockConfig: AppLockConfig = AppLockConfig(),
@@ -139,6 +141,7 @@ data class TellmeUiState(
     val privateMessageInput: String = "",
     val isSendingPrivate: Boolean = false,
     val isInitialPrivateLoading: Boolean = false,
+    val isPrivateFriendTyping: Boolean = false,
     val privateChatError: String? = null
 )
 
@@ -162,6 +165,8 @@ class ChatViewModel @JvmOverloads constructor(
     private var activeAuthUid: String? = null
     private var hiddenMessagesJob: Job? = null
     private var bannerDismissJob: Job? = null
+    private var typingIdleJob: Job? = null
+    private var lastTypingSentMillis: Long = 0L
     private var appLockInitialized = false
     private var suppressNextBackgroundLock = false
 
@@ -206,6 +211,12 @@ class ChatViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             preferences.themeModeFlow.collect { mode ->
                 _uiState.update { it.copy(themeMode = mode) }
+            }
+        }
+
+        viewModelScope.launch {
+            preferences.chatBackgroundFlow.collect { bg ->
+                _uiState.update { it.copy(chatBackground = bg) }
             }
         }
 
@@ -259,7 +270,8 @@ class ChatViewModel @JvmOverloads constructor(
 
                     pollVoipCallState(user)
                 }
-                delay(2000L)
+                val delayMs = if (_uiState.value.activePrivateFriend != null) 1400L else 2000L
+                delay(delayMs)
             }
         }
     }
@@ -320,6 +332,7 @@ class ChatViewModel @JvmOverloads constructor(
                     selectedRingtone = state.selectedRingtone,
                     selectedCallRingtone = state.selectedCallRingtone,
                     themeMode = state.themeMode,
+                    chatBackground = state.chatBackground,
                     appLockConfig = state.appLockConfig,
                     isAppLocked = false,
                     lastBackupMillis = state.lastBackupMillis
@@ -356,10 +369,21 @@ class ChatViewModel @JvmOverloads constructor(
             val result = repository.fetchUserProfile(uid)
             result.fold(
                 onSuccess = { profile ->
+                    val combinedHidden = if (profile != null) {
+                        val localHidden = preferences.getHiddenMessageIdsSnapshot(profile.uid)
+                        val remoteHidden = repository.fetchHiddenMessageIds(profile.uid).getOrNull().orEmpty()
+                        if (remoteHidden.isNotEmpty()) {
+                            preferences.hideMessagesForUser(profile.uid, remoteHidden)
+                        }
+                        localHidden + remoteHidden
+                    } else {
+                        emptySet()
+                    }
                     _uiState.update {
                         it.copy(
                             isProfileLoading = false,
                             currentUser = profile?.copy(isOnline = true),
+                            hiddenMessageIds = it.hiddenMessageIds + combinedHidden,
                             showProfileCreatedBanner = false,
                             profileLoadError = null
                         )
@@ -370,10 +394,6 @@ class ChatViewModel @JvmOverloads constructor(
                             isOnline = true,
                             stealthMode = profile.stealthMode
                         )
-                        val remoteHidden = repository.fetchHiddenMessageIds(profile.uid).getOrNull()
-                        if (!remoteHidden.isNullOrEmpty()) {
-                            preferences.hideMessagesForUser(profile.uid, remoteHidden)
-                        }
                         refreshCallLogs(profile.uid)
                         refreshFriendsAndRequests(profile.uid)
                         refreshPublicMessages(profile)
@@ -517,6 +537,12 @@ class ChatViewModel @JvmOverloads constructor(
     fun selectThemeMode(mode: AppThemeMode) {
         viewModelScope.launch {
             preferences.setThemeMode(mode)
+        }
+    }
+
+    fun selectChatBackground(style: ChatBackgroundStyle) {
+        viewModelScope.launch {
+            preferences.setChatBackground(style)
         }
     }
 
@@ -719,15 +745,25 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
-    fun updateProfilePhoto(uri: Uri) {
+    fun updateProfilePhoto(
+        uri: Uri,
+        cropSquare: Boolean = false,
+        zoomScale: Float = 1f,
+        panXFraction: Float = 0f,
+        panYFraction: Float = 0f
+    ) {
         val user = _uiState.value.currentUser ?: return
         if (_uiState.value.isUpdatingPhoto) return
         _uiState.update { it.copy(isUpdatingPhoto = true, profileActionMessage = null) }
 
         viewModelScope.launch {
-            val encodedResult = MediaAttachmentHelper.encodeProfileAvatar(
-                getApplication<Application>().applicationContext,
-                uri
+            val encodedResult = MediaAttachmentHelper.encodeProfileAvatarWithOptions(
+                context = getApplication<Application>().applicationContext,
+                uri = uri,
+                cropSquare = cropSquare,
+                zoomScale = zoomScale,
+                panXFraction = panXFraction,
+                panYFraction = panYFraction
             )
             encodedResult.fold(
                 onSuccess = { dataUri ->
@@ -1171,11 +1207,13 @@ class ChatViewModel @JvmOverloads constructor(
     fun deletePublicMessageForEveryone(messageId: String) {
         val user = _uiState.value.currentUser ?: return
         viewModelScope.launch {
-            val res = repository.deletePublicMessage(messageId)
+            preferences.hideMessageForUser(user.uid, messageId)
+            val res = repository.deletePublicMessage(messageId, actorUid = user.uid)
             res.fold(
                 onSuccess = {
                     _uiState.update {
                         it.copy(
+                            hiddenMessageIds = it.hiddenMessageIds + messageId,
                             publicMessages = it.publicMessages.filterNot { m -> m.id == messageId },
                             toastFeedback = "Pesan dihapus untuk semua orang"
                         )
@@ -1193,11 +1231,13 @@ class ChatViewModel @JvmOverloads constructor(
         val user = _uiState.value.currentUser ?: return
         val friend = _uiState.value.activePrivateFriend ?: return
         viewModelScope.launch {
+            preferences.hideMessageForUser(user.uid, messageId)
             val res = repository.deletePrivateMessage(user.uid, friend.uid, messageId)
             res.fold(
                 onSuccess = {
                     _uiState.update {
                         it.copy(
+                            hiddenMessageIds = it.hiddenMessageIds + messageId,
                             privateMessages = it.privateMessages.filterNot { m -> m.id == messageId },
                             toastFeedback = "Pesan dihapus untuk semua orang"
                         )
@@ -1389,9 +1429,10 @@ class ChatViewModel @JvmOverloads constructor(
                         MessageDeliveryState.SENT_OFFLINE_SINGLE
                     else -> MessageDeliveryState.DELIVERED_DOUBLE_GRAY
                 }
-                val resolvedServerMessages = serverMessages.map { msg ->
-                    msg.copy(deliveryState = publicTickState)
-                }
+                val hiddenSet = _uiState.value.hiddenMessageIds
+                val resolvedServerMessages = serverMessages
+                    .filterNot { it.id in hiddenSet }
+                    .map { msg -> msg.copy(deliveryState = publicTickState) }
 
                 _uiState.update { state ->
                     state.copy(
@@ -1419,6 +1460,8 @@ class ChatViewModel @JvmOverloads constructor(
     fun openPrivateChat(friend: TellmeUser) {
         val user = _uiState.value.currentUser ?: return
         pendingPrivateMessages = emptyList()
+        typingIdleJob?.cancel()
+        lastTypingSentMillis = 0L
         _uiState.update {
             it.copy(
                 activePrivateFriend = friend,
@@ -1427,6 +1470,7 @@ class ChatViewModel @JvmOverloads constructor(
                 privateMessages = emptyList(),
                 privateMessageInput = "",
                 isInitialPrivateLoading = true,
+                isPrivateFriendTyping = false,
                 privateChatError = null
             )
         }
@@ -1436,35 +1480,78 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     fun closePrivateChat() {
+        val user = _uiState.value.currentUser
+        val friend = _uiState.value.activePrivateFriend
+        typingIdleJob?.cancel()
+        lastTypingSentMillis = 0L
+        if (user != null && friend != null) {
+            viewModelScope.launch {
+                repository.setPrivateTypingStatus(user.uid, friend.uid, false)
+            }
+        }
         pendingPrivateMessages = emptyList()
         _uiState.update {
             it.copy(
                 activePrivateFriend = null,
                 privateMessages = emptyList(),
                 privateMessageInput = "",
+                isPrivateFriendTyping = false,
                 privateChatError = null
             )
         }
     }
 
-    fun onPrivateMessageInputChanged(text: String) {
-        _uiState.update { it.copy(privateMessageInput = text, privateChatError = null) }
-    }
-
-    fun appendEmojiToPrivateInput(emoji: String) {
-        _uiState.update {
-            it.copy(privateMessageInput = it.privateMessageInput + emoji, privateChatError = null)
+    private fun notifyPrivateTypingActivity(hasText: Boolean) {
+        val user = _uiState.value.currentUser ?: return
+        val friend = _uiState.value.activePrivateFriend ?: return
+        if (!hasText) {
+            typingIdleJob?.cancel()
+            lastTypingSentMillis = 0L
+            viewModelScope.launch {
+                repository.setPrivateTypingStatus(user.uid, friend.uid, false)
+            }
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastTypingSentMillis > 2500L) {
+            lastTypingSentMillis = now
+            viewModelScope.launch {
+                repository.setPrivateTypingStatus(user.uid, friend.uid, true)
+            }
+        }
+        typingIdleJob?.cancel()
+        typingIdleJob = viewModelScope.launch {
+            delay(4500L)
+            lastTypingSentMillis = 0L
+            repository.setPrivateTypingStatus(user.uid, friend.uid, false)
         }
     }
 
+    fun onPrivateMessageInputChanged(text: String) {
+        _uiState.update { it.copy(privateMessageInput = text, privateChatError = null) }
+        notifyPrivateTypingActivity(text.isNotEmpty())
+    }
+
+    fun appendEmojiToPrivateInput(emoji: String) {
+        val next = _uiState.value.privateMessageInput + emoji
+        _uiState.update {
+            it.copy(privateMessageInput = next, privateChatError = null)
+        }
+        notifyPrivateTypingActivity(next.isNotEmpty())
+    }
+
     fun backspacePrivateInput() {
+        var remainingNotEmpty = false
         _uiState.update { state ->
             val current = state.privateMessageInput
             if (current.isEmpty()) return@update state
             val lastCodePoint = Character.codePointBefore(current, current.length)
             val charCount = Character.charCount(lastCodePoint)
-            state.copy(privateMessageInput = current.dropLast(charCount))
+            val updated = current.dropLast(charCount)
+            remainingNotEmpty = updated.isNotEmpty()
+            state.copy(privateMessageInput = updated)
         }
+        notifyPrivateTypingActivity(remainingNotEmpty)
     }
 
     fun clearPrivateChatError() {
@@ -1492,6 +1579,8 @@ class ChatViewModel @JvmOverloads constructor(
             attachment = attachment
         )
         pendingPrivateMessages = pendingPrivateMessages + optimistic
+        typingIdleJob?.cancel()
+        lastTypingSentMillis = 0L
 
         _uiState.update {
             it.copy(
@@ -1503,6 +1592,7 @@ class ChatViewModel @JvmOverloads constructor(
         }
 
         viewModelScope.launch {
+            repository.setPrivateTypingStatus(user.uid, friend.uid, false)
             val latestFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
             val result = repository.sendPrivateMessage(
                 myUid = user.uid,
@@ -1583,13 +1673,19 @@ class ChatViewModel @JvmOverloads constructor(
 
     private suspend fun refreshPrivateMessages(user: TellmeUser, friend: TellmeUser) {
         val currentFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
-        val result = repository.fetchPrivateMessages(
+        val result = repository.fetchPrivateChatSnapshot(
             myUid = user.uid,
             friendUid = friend.uid,
             friendVisibleOnline = currentFriend.isVisibleOnline
         )
         result.fold(
-            onSuccess = { serverMessages ->
+            onSuccess = { snapshot ->
+                val hiddenSet = _uiState.value.hiddenMessageIds
+                val serverMessages = if (hiddenSet.isEmpty()) {
+                    snapshot.messages
+                } else {
+                    snapshot.messages.filterNot { it.id in hiddenSet }
+                }
                 val seenSet = seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }
                 if (!initializedPrivateRooms.contains(friend.uid)) {
                     initializedPrivateRooms.add(friend.uid)
@@ -1610,6 +1706,7 @@ class ChatViewModel @JvmOverloads constructor(
                     if (state.activePrivateFriend?.uid != friend.uid) return@update state
                     state.copy(
                         privateMessages = serverMessages + pendingPrivateMessages,
+                        isPrivateFriendTyping = snapshot.isFriendTyping,
                         isOnline = true,
                         isInitialPrivateLoading = false
                     )

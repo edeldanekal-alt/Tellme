@@ -11,8 +11,10 @@ import com.example.data.TellmeCrypto
 import com.example.data.TellmeRepository
 import com.example.data.TellmeRingtone
 import com.example.data.TellmeUser
+import com.example.data.ChatBackgroundStyle
 import com.example.data.VoipCallStatus
 import com.example.data.VoipCallType
+import com.example.data.resolveEnglishGreeting
 import com.example.data.resolveMessageDeliveryState
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -248,5 +250,32 @@ class TellmeParserTest {
         assertEquals(CallLogDirection.INCOMING, CallLogDirection.fromWire("incoming"))
         assertEquals(CallLogDirection.MISSED, CallLogDirection.fromWire("MISSED"))
         assertEquals(CallLogDirection.OUTGOING, CallLogDirection.fromWire(null))
+    }
+
+    @Test
+    fun `resolveEnglishGreeting maps local hours accurately`() {
+        for (h in 5..11) {
+            assertEquals("Good morning", resolveEnglishGreeting(h))
+        }
+        for (h in 12..16) {
+            assertEquals("Good afternoon", resolveEnglishGreeting(h))
+        }
+        for (h in 17..20) {
+            assertEquals("Good evening", resolveEnglishGreeting(h))
+        }
+        for (h in listOf(0, 1, 4, 21, 22, 23)) {
+            assertEquals("Good night", resolveEnglishGreeting(h))
+        }
+    }
+
+    @Test
+    fun `chatBackgroundStyle provides 5 curated wallpapers and safe fallback`() {
+        assertEquals(5, ChatBackgroundStyle.WALLPAPER_CHOICES.size)
+        assertFalse(ChatBackgroundStyle.WALLPAPER_CHOICES.contains(ChatBackgroundStyle.DEFAULT))
+        assertEquals(ChatBackgroundStyle.CRYSTAL_MIST, ChatBackgroundStyle.fromId("crystal_mist"))
+        assertEquals(ChatBackgroundStyle.OBSIDIAN_NEBULA, ChatBackgroundStyle.fromId("OBSIDIAN_NEBULA"))
+        assertEquals(ChatBackgroundStyle.DEFAULT, ChatBackgroundStyle.fromId("unknown_bg"))
+        assertEquals(ChatBackgroundStyle.DEFAULT, ChatBackgroundStyle.fromId(null))
+        assertEquals("Dark Crystal Glossy Modern", AppThemeMode.DARK.label)
     }
 }

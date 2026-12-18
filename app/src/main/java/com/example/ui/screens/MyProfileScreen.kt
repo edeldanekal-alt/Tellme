@@ -71,6 +71,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aistudio.tellme.kqmtxz.R
 import com.example.data.TellmeUser
+import com.example.ui.components.OwnProfilePhotoPreviewDialog
+import com.example.ui.components.ProfilePhotoEditorDialog
 import com.example.ui.components.TellmeUserAvatar
 import com.example.ui.components.copyPinToClipboard
 import com.example.ui.components.sharePinIntent
@@ -89,7 +91,7 @@ fun MyProfileScreen(
     actionMessage: String?,
     onBackClick: () -> Unit,
     onUpdateName: (String) -> Unit,
-    onChangePhoto: (Uri) -> Unit,
+    onChangePhoto: (Uri, Boolean, Float, Float, Float) -> Unit,
     onToggleStealth: (Boolean) -> Unit,
     onLogoutClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -98,13 +100,15 @@ fun MyProfileScreen(
     var localCopied by remember { mutableStateOf(false) }
     var showEditNameDialog by remember { mutableStateOf(false) }
     var showLogoutConfirmDialog by remember { mutableStateOf(false) }
+    var showOwnPhotoPreview by remember { mutableStateOf(false) }
+    var pendingCropUri by remember { mutableStateOf<Uri?>(null) }
     var editedName by remember(user.nama) { mutableStateOf(user.nama) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            onChangePhoto(uri)
+            pendingCropUri = uri
         }
     }
 
@@ -168,12 +172,12 @@ fun MyProfileScreen(
                 modifier = Modifier.widthIn(max = 520.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Clickable Avatar + Camera Badge
+                // Clickable Avatar (Full Display Preview) + Camera Badge (Direct Picker)
                 Box(
                     contentAlignment = Alignment.BottomEnd,
                     modifier = Modifier
                         .clip(CircleShape)
-                        .clickable(enabled = !isUpdatingPhoto, onClick = openPhotoPicker)
+                        .clickable(enabled = !isUpdatingPhoto) { showOwnPhotoPreview = true }
                         .testTag("change_profile_photo_avatar")
                 ) {
                     TellmeUserAvatar(
@@ -617,6 +621,26 @@ fun MyProfileScreen(
                 ) {
                     Text(stringResource(id = R.string.confirm_cancel))
                 }
+            }
+        )
+    }
+
+    if (showOwnPhotoPreview) {
+        OwnProfilePhotoPreviewDialog(
+            user = user,
+            onDismiss = { showOwnPhotoPreview = false },
+            onChangePhotoClick = openPhotoPicker
+        )
+    }
+
+    val pickedUri = pendingCropUri
+    if (pickedUri != null) {
+        ProfilePhotoEditorDialog(
+            uri = pickedUri,
+            onDismiss = { pendingCropUri = null },
+            onConfirmUpload = { cropSquare, zoom, panX, panY ->
+                pendingCropUri = null
+                onChangePhoto(pickedUri, cropSquare, zoom, panX, panY)
             }
         )
     }

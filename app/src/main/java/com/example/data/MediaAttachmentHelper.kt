@@ -41,17 +41,89 @@ object MediaAttachmentHelper {
         return runCatching { Base64.decode(clean, Base64.DEFAULT) }.getOrNull()
     }
 
+    private const val MAX_GIF_PROFILE_BYTES = 1_600_000L
+
+    fun isGifUri(context: Context, uri: Uri): Boolean {
+        val mime = context.contentResolver.getType(uri).orEmpty()
+        if (mime.equals("image/gif", ignoreCase = true)) return true
+        val name = queryDisplayName(context, uri).orEmpty()
+        if (name.endsWith(".gif", ignoreCase = true)) return true
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val header = ByteArray(6)
+                val read = input.read(header)
+                read >= 6 && String(header, Charsets.US_ASCII).let {
+                    it == "GIF87a" || it == "GIF89a"
+                }
+            } ?: false
+        }.getOrDefault(false)
+    }
+
     suspend fun encodeProfileAvatar(context: Context, uri: Uri): Result<String> =
-        withContext(Dispatchers.IO) {
-            try {
-                val bytes = compressBitmapFromUri(context, uri, maxDim = 320, quality = 78)
+        encodeProfileAvatarWithOptions(
+            context = context,
+            uri = uri,
+            cropSquare = false,
+            zoomScale = 1f,
+            panXFraction = 0f,
+            panYFraction = 0f
+        )
+
+    suspend fun encodeProfileAvatarWithOptions(
+        context: Context,
+        uri: Uri,
+        cropSquare: Boolean,
+        zoomScale: Float,
+        panXFraction: Float,
+        panYFraction: Float
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val isGif = isGifUri(context, uri)
+            if (isGif && !cropSquare) {
+                val gifBytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                    val buffer = ByteArrayOutputStream()
+                    val chunk = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(chunk)
+                        if (read <= 0) break
+                        total += read
+                        if (total > MAX_GIF_PROFILE_BYTES) {
+                            return@withContext Result.failure(
+                                IllegalArgumentException("Ukuran animasi GIF profil maksimal 1.6 MB")
+                            )
+                        }
+                        buffer.write(chunk, 0, read)
+                    }
+                    buffer.toByteArray()
+                } ?: return@withContext Result.failure(IllegalStateException("Gagal membaca GIF"))
+
+                val b64 = Base64.encodeToString(gifBytes, Base64.NO_WRAP)
+                return@withContext Result.success("data:image/gif;base64,$b64")
+            }
+
+            if (cropSquare) {
+                val bytes = cropAndCompressBitmapFromUri(
+                    context = context,
+                    uri = uri,
+                    targetSize = 480,
+                    quality = 84,
+                    zoomScale = zoomScale,
+                    panXFraction = panXFraction,
+                    panYFraction = panYFraction
+                ) ?: return@withContext Result.failure(IllegalStateException("Gagal memotong foto"))
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                Result.success("data:image/jpeg;base64,$b64")
+            } else {
+                val bytes = compressBitmapFromUri(context, uri, maxDim = 720, quality = 84)
                     ?: return@withContext Result.failure(IllegalStateException("Gagal membaca foto"))
                 val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
                 Result.success("data:image/jpeg;base64,$b64")
-            } catch (e: Exception) {
-                Result.failure(e)
             }
+        } catch (e: Exception) {
+            Result.failure(e)
         }
+    }
 
     suspend fun encodeImageAttachment(context: Context, uri: Uri): Result<ChatAttachment> =
         withContext(Dispatchers.IO) {
@@ -273,15 +345,114 @@ object MediaAttachmentHelper {
         }
     }
 
+    private fun decodeSampledBitmapFromUri(
+        context: Context,
+        uri: Uri,
+        targetMaxDim: Int
+    ): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, bounds)
+        }
+        val rawW = bounds.outWidth
+        val rawH = bounds.outHeight
+        if (rawW <= 0 || rawH <= 0) {
+            return context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it)
+            }
+        }
+        var sampleSize = 1
+        val desiredMax = (targetMaxDim * 2).coerceAtLeast(targetMaxDim)
+        while ((rawW / sampleSize) > desiredMax || (rawH / sampleSize) > desiredMax) {
+            sampleSize *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize.coerceAtLeast(1)
+        }
+        val decoded = context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, decodeOpts)
+        } ?: return null
+
+        val orientation = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    android.media.ExifInterface(stream).getAttributeInt(
+                        android.media.ExifInterface.TAG_ORIENTATION,
+                        android.media.ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: android.media.ExifInterface.ORIENTATION_NORMAL
+            }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+        } else {
+            android.media.ExifInterface.ORIENTATION_NORMAL
+        }
+
+        val rotationDegrees = when (orientation) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (rotationDegrees == 0f) return decoded
+
+        val matrix = android.graphics.Matrix().apply { postRotate(rotationDegrees) }
+        return runCatching {
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated !== decoded) decoded.recycle()
+            rotated
+        }.getOrDefault(decoded)
+    }
+
+    private fun cropAndCompressBitmapFromUri(
+        context: Context,
+        uri: Uri,
+        targetSize: Int,
+        quality: Int,
+        zoomScale: Float,
+        panXFraction: Float,
+        panYFraction: Float
+    ): ByteArray? {
+        val original = decodeSampledBitmapFromUri(context, uri, maxDimForSampling(targetSize, zoomScale))
+            ?: return null
+
+        val w = original.width
+        val h = original.height
+        val zoom = zoomScale.coerceIn(1f, 3f)
+        val minSide = kotlin.math.min(w, h)
+        val cropSide = (minSide / zoom).toInt().coerceIn(16, minSide)
+
+        val rangeX = ((w - cropSide) / 2f).coerceAtLeast(0f)
+        val rangeY = ((h - cropSide) / 2f).coerceAtLeast(0f)
+        val centerX = (w / 2f) - (panXFraction.coerceIn(-1f, 1f) * rangeX)
+        val centerY = (h / 2f) - (panYFraction.coerceIn(-1f, 1f) * rangeY)
+
+        val left = (centerX - cropSide / 2f).toInt().coerceIn(0, (w - cropSide).coerceAtLeast(0))
+        val top = (centerY - cropSide / 2f).toInt().coerceIn(0, (h - cropSide).coerceAtLeast(0))
+
+        val cropped = Bitmap.createBitmap(original, left, top, cropSide, cropSide)
+        val scaled = if (cropSide != targetSize) {
+            Bitmap.createScaledBitmap(cropped, targetSize, targetSize, true)
+        } else {
+            cropped
+        }
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        if (scaled !== cropped) scaled.recycle()
+        if (cropped !== original) cropped.recycle()
+        original.recycle()
+        return out.toByteArray()
+    }
+
+    private fun maxDimForSampling(targetSize: Int, zoomScale: Float): Int {
+        return (targetSize * zoomScale.coerceIn(1f, 3f)).toInt().coerceAtLeast(targetSize)
+    }
+
     private fun compressBitmapFromUri(
         context: Context,
         uri: Uri,
         maxDim: Int,
         quality: Int
     ): ByteArray? {
-        val original = context.contentResolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it)
-        } ?: return null
+        val original = decodeSampledBitmapFromUri(context, uri, maxDim) ?: return null
 
         val maxSide = max(original.width, original.height)
         val scaled = if (maxSide > maxDim) {

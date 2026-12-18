@@ -70,7 +70,7 @@
     <string name="chat_profile_cd">Lihat Profil Saya</string>
     <string name="chat_back_cd">Kembali</string>
     <string name="chat_today_badge">HARI INI • CHAT UMUM</string>
-    <string name="private_chat_badge">CHAT PRIBADI 1 LAWAN 1</string>
+    <string name="typing_status_label">Sedang menulis…</string>
     <string name="chat_empty_title">Belum ada pesan</string>
     <string name="chat_empty_subtitle">Kirim pesan pertama Anda untuk memulai percakapan.</string>
     <string name="attach_sheet_title">Kirim Lampiran</string>
@@ -89,7 +89,9 @@
     <string name="settings_call_ringtone_desc">Pilih nada dering khusus saat ada panggilan suara masuk</string>
     <string name="settings_theme_title">Tema Tampilan</string>
     <string name="settings_theme_default">Default (Glass Glossy Green)</string>
-    <string name="settings_theme_dark">Dark (Mode Gelap)</string>
+    <string name="settings_theme_dark">Dark Crystal Glossy Modern</string>
+    <string name="settings_chat_bg_title">Background Kolom Chat</string>
+    <string name="settings_chat_bg_desc">Pilih 5 gambar latar modern yang nyaman dibaca tanpa mengganggu tulisan chat</string>
     <string name="settings_applock_title">Kunci Aplikasi (App Lock)</string>
     <string name="settings_applock_desc">Amankan Tellme dengan PIN 6 digit atau Password</string>
     <string name="settings_backup_title">Backup &amp; Restore Google Drive</string>
@@ -97,8 +99,13 @@
     <string name="settings_about_title">About</string>
     <string name="settings_about_body">Tellme - Faster and closer to your friends, family, beloved one or your community. Author : indra.nightsky - Copyright: inCorp@2026</string>
 
-    <!-- Profile Edit, Logout Confirm, Friend Requests, Block, Media Actions & VoIP -->
+    <!-- Profile Edit, Photo Crop/Full Preview, Screenshot Guard, Logout Confirm, Friend Requests, Block, Media Actions & VoIP -->
     <string name="my_profile_edit_name">Ubah Nama</string>
+    <string name="profile_screenshot_restricted">Tangkapan layar dibatasi untuk menjaga privasi profil</string>
+    <string name="profile_photo_preview_title">Foto Profil</string>
+    <string name="profile_photo_editor_title">Atur Foto Profil</string>
+    <string name="profile_photo_mode_crop">Crop (Sesuaikan)</string>
+    <string name="profile_photo_mode_full">Full Display (Utuh)</string>
     <string name="logout_confirm_title">Keluar dari Tellme?</string>
     <string name="logout_confirm_message">Apakah Anda yakin ingin keluar dari akun ini?</string>
     <string name="confirm_yes">Ya</string>

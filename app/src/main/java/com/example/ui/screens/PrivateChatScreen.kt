@@ -74,6 +74,7 @@ import androidx.core.content.ContextCompat
 import com.aistudio.tellme.kqmtxz.R
 import com.example.data.AttachmentType
 import com.example.data.ChatAttachment
+import com.example.data.ChatBackgroundStyle
 import com.example.data.ForwardPayload
 import com.example.data.PrivateMessage
 import com.example.data.TellmeUser
@@ -81,6 +82,7 @@ import com.example.ui.components.AttachmentPickerSheet
 import com.example.ui.components.EmojiPickerPanel
 import com.example.ui.components.TellmeRichInputBar
 import com.example.ui.components.TellmeUserAvatar
+import com.example.ui.components.TypingIndicatorBubble
 import com.example.ui.components.VoiceNoteRecorderState
 import com.example.ui.components.WhatsAppBubbleItem
 import com.example.ui.components.WhatsAppWallpaperCanvas
@@ -112,6 +114,8 @@ fun PrivateChatScreen(
     messageInput: String,
     isSending: Boolean,
     isInitialLoading: Boolean,
+    isFriendTyping: Boolean = false,
+    chatBackground: ChatBackgroundStyle = ChatBackgroundStyle.DEFAULT,
     errorMessage: String?,
     onBackClick: () -> Unit,
     onMessageInputChanged: (String) -> Unit,
@@ -208,9 +212,10 @@ fun PrivateChatScreen(
         }
     }
 
-    LaunchedEffect(count, lastId) {
-        if (count > 0) {
-            listState.animateScrollToItem(count - 1)
+    LaunchedEffect(count, lastId, isFriendTyping) {
+        val totalItems = count + if (isFriendTyping) 1 else 0
+        if (totalItems > 0) {
+            listState.animateScrollToItem(totalItems - 1)
         }
     }
 
@@ -278,27 +283,41 @@ fun PrivateChatScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                val friendOnline = friend.isVisibleOnline
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (friendOnline) TellmeMintOnline else TellmeOfflineGray
-                                        )
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (friendOnline) {
-                                        "${friend.nama.ifBlank { "Teman" }} • Online"
-                                    } else {
-                                        "${friend.nama.ifBlank { "Teman" }} • Offline"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
-                                    color = Color.White.copy(alpha = 0.9f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                if (isFriendTyping) {
+                                    Text(
+                                        text = stringResource(id = R.string.typing_status_label),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        color = TellmeMintOnline,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.testTag("private_chat_typing_status")
+                                    )
+                                } else {
+                                    val friendOnline = friend.isVisibleOnline
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (friendOnline) TellmeMintOnline else TellmeOfflineGray
+                                            )
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (friendOnline) {
+                                            "${friend.nama.ifBlank { "Teman" }} • Online"
+                                        } else {
+                                            "${friend.nama.ifBlank { "Teman" }} • Offline"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
+                                        color = Color.White.copy(alpha = 0.9f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
@@ -380,7 +399,10 @@ fun PrivateChatScreen(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            WhatsAppWallpaperCanvas(modifier = Modifier.fillMaxSize())
+            WhatsAppWallpaperCanvas(
+                chatBackground = chatBackground,
+                modifier = Modifier.fillMaxSize()
+            )
 
             Box(
                 modifier = Modifier
@@ -453,50 +475,6 @@ fun PrivateChatScreen(
                             contentPadding = PaddingValues(10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            item(key = "private_badge") {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 4.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = TellmeThemeColors.glassCard,
-                                        shadowElevation = 1.dp,
-                                        modifier = Modifier.border(
-                                            1.dp,
-                                            TellmeThemeColors.borderGreen,
-                                            RoundedCornerShape(12.dp)
-                                        )
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(
-                                                horizontal = 12.dp,
-                                                vertical = 5.dp
-                                            )
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Lock,
-                                                contentDescription = null,
-                                                tint = TellmeTealGreen,
-                                                modifier = Modifier.size(13.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(5.dp))
-                                            Text(
-                                                text = stringResource(id = R.string.private_chat_badge),
-                                                style = MaterialTheme.typography.labelSmall.copy(
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    letterSpacing = 0.4.sp
-                                                ),
-                                                color = TellmeThemeColors.textSecondary
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
                             items(
                                 items = visibleMessages,
                                 key = { it.id }
@@ -522,6 +500,14 @@ fun PrivateChatScreen(
                                     onDeleteForMe = onDeleteForMe,
                                     onDeleteForEveryone = onDeleteForEveryone
                                 )
+                            }
+
+                            if (isFriendTyping) {
+                                item(key = "typing_indicator") {
+                                    TypingIndicatorBubble(
+                                        senderName = friend.username.ifBlank { friend.nama }
+                                    )
+                                }
                             }
                         }
                     }

@@ -6,18 +6,28 @@ import android.content.Context
 import android.content.Intent
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
+import android.view.WindowManager
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -38,13 +48,16 @@ import androidx.compose.material.icons.automirrored.rounded.Forward
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mic
@@ -53,8 +66,10 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SentimentSatisfiedAlt
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -69,6 +84,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -83,6 +100,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -91,25 +109,35 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import coil.size.Size as CoilSize
 import com.aistudio.tellme.kqmtxz.R
+import com.example.auth.findActivity
 import com.example.data.AttachmentType
 import com.example.data.ChatAttachment
+import com.example.data.ChatBackgroundStyle
 import com.example.data.ForwardPayload
 import com.example.data.MediaAttachmentHelper
 import com.example.data.MessageDeliveryState
@@ -117,10 +145,8 @@ import com.example.data.TellmeUser
 import com.example.ui.theme.SenderNamePalette
 import com.example.ui.theme.TellmeDarkGreen
 import com.example.ui.theme.TellmeErrorRed
-import com.example.ui.theme.TellmeGlassBorderGreen
 import com.example.ui.theme.TellmeGlassBorderLight
 import com.example.ui.theme.TellmeGlassHighlight
-import com.example.ui.theme.TellmeGlossyActionBrush
 import com.example.ui.theme.TellmeReadTickBlue
 import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeSoftMintBg
@@ -163,11 +189,16 @@ fun TellmeUserAvatar(
     val model = remember(photoUrl) {
         MediaAttachmentHelper.toCoilImageModel(photoUrl)
     }
-    val imageRequest = remember(model, context) {
+    val isGifPhoto = remember(photoUrl) {
+        photoUrl?.contains("image/gif", ignoreCase = true) == true
+    }
+    val imageRequest = remember(model, context, isGifPhoto) {
         model?.let {
             ImageRequest.Builder(context)
                 .data(it)
-                .size(CoilSize(256, 256))
+                .apply {
+                    if (!isGifPhoto) size(CoilSize(256, 256))
+                }
                 .crossfade(false)
                 .build()
         }
@@ -176,7 +207,7 @@ fun TellmeUserAvatar(
     Surface(
         modifier = modifier
             .size(size)
-            .border(1.5.dp, TellmeGlassBorderLight, CircleShape),
+            .border(1.5.dp, TellmeThemeColors.glassHighlight, CircleShape),
         shape = CircleShape,
         color = containerColor
     ) {
@@ -300,7 +331,7 @@ fun WhatsAppBubbleItem(
                         } else {
                             Modifier
                                 .background(TellmeThemeColors.incomingBubble, bubbleShape)
-                                .border(1.dp, TellmeGlassBorderLight, bubbleShape)
+                                .border(1.dp, TellmeThemeColors.glassHighlight, bubbleShape)
                         }
                     )
                     .combinedClickable(
@@ -806,6 +837,35 @@ fun ForwardMessageDialog(
 }
 
 @Composable
+fun DialogScreenshotGuard() {
+    val view = LocalView.current
+    val context = LocalContext.current
+    DisposableEffect(view) {
+        val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+        val activityWindow = context.findActivity()?.window
+
+        val prevDialogSecure = dialogWindow?.let {
+            (it.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+        } ?: false
+        val prevActivitySecure = activityWindow?.let {
+            (it.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+        } ?: false
+
+        dialogWindow?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        activityWindow?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+
+        onDispose {
+            if (!prevDialogSecure) {
+                dialogWindow?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            if (!prevActivitySecure) {
+                activityWindow?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+    }
+}
+
+@Composable
 fun FriendProfilePhotoDialog(
     friend: TellmeUser,
     onDismiss: () -> Unit,
@@ -815,6 +875,7 @@ fun FriendProfilePhotoDialog(
     val context = LocalContext.current
     var copied by remember { mutableStateOf(false) }
     var confirmBlock by remember { mutableStateOf(false) }
+    var showEdgeToEdgePhoto by remember { mutableStateOf(false) }
     val model = remember(friend.foto) {
         MediaAttachmentHelper.toCoilImageModel(friend.foto)
     }
@@ -823,6 +884,8 @@ fun FriendProfilePhotoDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        DialogScreenshotGuard()
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -876,21 +939,51 @@ fun FriendProfilePhotoDialog(
 
                     Spacer(modifier = Modifier.height(14.dp))
 
+                    // Full Display Photo Container (supports static & animated GIF)
                     Surface(
                         shape = RoundedCornerShape(20.dp),
-                        color = TellmeThemeColors.softMint,
+                        color = Color(0xFF060E1B),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 240.dp, max = 320.dp)
+                            .heightIn(min = 240.dp, max = 350.dp)
                             .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(20.dp))
+                            .clip(RoundedCornerShape(20.dp))
+                            .clickable(enabled = model != null) { showEdgeToEdgePhoto = true }
                     ) {
                         if (model != null) {
-                            SubcomposeAsyncImage(
-                                model = model,
-                                contentDescription = friend.username,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                SubcomposeAsyncImage(
+                                    model = model,
+                                    contentDescription = friend.username,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color.Black.copy(alpha = 0.55f),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(10.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Fullscreen,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Full Display",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
+                            }
                         } else {
                             Box(contentAlignment = Alignment.Center) {
                                 Text(
@@ -902,7 +995,37 @@ fun FriendProfilePhotoDialog(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Mutual Screenshot Restriction Notice
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = TellmeThemeColors.softMint.copy(alpha = 0.8f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, TellmeThemeColors.borderGreen.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                            .testTag("friend_screenshot_restricted_badge")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Security,
+                                contentDescription = null,
+                                tint = TellmeThemeColors.accentDarkOrMint,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(7.dp))
+                            Text(
+                                text = stringResource(id = R.string.profile_screenshot_restricted),
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = TellmeThemeColors.textSecondary
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
 
                     // PIN number displayed below full photo
                     Surface(
@@ -1007,6 +1130,42 @@ fun FriendProfilePhotoDialog(
         }
     }
 
+    if (showEdgeToEdgePhoto && model != null) {
+        Dialog(
+            onDismissRequest = { showEdgeToEdgePhoto = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            DialogScreenshotGuard()
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.96f))
+                    .clickable { showEdgeToEdgePhoto = false }
+            ) {
+                SubcomposeAsyncImage(
+                    model = model,
+                    contentDescription = friend.username,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp)
+                )
+                IconButton(
+                    onClick = { showEdgeToEdgePhoto = false },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(16.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Tutup",
+                        tint = Color.White
+                    )
+                }
+            }
+        }
+    }
+
     if (confirmBlock) {
         AlertDialog(
             onDismissRequest = { confirmBlock = false },
@@ -1034,6 +1193,496 @@ fun FriendProfilePhotoDialog(
                 }
             }
         )
+    }
+}
+
+@Composable
+fun OwnProfilePhotoPreviewDialog(
+    user: TellmeUser,
+    onDismiss: () -> Unit,
+    onChangePhotoClick: () -> Unit
+) {
+    val model = remember(user.foto) {
+        MediaAttachmentHelper.toCoilImageModel(user.foto)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.94f))
+                .clickable(onClick = onDismiss)
+                .padding(16.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.padding(start = 8.dp)) {
+                    Text(
+                        text = user.nama.ifBlank { user.username },
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = Color.White
+                    )
+                    Text(
+                        text = stringResource(id = R.string.profile_photo_preview_title),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.75f)
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Tutup",
+                        tint = Color.White
+                    )
+                }
+            }
+
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(vertical = 76.dp)
+            ) {
+                if (model != null) {
+                    SubcomposeAsyncImage(
+                        model = model,
+                        contentDescription = user.username,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable(enabled = false) {}
+                            .testTag("own_photo_full_preview")
+                    )
+                } else {
+                    Surface(
+                        shape = CircleShape,
+                        color = TellmeSoftMintBg,
+                        modifier = Modifier.size(160.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = (user.nama.ifBlank { user.username })
+                                    .firstOrNull()?.uppercaseChar()?.toString() ?: "T",
+                                style = MaterialTheme.typography.displayLarge.copy(fontWeight = FontWeight.Bold),
+                                color = TellmeDarkGreen
+                            )
+                        }
+                    }
+                }
+            }
+
+            Button(
+                onClick = {
+                    onDismiss()
+                    onChangePhotoClick()
+                },
+                shape = RoundedCornerShape(24.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = TellmeSendGreen,
+                    contentColor = Color.White
+                ),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 24.dp)
+                    .heightIn(min = 48.dp)
+                    .testTag("own_photo_preview_change_btn")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CameraAlt,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = stringResource(id = R.string.my_profile_change_photo),
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun ProfilePhotoEditorDialog(
+    uri: Uri,
+    onDismiss: () -> Unit,
+    onConfirmUpload: (cropSquare: Boolean, zoomScale: Float, panXFraction: Float, panYFraction: Float) -> Unit
+) {
+    val context = LocalContext.current
+    val isGif = remember(uri, context) {
+        MediaAttachmentHelper.isGifUri(context, uri)
+    }
+    var cropSquare by remember(uri, isGif) { mutableStateOf(!isGif) }
+    var zoomScale by remember(uri) { mutableFloatStateOf(1f) }
+    var panXPx by remember(uri) { mutableFloatStateOf(0f) }
+    var panYPx by remember(uri) { mutableFloatStateOf(0f) }
+    var frameSize by remember { mutableStateOf(IntSize.Zero) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.86f))
+                .padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(26.dp),
+                color = TellmeThemeColors.glassCard,
+                shadowElevation = 10.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 430.dp)
+                    .border(1.5.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(26.dp))
+                    .testTag("profile_photo_editor_dialog")
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = stringResource(id = R.string.profile_photo_editor_title),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = TellmeThemeColors.textPrimary
+                        )
+                        IconButton(onClick = onDismiss) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Tutup",
+                                tint = TellmeThemeColors.textPrimary
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Mode switcher: Crop vs Full Display
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            onClick = { cropSquare = true },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (cropSquare) TellmeSendGreen else TellmeThemeColors.softMint,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .border(
+                                    1.dp,
+                                    if (cropSquare) TellmeSendGreen else TellmeThemeColors.borderGreen,
+                                    RoundedCornerShape(14.dp)
+                                )
+                                .testTag("photo_mode_crop_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Crop,
+                                    contentDescription = null,
+                                    tint = if (cropSquare) Color.White else TellmeThemeColors.accentDarkOrMint,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(id = R.string.profile_photo_mode_crop),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (cropSquare) Color.White else TellmeThemeColors.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = { cropSquare = false },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (!cropSquare) TellmeSendGreen else TellmeThemeColors.softMint,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .border(
+                                    1.dp,
+                                    if (!cropSquare) TellmeSendGreen else TellmeThemeColors.borderGreen,
+                                    RoundedCornerShape(14.dp)
+                                )
+                                .testTag("photo_mode_full_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Fullscreen,
+                                    contentDescription = null,
+                                    tint = if (!cropSquare) Color.White else TellmeThemeColors.accentDarkOrMint,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(id = R.string.profile_photo_mode_full),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (!cropSquare) Color.White else TellmeThemeColors.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    val maxPanRadius = remember(frameSize, zoomScale) {
+                        val side = minOf(frameSize.width, frameSize.height).toFloat().coerceAtLeast(1f)
+                        (side * (zoomScale - 1f) * 0.5f + side * 0.35f)
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1f)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Color(0xFF060E1B))
+                            .border(1.5.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(20.dp))
+                            .onSizeChanged { frameSize = it }
+                            .then(
+                                if (cropSquare) {
+                                    Modifier.pointerInput(zoomScale) {
+                                        detectDragGestures { change, dragAmount ->
+                                            change.consume()
+                                            val limit = maxPanRadius.coerceAtLeast(1f)
+                                            panXPx = (panXPx + dragAmount.x).coerceIn(-limit, limit)
+                                            panYPx = (panYPx + dragAmount.y).coerceIn(-limit, limit)
+                                        }
+                                    }
+                                } else {
+                                    Modifier
+                                }
+                            )
+                    ) {
+                        SubcomposeAsyncImage(
+                            model = ImageRequest.Builder(context)
+                                .data(uri)
+                                .crossfade(false)
+                                .build(),
+                            contentDescription = "Preview Foto Profil",
+                            contentScale = if (cropSquare) ContentScale.Crop else ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    if (cropSquare) {
+                                        scaleX = zoomScale
+                                        scaleY = zoomScale
+                                        translationX = panXPx
+                                        translationY = panYPx
+                                    }
+                                }
+                        )
+
+                        if (cropSquare) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val gridColor = Color.White.copy(alpha = 0.28f)
+                                val thirdW = size.width / 3f
+                                val thirdH = size.height / 3f
+                                drawLine(gridColor, Offset(thirdW, 0f), Offset(thirdW, size.height), 1.dp.toPx())
+                                drawLine(gridColor, Offset(thirdW * 2f, 0f), Offset(thirdW * 2f, size.height), 1.dp.toPx())
+                                drawLine(gridColor, Offset(0f, thirdH), Offset(size.width, thirdH), 1.dp.toPx())
+                                drawLine(gridColor, Offset(0f, thirdH * 2f), Offset(size.width, thirdH * 2f), 1.dp.toPx())
+                            }
+                        }
+                    }
+
+                    if (cropSquare) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ZoomIn,
+                                contentDescription = "Zoom",
+                                tint = TellmeThemeColors.accentDarkOrMint,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Slider(
+                                value = zoomScale,
+                                onValueChange = { zoomScale = it },
+                                valueRange = 1f..2.6f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = TellmeSendGreen,
+                                    activeTrackColor = TellmeSendGreen
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = String.format(java.util.Locale.US, "%.1fx", zoomScale),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TellmeThemeColors.textSecondary
+                            )
+                        }
+                        Text(
+                            text = if (isGif) {
+                                "Geser gambar untuk memotong. Mode Crop mengubah GIF menjadi foto statis."
+                            } else {
+                                "Geser gambar & atur zoom untuk memotong 1:1"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TellmeThemeColors.textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = if (isGif) {
+                                "Animasi GIF akan ditampilkan utuh & tetap bergerak"
+                            } else {
+                                "Seluruh foto akan disimpan utuh tanpa terpotong"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TellmeThemeColors.accentDarkOrMint,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(22.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                        ) {
+                            Text("Batal", color = TellmeThemeColors.textPrimary)
+                        }
+                        Button(
+                            onClick = {
+                                val normX = if (cropSquare && maxPanRadius > 0f) {
+                                    (panXPx / maxPanRadius).coerceIn(-1f, 1f)
+                                } else {
+                                    0f
+                                }
+                                val normY = if (cropSquare && maxPanRadius > 0f) {
+                                    (panYPx / maxPanRadius).coerceIn(-1f, 1f)
+                                } else {
+                                    0f
+                                }
+                                onConfirmUpload(cropSquare, zoomScale, normX, normY)
+                            },
+                            shape = RoundedCornerShape(22.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = TellmeSendGreen,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("photo_editor_save_button")
+                        ) {
+                            Text("Simpan Foto", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TypingIndicatorBubble(
+    senderName: String,
+    modifier: Modifier = Modifier
+) {
+    val transition = rememberInfiniteTransition(label = "typing_dots")
+    val dot1 by transition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 520, delayMillis = 0),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "dot1"
+    )
+    val dot2 by transition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 520, delayMillis = 160),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "dot2"
+    )
+    val dot3 by transition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 520, delayMillis = 320),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "dot3"
+    )
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.Start
+    ) {
+        Surface(
+            shape = RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 16.dp),
+            color = TellmeThemeColors.incomingBubble,
+            shadowElevation = 2.dp,
+            modifier = Modifier
+                .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(16.dp))
+                .testTag("typing_indicator_bubble")
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "$senderName sedang menulis",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                    color = TellmeThemeColors.textSecondary
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                listOf(dot1, dot2, dot3).forEachIndexed { idx, alphaVal ->
+                    if (idx > 0) Spacer(modifier = Modifier.width(4.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .alpha(alphaVal)
+                            .clip(CircleShape)
+                            .background(TellmeThemeColors.accentDarkOrMint)
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1385,8 +2034,8 @@ fun TellmeRichInputBar(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .background(TellmeGlossyActionBrush)
-                        .border(1.dp, TellmeGlassHighlight, CircleShape)
+                        .background(TellmeThemeColors.actionBrush)
+                        .border(1.dp, TellmeThemeColors.glassHighlight, CircleShape)
                         .clickable(onClick = onSendVoiceRecord)
                         .testTag("send_voice_button")
                 ) {
@@ -1479,8 +2128,8 @@ fun TellmeRichInputBar(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .background(TellmeGlossyActionBrush)
-                        .border(1.dp, TellmeGlassHighlight, CircleShape)
+                        .background(TellmeThemeColors.actionBrush)
+                        .border(1.dp, TellmeThemeColors.glassHighlight, CircleShape)
                         .clickable(enabled = !isSending) {
                             if (hasText) {
                                 onSendTextClick()
@@ -1622,9 +2271,48 @@ private fun AttachOptionTile(
     }
 }
 
+fun chatBackgroundDrawableRes(style: ChatBackgroundStyle): Int? {
+    return when (style) {
+        ChatBackgroundStyle.DEFAULT -> null
+        ChatBackgroundStyle.CRYSTAL_MIST -> R.drawable.img_chat_bg_crystal_mist_1797542095044
+        ChatBackgroundStyle.AURORA_SILK -> R.drawable.img_chat_bg_aurora_silk_1797542095687
+        ChatBackgroundStyle.BOTANICAL_DEW -> R.drawable.img_chat_bg_botanical_dew_1797542094559
+        ChatBackgroundStyle.SUNSET_PEARL -> R.drawable.img_chat_bg_sunset_pearl_1797542096583
+        ChatBackgroundStyle.OBSIDIAN_NEBULA -> R.drawable.img_chat_bg_obsidian_nebula_1797542096321
+    }
+}
+
 @Composable
-fun WhatsAppWallpaperCanvas(modifier: Modifier = Modifier) {
+fun WhatsAppWallpaperCanvas(
+    chatBackground: ChatBackgroundStyle = ChatBackgroundStyle.DEFAULT,
+    modifier: Modifier = Modifier
+) {
     val isDark = TellmeThemeColors.isDark
+    val bgRes = chatBackgroundDrawableRes(chatBackground)
+    if (bgRes != null) {
+        Box(modifier = modifier) {
+            Image(
+                painter = painterResource(id = bgRes),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            // Soft adaptive scrim so chat bubbles & timestamps remain crisp and never clash
+            val scrimColor = when {
+                isDark && chatBackground.isDarkArtwork -> Color(0xFF030812).copy(alpha = 0.28f)
+                isDark -> Color(0xFF050B16).copy(alpha = 0.50f)
+                chatBackground.isDarkArtwork -> Color(0xFF050B16).copy(alpha = 0.16f)
+                else -> Color.White.copy(alpha = 0.22f)
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(scrimColor)
+            )
+        }
+        return
+    }
+
     Canvas(modifier = modifier) {
         drawCircle(
             brush = Brush.radialGradient(
@@ -1646,7 +2334,7 @@ fun WhatsAppWallpaperCanvas(modifier: Modifier = Modifier) {
         )
 
         val patternColor = if (isDark) {
-            Color(0xFF34D399).copy(alpha = 0.07f)
+            Color(0xFF38BDF8).copy(alpha = 0.08f)
         } else {
             TellmeWallpaperPattern.copy(alpha = 0.06f)
         }

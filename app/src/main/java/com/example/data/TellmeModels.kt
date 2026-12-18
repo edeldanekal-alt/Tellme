@@ -165,6 +165,22 @@ object PinGenerator {
     }
 }
 
+data class PrivateChatSnapshot(
+    val messages: List<PrivateMessage>,
+    val isFriendTyping: Boolean
+)
+
+fun resolveEnglishGreeting(
+    hourOfDay: Int = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+): String {
+    return when (hourOfDay) {
+        in 5..11 -> "Good morning"
+        in 12..16 -> "Good afternoon"
+        in 17..20 -> "Good evening"
+        else -> "Good night"
+    }
+}
+
 suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->
     addOnSuccessListener { result ->
         if (cont.isActive) cont.resume(result)

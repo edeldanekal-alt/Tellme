@@ -150,6 +150,24 @@ class TellmeRepository(
                 return@withContext Result.success(emptyList())
             }
 
+            val deletedPublicIds = runCatching {
+                val delRaw = getRawJson("$BASE_URL/deleted_public_msgs.json")
+                if (!delRaw.isNullOrBlank() && delRaw != "null") {
+                    val delObj = JSONObject(delRaw)
+                    buildSet {
+                        val iter = delObj.keys()
+                        while (iter.hasNext()) {
+                            val k = iter.next()
+                            if (delObj.optBoolean(k, false) || delObj.optString(k, "") == "true") {
+                                add(k)
+                            }
+                        }
+                    }
+                } else {
+                    emptySet()
+                }
+            }.getOrDefault(emptySet())
+
             val jsonObject = JSONObject(body)
             val sortedKeys = buildList {
                 val iter = jsonObject.keys()
@@ -157,6 +175,7 @@ class TellmeRepository(
             }.sorted()
 
             val parsed = sortedKeys.mapNotNull { key ->
+                if (key in deletedPublicIds) return@mapNotNull null
                 parseEntry(key, jsonObject.opt(key))
             }
             Result.success(parsed)
@@ -214,12 +233,28 @@ class TellmeRepository(
         }
     }
 
-    suspend fun deletePublicMessage(messageId: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun deletePublicMessage(
+        messageId: String,
+        actorUid: String = ""
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             if (messageId.isBlank() || messageId.startsWith("pending_")) {
                 return@withContext Result.success(Unit)
             }
-            deletePath("$BASE_URL/chat-umum/${encodeSegment(messageId)}.json")
+            val deleteOutcome = runCatching {
+                deletePath("$BASE_URL/chat-umum/${encodeSegment(messageId)}.json")
+            }
+            val tombstoneOutcome = runCatching {
+                putJson("$BASE_URL/deleted_public_msgs/${encodeSegment(messageId)}.json", "true")
+            }
+            if (actorUid.isNotBlank()) {
+                runCatching { hideMessageForUser(actorUid, messageId) }
+            }
+            if (deleteOutcome.isFailure && tombstoneOutcome.isFailure) {
+                throw deleteOutcome.exceptionOrNull()
+                    ?: tombstoneOutcome.exceptionOrNull()
+                    ?: IOException("Gagal menghapus pesan")
+            }
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
@@ -784,7 +819,9 @@ class TellmeRepository(
                     val iter = obj.keys()
                     while (iter.hasNext()) {
                         val k = iter.next()
-                        if (obj.optBoolean(k, false)) add(k)
+                        if (obj.optBoolean(k, false) || obj.optString(k, "") == "true") {
+                            add(k)
+                        }
                     }
                 }
                 Result.success(ids)
@@ -897,19 +934,30 @@ class TellmeRepository(
         }
     }
 
-    suspend fun fetchPrivateMessages(
+    suspend fun setPrivateTypingStatus(
+        myUid: String,
+        friendUid: String,
+        isTyping: Boolean
+    ) = withContext(Dispatchers.IO) {
+        if (myUid.isBlank() || friendUid.isBlank()) return@withContext
+        val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
+        runCatching {
+            val value = if (isTyping) System.currentTimeMillis().toString() else "0"
+            putJson(
+                "$BASE_URL/private_chat_meta/${encodeSegment(roomId)}/typing/${encodeSegment(myUid)}.json",
+                value
+            )
+        }
+    }
+
+    suspend fun fetchPrivateChatSnapshot(
         myUid: String,
         friendUid: String,
         friendVisibleOnline: Boolean = false
-    ): Result<List<PrivateMessage>> = withContext(Dispatchers.IO) {
+    ): Result<PrivateChatSnapshot> = withContext(Dispatchers.IO) {
         try {
             val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
             require(isParticipant(myUid, roomId)) { "Akses chat pribadi ditolak" }
-
-            val body = getRawJson("$BASE_URL/private_chat/${encodeSegment(roomId)}.json")
-            if (body == null || body == "null") {
-                return@withContext Result.success(emptyList())
-            }
 
             val metaRaw = runCatching {
                 getRawJson("$BASE_URL/private_chat_meta/${encodeSegment(roomId)}.json")
@@ -919,12 +967,27 @@ class TellmeRepository(
             } else {
                 null
             }
+
+            val typingTs = metaObj
+                ?.optJSONObject("typing")
+                ?.optLong(friendUid, 0L) ?: 0L
+            val now = System.currentTimeMillis()
+            val isFriendTyping = typingTs > 0L && (now - typingTs) in 0L..6_000L
+
+            val body = getRawJson("$BASE_URL/private_chat/${encodeSegment(roomId)}.json")
+            if (body == null || body == "null") {
+                return@withContext Result.success(
+                    PrivateChatSnapshot(messages = emptyList(), isFriendTyping = isFriendTyping)
+                )
+            }
+
             val peerLastDeliveredTs = metaObj
                 ?.optJSONObject("lastDelivered")
                 ?.optLong(friendUid, 0L) ?: 0L
             val peerLastReadTs = metaObj
                 ?.optJSONObject("lastRead")
                 ?.optLong(friendUid, 0L) ?: 0L
+            val deletedForEveryoneObj = metaObj?.optJSONObject("deletedForEveryone")
 
             val obj = JSONObject(body)
             val sortedKeys = buildList {
@@ -933,6 +996,12 @@ class TellmeRepository(
             }.sorted()
 
             val messages = sortedKeys.mapNotNull { key ->
+                val isTombstoned = deletedForEveryoneObj != null && (
+                    deletedForEveryoneObj.optBoolean(key, false) ||
+                        deletedForEveryoneObj.optString(key, "") == "true"
+                    )
+                if (isTombstoned) return@mapNotNull null
+
                 val base = parsePrivateEntry(key, obj.opt(key), roomId) ?: return@mapNotNull null
                 val delivery = resolveMessageDeliveryState(
                     isPending = false,
@@ -943,10 +1012,23 @@ class TellmeRepository(
                 )
                 base.copy(deliveryState = delivery)
             }
-            Result.success(messages)
+            Result.success(
+                PrivateChatSnapshot(
+                    messages = messages,
+                    isFriendTyping = isFriendTyping
+                )
+            )
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    suspend fun fetchPrivateMessages(
+        myUid: String,
+        friendUid: String,
+        friendVisibleOnline: Boolean = false
+    ): Result<List<PrivateMessage>> {
+        return fetchPrivateChatSnapshot(myUid, friendUid, friendVisibleOnline).map { it.messages }
     }
 
     suspend fun sendPrivateMessage(
@@ -1034,9 +1116,23 @@ class TellmeRepository(
             }
             val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
             require(isParticipant(myUid, roomId)) { "Akses ditolak" }
-            deletePath(
-                "$BASE_URL/private_chat/${encodeSegment(roomId)}/${encodeSegment(messageId)}.json"
-            )
+            val deleteOutcome = runCatching {
+                deletePath(
+                    "$BASE_URL/private_chat/${encodeSegment(roomId)}/${encodeSegment(messageId)}.json"
+                )
+            }
+            val tombstoneOutcome = runCatching {
+                putJson(
+                    "$BASE_URL/private_chat_meta/${encodeSegment(roomId)}/deletedForEveryone/${encodeSegment(messageId)}.json",
+                    "true"
+                )
+            }
+            runCatching { hideMessageForUser(myUid, messageId) }
+            if (deleteOutcome.isFailure && tombstoneOutcome.isFailure) {
+                throw deleteOutcome.exceptionOrNull()
+                    ?: tombstoneOutcome.exceptionOrNull()
+                    ?: IOException("Gagal menghapus pesan")
+            }
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
@@ -1656,11 +1752,23 @@ class TellmeRepository(
                 patchJson("$BASE_URL/users/${encodeSegment(myUid)}/blocked.json", blockedObj.toString())
             }
             val deletedObj = backup.optJSONObject("deleted_msgs")
+            val deletedIdSet = mutableSetOf<String>()
             if (deletedObj != null && deletedObj.length() > 0) {
+                val delIter = deletedObj.keys()
+                while (delIter.hasNext()) {
+                    val k = delIter.next()
+                    if (deletedObj.optBoolean(k, false) || deletedObj.optString(k, "") == "true") {
+                        deletedIdSet.add(k)
+                    }
+                }
                 patchJson(
                     "$BASE_URL/users/${encodeSegment(myUid)}/deleted_msgs.json",
                     deletedObj.toString()
                 )
+            }
+            // Merge current server deleted_msgs so previously deleted messages never resurrect
+            runCatching { fetchHiddenMessageIds(myUid).getOrNull() }.getOrNull()?.let {
+                deletedIdSet.addAll(it)
             }
             val callLogsObj = backup.optJSONObject("call_logs")
             if (callLogsObj != null && callLogsObj.length() > 0) {
@@ -1672,8 +1780,18 @@ class TellmeRepository(
 
             val publicObj = backup.optJSONObject("publicChat")
             if (publicObj != null && publicObj.length() > 0) {
-                patchJson(CHAT_ENDPOINT, publicObj.toString())
-                restoredPublic = publicObj.length()
+                val filteredPublic = JSONObject()
+                val pubIter = publicObj.keys()
+                while (pubIter.hasNext()) {
+                    val k = pubIter.next()
+                    if (k !in deletedIdSet) {
+                        filteredPublic.put(k, publicObj.opt(k))
+                    }
+                }
+                if (filteredPublic.length() > 0) {
+                    patchJson(CHAT_ENDPOINT, filteredPublic.toString())
+                    restoredPublic = filteredPublic.length()
+                }
             }
 
             val privateChats = backup.optJSONObject("privateChats")
@@ -1684,11 +1802,21 @@ class TellmeRepository(
                     if (isParticipant(myUid, roomId)) {
                         val roomData = privateChats.optJSONObject(roomId)
                         if (roomData != null && roomData.length() > 0) {
-                            patchJson(
-                                "$BASE_URL/private_chat/${encodeSegment(roomId)}.json",
-                                roomData.toString()
-                            )
-                            restoredPrivateRooms++
+                            val filteredRoom = JSONObject()
+                            val msgIter = roomData.keys()
+                            while (msgIter.hasNext()) {
+                                val mk = msgIter.next()
+                                if (mk !in deletedIdSet) {
+                                    filteredRoom.put(mk, roomData.opt(mk))
+                                }
+                            }
+                            if (filteredRoom.length() > 0) {
+                                patchJson(
+                                    "$BASE_URL/private_chat/${encodeSegment(roomId)}.json",
+                                    filteredRoom.toString()
+                                )
+                                restoredPrivateRooms++
+                            }
                         }
                     }
                 }

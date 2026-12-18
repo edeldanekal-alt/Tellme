@@ -106,6 +106,7 @@ import com.example.data.ForwardPayload
 import com.example.data.FriendRequest
 import com.example.data.TellmeUser
 import com.example.data.VoipCallType
+import com.example.data.resolveEnglishGreeting
 import com.example.ui.MainTab
 import com.example.ui.TellmeUiState
 import com.example.ui.components.AttachmentPickerSheet
@@ -119,8 +120,6 @@ import com.example.ui.components.copyPinToClipboard
 import com.example.ui.components.sharePinIntent
 import com.example.ui.theme.TellmeDarkGreen
 import com.example.ui.theme.TellmeErrorRed
-import com.example.ui.theme.TellmeGlassHighlight
-import com.example.ui.theme.TellmeGlossyActionBrush
 import com.example.ui.theme.TellmeMintOnline
 import com.example.ui.theme.TellmeOfflineGray
 import com.example.ui.theme.TellmeSendGreen
@@ -172,6 +171,13 @@ fun HomeScreen(
     modifier: Modifier = Modifier
 ) {
     val currentUser = uiState.currentUser ?: return
+    var greetingText by remember { mutableStateOf(resolveEnglishGreeting()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            greetingText = resolveEnglishGreeting()
+            delay(60_000L)
+        }
+    }
 
     Column(
         modifier = modifier
@@ -179,7 +185,7 @@ fun HomeScreen(
             .background(TellmeThemeColors.surfaceScreenBg)
             .imePadding()
     ) {
-        // Sticky Glossy Dark Green Header
+        // Sticky Glossy Header
         Surface(
             color = Color.Transparent,
             shadowElevation = 6.dp,
@@ -198,7 +204,7 @@ fun HomeScreen(
                     Surface(
                         modifier = Modifier
                             .size(38.dp)
-                            .border(1.dp, TellmeGlassHighlight, CircleShape),
+                            .border(1.dp, TellmeThemeColors.glassHighlight, CircleShape),
                         shape = CircleShape,
                         color = Color.White.copy(alpha = 0.16f)
                     ) {
@@ -215,16 +221,30 @@ fun HomeScreen(
                     Spacer(modifier = Modifier.width(12.dp))
 
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(id = R.string.app_name),
-                            style = MaterialTheme.typography.titleLarge.copy(
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Bold
-                            ),
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = stringResource(id = R.string.app_name),
+                                style = MaterialTheme.typography.titleLarge.copy(
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = greetingText,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                color = Color.White.copy(alpha = 0.84f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("top_english_greeting")
+                            )
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (currentUser.stealthMode) {
                                 Icon(
@@ -417,7 +437,7 @@ fun HomeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(1.dp)
-                        .background(TellmeGlassHighlight)
+                        .background(TellmeThemeColors.glassHighlight)
                 )
             }
         }
@@ -735,8 +755,8 @@ private fun ChatsTabContent(
                         modifier = Modifier
                             .size(50.dp)
                             .clip(CircleShape)
-                            .background(TellmeGlossyActionBrush)
-                            .border(1.dp, TellmeGlassHighlight, CircleShape)
+                            .background(TellmeThemeColors.actionBrush)
+                            .border(1.dp, TellmeThemeColors.glassHighlight, CircleShape)
                     ) {
                         Icon(
                             painter = painterResource(id = R.drawable.ic_dove_logo),
@@ -1170,7 +1190,10 @@ private fun PublicChatTabContent(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            WhatsAppWallpaperCanvas(modifier = Modifier.fillMaxSize())
+            WhatsAppWallpaperCanvas(
+                chatBackground = uiState.chatBackground,
+                modifier = Modifier.fillMaxSize()
+            )
 
             Box(
                 modifier = Modifier
@@ -1456,7 +1479,7 @@ private fun FriendsTabContent(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(22.dp))
                     .background(TellmeThemeColors.headerBrush)
-                    .border(1.dp, TellmeGlassHighlight, RoundedCornerShape(22.dp))
+                    .border(1.dp, TellmeThemeColors.glassHighlight, RoundedCornerShape(22.dp))
             ) {
                 Row(
                     modifier = Modifier.padding(18.dp),
@@ -1568,8 +1591,8 @@ private fun FriendsTabContent(
                             .fillMaxWidth()
                             .heightIn(min = 50.dp)
                             .clip(RoundedCornerShape(24.dp))
-                            .background(TellmeGlossyActionBrush)
-                            .border(1.dp, TellmeGlassHighlight, RoundedCornerShape(24.dp))
+                            .background(TellmeThemeColors.actionBrush)
+                            .border(1.dp, TellmeThemeColors.glassHighlight, RoundedCornerShape(24.dp))
                             .testTag("add_friend_button")
                     ) {
                         Box(

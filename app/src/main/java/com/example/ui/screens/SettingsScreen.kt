@@ -4,9 +4,11 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,12 +30,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
@@ -66,12 +71,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aistudio.tellme.kqmtxz.R
@@ -79,15 +86,16 @@ import com.example.auth.findActivity
 import com.example.data.AppLockConfig
 import com.example.data.AppLockMode
 import com.example.data.AppThemeMode
+import com.example.data.ChatBackgroundStyle
 import com.example.data.DriveAuthOutcome
 import com.example.data.GoogleDriveBackupHelper
 import com.example.data.TellmeCrypto
 import com.example.data.TellmeRingtone
 import com.example.data.TellmeUser
 import com.example.notifications.TellmeSoundPlayer
+import com.example.ui.components.chatBackgroundDrawableRes
 import com.example.ui.theme.TellmeErrorRed
 import com.example.ui.theme.TellmeSendGreen
-import com.example.ui.theme.TellmeTealGreen
 import com.example.ui.theme.TellmeThemeColors
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -104,6 +112,7 @@ fun SettingsScreen(
     selectedRingtone: TellmeRingtone,
     selectedCallRingtone: TellmeRingtone,
     themeMode: AppThemeMode,
+    chatBackground: ChatBackgroundStyle,
     appLockConfig: AppLockConfig,
     blockedUsers: List<TellmeUser>,
     isDriveBusy: Boolean,
@@ -112,6 +121,7 @@ fun SettingsScreen(
     onSelectRingtone: (TellmeRingtone) -> Unit,
     onSelectCallRingtone: (TellmeRingtone) -> Unit,
     onSelectThemeMode: (AppThemeMode) -> Unit,
+    onSelectChatBackground: (ChatBackgroundStyle) -> Unit,
     onSaveAppLock: (AppLockMode, String) -> Unit,
     onDisableAppLock: () -> Unit,
     onRunDriveBackup: (String) -> Unit,
@@ -285,8 +295,8 @@ fun SettingsScreen(
                                     .testTag("theme_default_option")
                             )
                             ThemeOptionTile(
-                                title = "Dark",
-                                subtitle = "Mode Gelap",
+                                title = "Dark Crystal",
+                                subtitle = "Glossy Modern",
                                 icon = Icons.Rounded.DarkMode,
                                 selected = themeMode == AppThemeMode.DARK,
                                 onClick = { onSelectThemeMode(AppThemeMode.DARK) },
@@ -297,6 +307,12 @@ fun SettingsScreen(
                         }
                     }
                 }
+
+                // 1b. Chat Column Background Selector (Default + 5 Curated Non-Clashing Wallpapers)
+                ChatBackgroundPickerCard(
+                    selected = chatBackground,
+                    onSelect = onSelectChatBackground
+                )
 
                 // 2. App Lock Card (PIN 6 Digit / Password)
                 Surface(
@@ -655,7 +671,7 @@ fun SettingsScreen(
                                     Icon(
                                         painter = painterResource(id = R.drawable.ic_dove_logo),
                                         contentDescription = null,
-                                        tint = TellmeTealGreen,
+                                        tint = TellmeThemeColors.accentDarkOrMint,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
@@ -906,6 +922,155 @@ private fun ThemeOptionTile(
                     style = MaterialTheme.typography.labelSmall,
                     color = TellmeThemeColors.textSecondary
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatBackgroundPickerCard(
+    selected: ChatBackgroundStyle,
+    onSelect: (ChatBackgroundStyle) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = TellmeThemeColors.glassCard,
+        shadowElevation = 3.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
+            .testTag("settings_chat_bg_card")
+    ) {
+        Column(modifier = Modifier.padding(18.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = TellmeThemeColors.softMint,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Image,
+                            contentDescription = null,
+                            tint = TellmeThemeColors.accentDarkOrMint,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(id = R.string.settings_chat_bg_title),
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = TellmeThemeColors.textPrimary
+                    )
+                    Text(
+                        text = stringResource(id = R.string.settings_chat_bg_desc),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TellmeThemeColors.textSecondary
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                ChatBackgroundStyle.entries.forEach { style ->
+                    val isSelected = selected == style
+                    val drawableRes = chatBackgroundDrawableRes(style)
+                    Surface(
+                        onClick = { onSelect(style) },
+                        shape = RoundedCornerShape(16.dp),
+                        color = TellmeThemeColors.softMint.copy(alpha = 0.65f),
+                        modifier = Modifier
+                            .width(114.dp)
+                            .height(138.dp)
+                            .border(
+                                width = if (isSelected) 2.5.dp else 1.dp,
+                                color = if (isSelected) TellmeSendGreen else TellmeThemeColors.borderGreen,
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                            .testTag("chat_bg_option_${style.id}")
+                    ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            if (drawableRes != null) {
+                                Image(
+                                    painter = painterResource(id = drawableRes),
+                                    contentDescription = style.label,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(TellmeThemeColors.canvasBg),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = style.label,
+                                        tint = TellmeThemeColors.accentDarkOrMint,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                }
+                            }
+
+                            // Mini simulated bubble preview so user sees text contrast directly
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = TellmeThemeColors.incomingBubble,
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(8.dp)
+                            ) {
+                                Text(
+                                    text = "Halo!",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                    color = TellmeThemeColors.textPrimary,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = "Terpilih",
+                                    tint = TellmeSendGreen,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(6.dp)
+                                        .size(20.dp)
+                                        .background(Color.White, CircleShape)
+                                )
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .background(Color.Black.copy(alpha = 0.56f))
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = style.label,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
