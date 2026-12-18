@@ -19,13 +19,13 @@ import com.example.data.TellmeRingtone
 object TellmeNotificationHelper {
 
     private fun messageChannelIdFor(ringtone: TellmeRingtone): String =
-        "tellme_messages_${ringtone.id}_v4"
+        "tellme_messages_${ringtone.id}_v5"
 
     private fun friendRequestChannelIdFor(ringtone: TellmeRingtone): String =
-        "tellme_friend_req_${ringtone.id}_v4"
+        "tellme_friend_req_${ringtone.id}_v5"
 
     private fun callChannelIdFor(ringtone: TellmeRingtone): String =
-        "tellme_voip_calls_${ringtone.id}_v4"
+        "tellme_voip_calls_${ringtone.id}_v5"
 
     fun ensureChannels(
         context: Context,
@@ -52,9 +52,11 @@ object TellmeNotificationHelper {
                 ).apply {
                     description = context.getString(R.string.notif_channel_desc)
                     enableVibration(true)
+                    enableLights(true)
                     vibrationPattern = longArrayOf(0L, 180L, 90L, 180L)
                     setSound(msgSoundUri, audioAttrs)
                     lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+                    setShowBadge(true)
                 }
                 manager.createNotificationChannel(channel)
             }
@@ -66,11 +68,13 @@ object TellmeNotificationHelper {
                     "Permintaan Pertemanan (${messageRingtone.label})",
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
-                    description = "Notifikasi real-time saat ada permintaan pertemanan masuk"
+                    description = "Notifikasi real-time permintaan & konfirmasi pertemanan"
                     enableVibration(true)
+                    enableLights(true)
                     vibrationPattern = longArrayOf(0L, 200L, 120L, 200L)
                     setSound(msgSoundUri, audioAttrs)
                     lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+                    setShowBadge(true)
                 }
                 manager.createNotificationChannel(reqChannel)
             }
@@ -89,9 +93,11 @@ object TellmeNotificationHelper {
                 ).apply {
                     description = "Notifikasi panggilan suara dan video call masuk"
                     enableVibration(true)
+                    enableLights(true)
                     vibrationPattern = longArrayOf(0L, 450L, 250L, 450L)
                     setSound(callSoundUri, callAudioAttrs)
                     lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+                    setShowBadge(true)
                 }
                 manager.createNotificationChannel(callChannel)
             }
@@ -111,7 +117,8 @@ object TellmeNotificationHelper {
         title: String,
         body: String,
         notificationId: Int,
-        ringtone: TellmeRingtone = TellmeRingtone.DEFAULT_MESSAGE
+        ringtone: TellmeRingtone = TellmeRingtone.DEFAULT_MESSAGE,
+        silentInNotification: Boolean = false
     ) {
         if (!canPostNotifications(context)) return
 
@@ -136,15 +143,16 @@ object TellmeNotificationHelper {
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setVibrate(longArrayOf(0L, 180L, 90L, 180L))
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
 
             val soundUri = TellmeSoundPlayer.ringtoneUri(context, ringtone)
-            if (soundUri != null) {
-                builder.setSound(soundUri)
-                builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE)
-            } else {
+            if (silentInNotification || soundUri == null) {
                 builder.setSilent(true)
+            } else {
+                builder.setSound(soundUri)
+                builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
             }
 
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
@@ -155,7 +163,8 @@ object TellmeNotificationHelper {
         context: Context,
         fromUsername: String,
         notificationId: Int,
-        ringtone: TellmeRingtone = TellmeRingtone.DEFAULT_MESSAGE
+        ringtone: TellmeRingtone = TellmeRingtone.DEFAULT_MESSAGE,
+        silentInNotification: Boolean = false
     ) {
         if (!canPostNotifications(context)) return
 
@@ -181,15 +190,63 @@ object TellmeNotificationHelper {
                 .setCategory(NotificationCompat.CATEGORY_SOCIAL)
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setVibrate(longArrayOf(0L, 200L, 120L, 200L))
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
 
             val soundUri = TellmeSoundPlayer.ringtoneUri(context, ringtone)
-            if (soundUri != null) {
-                builder.setSound(soundUri)
-                builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE)
-            } else {
+            if (silentInNotification || soundUri == null) {
                 builder.setSilent(true)
+            } else {
+                builder.setSound(soundUri)
+                builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
+            }
+
+            NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        }
+    }
+
+    fun showFriendRequestConfirmedNotification(
+        context: Context,
+        friendUsername: String,
+        notificationId: Int,
+        ringtone: TellmeRingtone = TellmeRingtone.DEFAULT_MESSAGE,
+        silentInNotification: Boolean = false
+    ) {
+        if (!canPostNotifications(context)) return
+
+        ensureChannels(context, messageRingtone = ringtone)
+
+        runCatching {
+            val intent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                notificationId,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val body = "$friendUsername telah menyetujui permintaan pertemanan Anda."
+            val builder = NotificationCompat.Builder(context, friendRequestChannelIdFor(ringtone))
+                .setSmallIcon(R.drawable.ic_dove_logo)
+                .setContentTitle("Permintaan Pertemanan Disetujui")
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setVibrate(longArrayOf(0L, 200L, 120L, 200L))
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+
+            val soundUri = TellmeSoundPlayer.ringtoneUri(context, ringtone)
+            if (silentInNotification || soundUri == null) {
+                builder.setSilent(true)
+            } else {
+                builder.setSound(soundUri)
+                builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
             }
 
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
@@ -201,7 +258,8 @@ object TellmeNotificationHelper {
         callerName: String,
         callRingtone: TellmeRingtone = TellmeRingtone.DEFAULT_CALL,
         isVideoCall: Boolean = false,
-        notificationId: Int = 9001
+        notificationId: Int = 9001,
+        silentInNotification: Boolean = false
     ) {
         if (!canPostNotifications(context)) return
 
@@ -232,17 +290,18 @@ object TellmeNotificationHelper {
                 .setCategory(NotificationCompat.CATEGORY_CALL)
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setVibrate(longArrayOf(0L, 450L, 250L, 450L))
                 .setOngoing(true)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
                 .setFullScreenIntent(pendingIntent, true)
 
             val soundUri = TellmeSoundPlayer.ringtoneUri(context, callRingtone)
-            if (soundUri != null) {
-                builder.setSound(soundUri)
-                builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE)
-            } else {
+            if (silentInNotification || soundUri == null) {
                 builder.setSilent(true)
+            } else {
+                builder.setSound(soundUri)
+                builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
             }
 
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())

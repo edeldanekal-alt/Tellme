@@ -2,10 +2,20 @@ package com.example.data
 
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import com.google.firebase.database.ChildEventListener
+import com.google.firebase.database.DataSnapshot
+import com.google.firebase.database.DatabaseError
+import com.google.firebase.database.FirebaseDatabase
+import com.google.firebase.database.ValueEventListener
+import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -43,99 +53,151 @@ class TellmeRepository(
     private fun encodeSegment(segment: String): String =
         URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
 
-    private suspend fun authUrl(rawUrl: String): String {
-        val currentUser = Firebase.auth.currentUser
-        val token = runCatching {
-            val now = System.currentTimeMillis()
-            if (currentUser != null &&
-                cachedTokenUid == currentUser.uid &&
-                !cachedToken.isNullOrBlank() &&
-                now - cachedTokenFetchedAt < 40 * 60_000L
-            ) {
-                cachedToken
-            } else {
-                val fresh = currentUser?.getIdToken(false)?.awaitResult()?.token
-                if (!fresh.isNullOrBlank() && currentUser != null) {
-                    cachedToken = fresh
-                    cachedTokenUid = currentUser.uid
-                    cachedTokenFetchedAt = now
-                }
-                fresh
-            }
-        }.getOrNull()
+    private fun appendAuthParam(rawUrl: String, token: String?): String {
         if (token.isNullOrBlank()) return rawUrl
         val sep = if ('?' in rawUrl) '&' else '?'
         return "$rawUrl${sep}auth=${encodeSegment(token)}"
     }
 
-    private fun blockingAuthToken(): String? {
-        val currentUser = Firebase.auth.currentUser ?: return null
+    private fun databaseOrNull(): FirebaseDatabase? =
+        runCatching { FirebaseDatabase.getInstance(BASE_URL) }.getOrNull()
+
+    private fun invalidateCachedToken() {
+        cachedToken = null
+        cachedTokenUid = null
+        cachedTokenFetchedAt = 0L
+    }
+
+    private suspend fun resolveAuthToken(forceRefresh: Boolean = false): String? {
+        val currentUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return null
         val now = System.currentTimeMillis()
-        if (cachedTokenUid == currentUser.uid &&
+        if (!forceRefresh &&
+            cachedTokenUid == currentUser.uid &&
             !cachedToken.isNullOrBlank() &&
-            now - cachedTokenFetchedAt < 40 * 60_000L
+            now - cachedTokenFetchedAt < 35 * 60_000L
+        ) {
+            return cachedToken
+        }
+        val fetched = runCatching {
+            currentUser.getIdToken(forceRefresh).awaitResult()?.token
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: if (!forceRefresh) {
+                runCatching {
+                    currentUser.getIdToken(true).awaitResult()?.token
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+        if (!fetched.isNullOrBlank()) {
+            cachedToken = fetched
+            cachedTokenUid = currentUser.uid
+            cachedTokenFetchedAt = System.currentTimeMillis()
+        }
+        return fetched
+    }
+
+    private suspend fun requireLiveIdToken(forceRefresh: Boolean = true): String {
+        val currentUser = runCatching { Firebase.auth.currentUser }.getOrNull()
+            ?: throw IOException("Sesi login Firebase tidak aktif (401). Silakan login ulang.")
+        val token = resolveAuthToken(forceRefresh = forceRefresh)
+            ?.takeIf { it.isNotBlank() }
+            ?: resolveAuthToken(forceRefresh = true)?.takeIf { it.isNotBlank() }
+            ?: throw IOException("Gagal mengambil ID Token Firebase (401). Silakan login ulang.")
+        return token
+    }
+
+    private fun blockingAuthToken(forceRefresh: Boolean = false): String? {
+        val currentUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return null
+        val now = System.currentTimeMillis()
+        if (!forceRefresh &&
+            cachedTokenUid == currentUser.uid &&
+            !cachedToken.isNullOrBlank() &&
+            now - cachedTokenFetchedAt < 35 * 60_000L
         ) {
             return cachedToken
         }
         return runCatching {
             val fresh = com.google.android.gms.tasks.Tasks.await(
-                currentUser.getIdToken(false),
-                2,
+                currentUser.getIdToken(forceRefresh),
+                4,
                 TimeUnit.SECONDS
             )?.token
             if (!fresh.isNullOrBlank()) {
                 cachedToken = fresh
                 cachedTokenUid = currentUser.uid
-                cachedTokenFetchedAt = now
+                cachedTokenFetchedAt = System.currentTimeMillis()
             }
             fresh
         }.getOrNull()
     }
 
-    private suspend fun getRawJson(url: String): String? {
-        val signedUrl = authUrl(url)
-        val request = Request.Builder().url(signedUrl).get().build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code}: ${response.message}")
+    private suspend fun executeAuthedString(
+        rawUrl: String,
+        forceFreshAuth: Boolean = false,
+        requestBuilder: (signedUrl: String) -> Request
+    ): String? {
+        val initialToken = if (forceFreshAuth) {
+            requireLiveIdToken(forceRefresh = true)
+        } else {
+            resolveAuthToken(forceRefresh = false)
+        }
+        val signedUrl = appendAuthParam(rawUrl, initialToken)
+        client.newCall(requestBuilder(signedUrl)).execute().use { response ->
+            if (response.isSuccessful) {
+                return response.body?.string()?.trim()
             }
-            return response.body?.string()?.trim()
+            if (response.code == 401 || response.code == 403) {
+                invalidateCachedToken()
+                val refreshed = resolveAuthToken(forceRefresh = true)
+                if (!refreshed.isNullOrBlank()) {
+                    val retryUrl = appendAuthParam(rawUrl, refreshed)
+                    client.newCall(requestBuilder(retryUrl)).execute().use { retryResponse ->
+                        if (retryResponse.isSuccessful) {
+                            return retryResponse.body?.string()?.trim()
+                        }
+                        throw IOException("HTTP ${retryResponse.code}: ${retryResponse.message}")
+                    }
+                }
+            }
+            throw IOException("HTTP ${response.code}: ${response.message}")
         }
     }
 
-    private suspend fun putJson(url: String, jsonBody: String) {
-        val signedUrl = authUrl(url)
-        val request = Request.Builder()
-            .url(signedUrl)
-            .put(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code}: ${response.message}")
-            }
+    private suspend fun getRawJson(url: String, forceFreshAuth: Boolean = false): String? {
+        return executeAuthedString(url, forceFreshAuth) { signedUrl ->
+            Request.Builder().url(signedUrl).get().build()
         }
     }
 
-    private suspend fun patchJson(url: String, jsonBody: String) {
-        val signedUrl = authUrl(url)
-        val request = Request.Builder()
-            .url(signedUrl)
-            .patch(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code}: ${response.message}")
-            }
+    private suspend fun putJson(
+        url: String,
+        jsonBody: String,
+        forceFreshAuth: Boolean = false
+    ) {
+        executeAuthedString(url, forceFreshAuth) { signedUrl ->
+            Request.Builder()
+                .url(signedUrl)
+                .put(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
         }
     }
 
-    private suspend fun deletePath(url: String) {
-        val signedUrl = authUrl(url)
-        val request = Request.Builder().url(signedUrl).delete().build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code}: ${response.message}")
-            }
+    private suspend fun patchJson(
+        url: String,
+        jsonBody: String,
+        forceFreshAuth: Boolean = false
+    ) {
+        executeAuthedString(url, forceFreshAuth) { signedUrl ->
+            Request.Builder()
+                .url(signedUrl)
+                .patch(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        }
+    }
+
+    private suspend fun deletePath(url: String, forceFreshAuth: Boolean = false) {
+        executeAuthedString(url, forceFreshAuth) { signedUrl ->
+            Request.Builder().url(signedUrl).delete().build()
         }
     }
 
@@ -213,21 +275,16 @@ class TellmeRepository(
                 put("v", 2)
             }.toString()
 
-            val requestBody = encryptedEnvelope.toRequestBody(JSON_MEDIA_TYPE)
-            val request = Request.Builder().url(authUrl(CHAT_ENDPOINT)).post(requestBody).build()
-
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    return@withContext Result.failure(
-                        IOException("HTTP ${response.code}: ${response.message}")
-                    )
-                }
-                val respText = response.body?.string().orEmpty()
-                val createdKey = runCatching {
-                    JSONObject(respText).optString("name", "")
-                }.getOrDefault("")
-                Result.success(createdKey)
-            }
+            val respText = executeAuthedString(CHAT_ENDPOINT) { signedUrl ->
+                Request.Builder()
+                    .url(signedUrl)
+                    .post(encryptedEnvelope.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+            }.orEmpty()
+            val createdKey = runCatching {
+                JSONObject(respText).optString("name", "")
+            }.getOrDefault("")
+            Result.success(createdKey)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1076,30 +1133,24 @@ class TellmeRepository(
                 put("v", 2)
             }.toString()
 
-            val requestBody = encryptedEnvelope.toRequestBody(JSON_MEDIA_TYPE)
-            val request = Request.Builder()
-                .url(authUrl("$BASE_URL/private_chat/${encodeSegment(roomId)}.json"))
-                .post(requestBody)
-                .build()
-
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    return@withContext Result.failure(
-                        IOException("HTTP ${response.code}: ${response.message}")
+            val respText = executeAuthedString(
+                "$BASE_URL/private_chat/${encodeSegment(roomId)}.json"
+            ) { signedUrl ->
+                Request.Builder()
+                    .url(signedUrl)
+                    .post(encryptedEnvelope.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+            }.orEmpty()
+            val key = runCatching { JSONObject(respText).optString("name", "") }.getOrDefault("")
+            if (friendVisibleOnline) {
+                runCatching {
+                    putJson(
+                        "$BASE_URL/private_chat_meta/${encodeSegment(roomId)}/lastDelivered/${encodeSegment(friendUid)}.json",
+                        now.toString()
                     )
                 }
-                val respText = response.body?.string().orEmpty()
-                val key = runCatching { JSONObject(respText).optString("name", "") }.getOrDefault("")
-                if (friendVisibleOnline) {
-                    runCatching {
-                        putJson(
-                            "$BASE_URL/private_chat_meta/${encodeSegment(roomId)}/lastDelivered/${encodeSegment(friendUid)}.json",
-                            now.toString()
-                        )
-                    }
-                }
-                Result.success(key)
             }
+            Result.success(key)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1140,6 +1191,256 @@ class TellmeRepository(
     }
 
     // =====================================================================
+    // FCM TOKEN SYNC & REAL-TIME FIREBASE SDK OBSERVERS
+    // =====================================================================
+
+    suspend fun refreshAndSyncFcmToken(uid: String): String? = withContext(Dispatchers.IO) {
+        if (uid.isBlank()) return@withContext null
+        val fcmToken = runCatching {
+            FirebaseMessaging.getInstance().token.awaitResult()
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return@withContext null
+        runCatching {
+            putJson(
+                "$BASE_URL/users/${encodeSegment(uid)}/fcmToken.json",
+                JSONObject.quote(fcmToken),
+                forceFreshAuth = false
+            )
+        }
+        fcmToken
+    }
+
+    suspend fun syncProvidedFcmToken(uid: String, fcmToken: String) = withContext(Dispatchers.IO) {
+        if (uid.isBlank() || fcmToken.isBlank()) return@withContext
+        runCatching {
+            putJson(
+                "$BASE_URL/users/${encodeSegment(uid)}/fcmToken.json",
+                JSONObject.quote(fcmToken),
+                forceFreshAuth = false
+            )
+        }
+    }
+
+    suspend fun fetchUserFcmToken(uid: String): String? = withContext(Dispatchers.IO) {
+        if (uid.isBlank()) return@withContext null
+        runCatching {
+            parseStringValue(
+                getRawJson("$BASE_URL/users/${encodeSegment(uid)}/fcmToken.json")
+            )
+        }.getOrNull()
+    }
+
+    fun observeIncomingCall(myUid: String): Flow<VoipCallSession?> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || myUid.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+
+        val incomingRef = db.getReference("users/$myUid/incoming_call")
+        val callsQuery = db.getReference("voip_calls").orderByChild("calleeUid").equalTo(myUid)
+
+        fun handleSessionSnapshot(snapshot: DataSnapshot) {
+            val session = parseCallSnapshot(snapshot)
+            if (session != null &&
+                session.calleeUid == myUid &&
+                session.status == VoipCallStatus.RINGING &&
+                System.currentTimeMillis() - session.createdAt <= 90_000L
+            ) {
+                trySend(session)
+            }
+        }
+
+        val incomingListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val callId = snapshot.getValue(String::class.java)?.trim().orEmpty()
+                if (callId.isBlank()) {
+                    trySend(null)
+                    return
+                }
+                launch(Dispatchers.IO) {
+                    val session = fetchCallSession(callId).getOrNull()
+                    if (session != null &&
+                        session.status == VoipCallStatus.RINGING &&
+                        System.currentTimeMillis() - session.createdAt <= 90_000L
+                    ) {
+                        trySend(session)
+                    } else if (session == null ||
+                        session.status == VoipCallStatus.ENDED ||
+                        session.status == VoipCallStatus.DECLINED
+                    ) {
+                        trySend(null)
+                    }
+                }
+            }
+
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+
+        val callsChildListener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                handleSessionSnapshot(snapshot)
+            }
+
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
+                handleSessionSnapshot(snapshot)
+            }
+
+            override fun onChildRemoved(snapshot: DataSnapshot) = Unit
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+
+        incomingRef.addValueEventListener(incomingListener)
+        callsQuery.addChildEventListener(callsChildListener)
+
+        awaitClose {
+            runCatching { incomingRef.removeEventListener(incomingListener) }
+            runCatching { callsQuery.removeEventListener(callsChildListener) }
+        }
+    }
+
+    fun observeCallSession(callId: String): Flow<VoipCallSession?> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || callId.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference("voip_calls/$callId")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                if (!snapshot.exists()) {
+                    trySend(null)
+                } else {
+                    trySend(parseCallSnapshot(snapshot))
+                }
+            }
+
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
+
+    fun observeIncomingFriendRequestsSignal(myUid: String): Flow<Long> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || myUid.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference("users/$myUid/friend_requests_in")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                trySend(System.currentTimeMillis())
+            }
+
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
+
+    fun observeFriendsSignal(myUid: String): Flow<Long> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || myUid.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference("users/$myUid/friends")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                trySend(System.currentTimeMillis())
+            }
+
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
+
+    fun observePublicChatSignal(): Flow<Long> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null) {
+            close()
+            return@callbackFlow
+        }
+        val query = db.getReference("chat-umum").limitToLast(1)
+        val listener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                trySend(System.currentTimeMillis())
+            }
+
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
+                trySend(System.currentTimeMillis())
+            }
+
+            override fun onChildRemoved(snapshot: DataSnapshot) = Unit
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        query.addChildEventListener(listener)
+        awaitClose { runCatching { query.removeEventListener(listener) } }
+    }
+
+    fun observePrivateRoomSignal(roomId: String): Flow<Long> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || roomId.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val query = db.getReference("private_chat/$roomId").limitToLast(1)
+        val listener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                trySend(System.currentTimeMillis())
+            }
+
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
+                trySend(System.currentTimeMillis())
+            }
+
+            override fun onChildRemoved(snapshot: DataSnapshot) = Unit
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        query.addChildEventListener(listener)
+        awaitClose { runCatching { query.removeEventListener(listener) } }
+    }
+
+    private fun parseCallSnapshot(snapshot: DataSnapshot): VoipCallSession? {
+        if (!snapshot.exists()) return null
+        val callId = snapshot.child("callId").getValue(String::class.java)
+            ?.takeIf { it.isNotBlank() } ?: snapshot.key.orEmpty()
+        val callerUid = snapshot.child("callerUid").getValue(String::class.java).orEmpty()
+        val calleeUid = snapshot.child("calleeUid").getValue(String::class.java).orEmpty()
+        if (callerUid.isBlank() || calleeUid.isBlank()) return null
+
+        val typeRaw = snapshot.child("callType").getValue(String::class.java)
+            ?.takeIf { it.isNotBlank() }
+            ?: snapshot.child("type").getValue(String::class.java)
+            ?: "AUDIO"
+        val statusRaw = snapshot.child("status").getValue(String::class.java).orEmpty()
+        val createdAtVal = snapshot.child("createdAt").getValue(Long::class.java)
+            ?: snapshot.child("createdAt").getValue(Double::class.java)?.toLong()
+            ?: 0L
+
+        return VoipCallSession(
+            callId = callId,
+            roomId = snapshot.child("roomId").getValue(String::class.java).orEmpty()
+                .ifBlank { PinGenerator.buildPrivateRoomId(callerUid, calleeUid) },
+            callerUid = callerUid,
+            callerName = snapshot.child("callerName").getValue(String::class.java)
+                ?.takeIf { it.isNotBlank() } ?: "Teman",
+            callerFoto = snapshot.child("callerFoto").getValue(String::class.java).orEmpty(),
+            calleeUid = calleeUid,
+            calleeName = snapshot.child("calleeName").getValue(String::class.java)
+                ?.takeIf { it.isNotBlank() } ?: "Teman",
+            calleeFoto = snapshot.child("calleeFoto").getValue(String::class.java).orEmpty(),
+            callType = VoipCallType.fromWire(typeRaw),
+            status = VoipCallStatus.fromWire(statusRaw),
+            createdAt = createdAtVal
+        )
+    }
+
+    // =====================================================================
     // VOIP SIGNALING & ENCRYPTED AUDIO FRAME RELAY
     // =====================================================================
 
@@ -1149,6 +1450,9 @@ class TellmeRepository(
         callType: VoipCallType = VoipCallType.AUDIO
     ): Result<VoipCallSession> = withContext(Dispatchers.IO) {
         try {
+            // Always fetch a fresh live ID token via getIdToken(true) before initiating VoIP call
+            requireLiveIdToken(forceRefresh = true)
+
             if (isBlockedEitherWay(caller.uid, callee.uid)) {
                 return@withContext Result.failure(
                     IllegalStateException("Tidak dapat melakukan panggilan karena pengguna diblokir")
@@ -1157,6 +1461,10 @@ class TellmeRepository(
             val roomId = PinGenerator.buildPrivateRoomId(caller.uid, callee.uid)
             val callId = "call_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
             val createdAt = System.currentTimeMillis()
+
+            // Refresh caller FCM token & read callee's latest FCM token if available
+            val callerFcm = runCatching { refreshAndSyncFcmToken(caller.uid) }.getOrNull().orEmpty()
+            val calleeFcm = runCatching { fetchUserFcmToken(callee.uid) }.getOrNull().orEmpty()
 
             val session = VoipCallSession(
                 callId = callId,
@@ -1181,15 +1489,23 @@ class TellmeRepository(
                 put("calleeUid", session.calleeUid)
                 put("calleeName", session.calleeName)
                 put("calleeFoto", session.calleeFoto)
+                put("type", session.callType.name)
                 put("callType", session.callType.name)
                 put("status", session.status.name)
                 put("createdAt", session.createdAt)
+                if (callerFcm.isNotBlank()) put("callerFcmToken", callerFcm)
+                if (calleeFcm.isNotBlank()) put("calleeFcmToken", calleeFcm)
             }.toString()
 
-            putJson("$BASE_URL/voip_calls/${encodeSegment(callId)}.json", payload)
+            putJson(
+                "$BASE_URL/voip_calls/${encodeSegment(callId)}.json",
+                payload,
+                forceFreshAuth = true
+            )
             putJson(
                 "$BASE_URL/users/${encodeSegment(callee.uid)}/incoming_call.json",
-                JSONObject.quote(callId)
+                JSONObject.quote(callId),
+                forceFreshAuth = true
             )
             Result.success(session)
         } catch (e: Exception) {
@@ -1200,8 +1516,12 @@ class TellmeRepository(
     suspend fun fetchIncomingCall(myUid: String): Result<VoipCallSession?> =
         withContext(Dispatchers.IO) {
             try {
+                requireLiveIdToken(forceRefresh = true)
                 val callId = parseStringValue(
-                    getRawJson("$BASE_URL/users/${encodeSegment(myUid)}/incoming_call.json")
+                    getRawJson(
+                        "$BASE_URL/users/${encodeSegment(myUid)}/incoming_call.json",
+                        forceFreshAuth = false
+                    )
                 ) ?: return@withContext Result.success(null)
 
                 val session = fetchCallSession(callId).getOrNull()
@@ -1211,7 +1531,10 @@ class TellmeRepository(
                     (System.currentTimeMillis() - session.createdAt > 90_000L && session.status == VoipCallStatus.RINGING)
                 ) {
                     runCatching {
-                        deletePath("$BASE_URL/users/${encodeSegment(myUid)}/incoming_call.json")
+                        deletePath(
+                            "$BASE_URL/users/${encodeSegment(myUid)}/incoming_call.json",
+                            forceFreshAuth = true
+                        )
                     }
                     return@withContext Result.success(null)
                 }
@@ -1224,11 +1547,15 @@ class TellmeRepository(
     suspend fun fetchCallSession(callId: String): Result<VoipCallSession?> =
         withContext(Dispatchers.IO) {
             try {
-                val raw = getRawJson("$BASE_URL/voip_calls/${encodeSegment(callId)}.json")
+                val raw = getRawJson(
+                    "$BASE_URL/voip_calls/${encodeSegment(callId)}.json",
+                    forceFreshAuth = true
+                )
                 if (raw.isNullOrBlank() || raw == "null") {
                     return@withContext Result.success(null)
                 }
                 val obj = JSONObject(raw)
+                val typeRaw = obj.optString("callType").ifBlank { obj.optString("type", "AUDIO") }
                 Result.success(
                     VoipCallSession(
                         callId = obj.optString("callId", callId),
@@ -1239,7 +1566,7 @@ class TellmeRepository(
                         calleeUid = obj.optString("calleeUid", ""),
                         calleeName = obj.optString("calleeName", "Teman"),
                         calleeFoto = obj.optString("calleeFoto", ""),
-                        callType = VoipCallType.fromWire(obj.optString("callType", "AUDIO")),
+                        callType = VoipCallType.fromWire(typeRaw),
                         status = VoipCallStatus.fromWire(obj.optString("status", "")),
                         createdAt = obj.optLong("createdAt", 0L)
                     )
@@ -1254,19 +1581,31 @@ class TellmeRepository(
         newStatus: VoipCallStatus
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
+            requireLiveIdToken(forceRefresh = true)
             val patch = JSONObject().apply { put("status", newStatus.name) }.toString()
-            patchJson("$BASE_URL/voip_calls/${encodeSegment(session.callId)}.json", patch)
+            patchJson(
+                "$BASE_URL/voip_calls/${encodeSegment(session.callId)}.json",
+                patch,
+                forceFreshAuth = true
+            )
             if (newStatus == VoipCallStatus.ENDED || newStatus == VoipCallStatus.DECLINED) {
                 runCatching {
                     deletePath(
-                        "$BASE_URL/users/${encodeSegment(session.calleeUid)}/incoming_call.json"
+                        "$BASE_URL/users/${encodeSegment(session.calleeUid)}/incoming_call.json",
+                        forceFreshAuth = true
                     )
                 }
                 runCatching {
-                    deletePath("$BASE_URL/voip_audio/${encodeSegment(session.callId)}.json")
+                    deletePath(
+                        "$BASE_URL/voip_audio/${encodeSegment(session.callId)}.json",
+                        forceFreshAuth = true
+                    )
                 }
                 runCatching {
-                    deletePath("$BASE_URL/voip_video/${encodeSegment(session.callId)}.json")
+                    deletePath(
+                        "$BASE_URL/voip_video/${encodeSegment(session.callId)}.json",
+                        forceFreshAuth = true
+                    )
                 }
             }
             Result.success(Unit)
@@ -1281,26 +1620,44 @@ class TellmeRepository(
                 put("seq", seq)
                 put("data", encryptedPayload)
             }.toString()
-            val token = blockingAuthToken()
             val rawUrl = "$BASE_URL/voip_audio/${encodeSegment(callId)}/${encodeSegment(senderUid)}.json"
-            val url = if (token.isNullOrBlank()) rawUrl else "$rawUrl?auth=${encodeSegment(token)}"
-            val request = Request.Builder()
-                .url(url)
+            val token = blockingAuthToken(false) ?: blockingAuthToken(true) ?: return
+            val req = Request.Builder()
+                .url(appendAuthParam(rawUrl, token))
                 .put(json.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            client.newCall(request).execute().close()
+            client.newCall(req).execute().use { resp ->
+                if (resp.code == 401 || resp.code == 403) {
+                    invalidateCachedToken()
+                    val refreshed = blockingAuthToken(true) ?: return
+                    val retryReq = Request.Builder()
+                        .url(appendAuthParam(rawUrl, refreshed))
+                        .put(json.toRequestBody(JSON_MEDIA_TYPE))
+                        .build()
+                    client.newCall(retryReq).execute().close()
+                }
+            }
         }
     }
 
     fun fetchVoipAudioFrame(callId: String, peerUid: String): Pair<Long, String>? {
         return runCatching {
-            val token = blockingAuthToken()
             val rawUrl = "$BASE_URL/voip_audio/${encodeSegment(callId)}/${encodeSegment(peerUid)}.json"
-            val url = if (token.isNullOrBlank()) rawUrl else "$rawUrl?auth=${encodeSegment(token)}"
-            val request = Request.Builder().url(url).get().build()
+            val token = blockingAuthToken(false) ?: blockingAuthToken(true) ?: return null
+            val request = Request.Builder().url(appendAuthParam(rawUrl, token)).get().build()
             client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val body = resp.body?.string()?.trim().orEmpty()
+                val body = if (resp.code == 401 || resp.code == 403) {
+                    invalidateCachedToken()
+                    val refreshed = blockingAuthToken(true) ?: return null
+                    val retryReq = Request.Builder().url(appendAuthParam(rawUrl, refreshed)).get().build()
+                    client.newCall(retryReq).execute().use { r2 ->
+                        if (!r2.isSuccessful) return null
+                        r2.body?.string()?.trim().orEmpty()
+                    }
+                } else {
+                    if (!resp.isSuccessful) return null
+                    resp.body?.string()?.trim().orEmpty()
+                }
                 if (body.isEmpty() || body == "null") return null
                 val obj = JSONObject(body)
                 val seq = obj.optLong("seq", 0L)
@@ -1316,26 +1673,44 @@ class TellmeRepository(
                 put("seq", seq)
                 put("data", encryptedPayload)
             }.toString()
-            val token = blockingAuthToken()
             val rawUrl = "$BASE_URL/voip_video/${encodeSegment(callId)}/${encodeSegment(senderUid)}.json"
-            val url = if (token.isNullOrBlank()) rawUrl else "$rawUrl?auth=${encodeSegment(token)}"
-            val request = Request.Builder()
-                .url(url)
+            val token = blockingAuthToken(false) ?: blockingAuthToken(true) ?: return
+            val req = Request.Builder()
+                .url(appendAuthParam(rawUrl, token))
                 .put(json.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            client.newCall(request).execute().close()
+            client.newCall(req).execute().use { resp ->
+                if (resp.code == 401 || resp.code == 403) {
+                    invalidateCachedToken()
+                    val refreshed = blockingAuthToken(true) ?: return
+                    val retryReq = Request.Builder()
+                        .url(appendAuthParam(rawUrl, refreshed))
+                        .put(json.toRequestBody(JSON_MEDIA_TYPE))
+                        .build()
+                    client.newCall(retryReq).execute().close()
+                }
+            }
         }
     }
 
     fun fetchVoipVideoFrame(callId: String, peerUid: String): Pair<Long, String>? {
         return runCatching {
-            val token = blockingAuthToken()
             val rawUrl = "$BASE_URL/voip_video/${encodeSegment(callId)}/${encodeSegment(peerUid)}.json"
-            val url = if (token.isNullOrBlank()) rawUrl else "$rawUrl?auth=${encodeSegment(token)}"
-            val request = Request.Builder().url(url).get().build()
+            val token = blockingAuthToken(false) ?: blockingAuthToken(true) ?: return null
+            val request = Request.Builder().url(appendAuthParam(rawUrl, token)).get().build()
             client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val body = resp.body?.string()?.trim().orEmpty()
+                val body = if (resp.code == 401 || resp.code == 403) {
+                    invalidateCachedToken()
+                    val refreshed = blockingAuthToken(true) ?: return null
+                    val retryReq = Request.Builder().url(appendAuthParam(rawUrl, refreshed)).get().build()
+                    client.newCall(retryReq).execute().use { r2 ->
+                        if (!r2.isSuccessful) return null
+                        r2.body?.string()?.trim().orEmpty()
+                    }
+                } else {
+                    if (!resp.isSuccessful) return null
+                    resp.body?.string()?.trim().orEmpty()
+                }
                 if (body.isEmpty() || body == "null") return null
                 val obj = JSONObject(body)
                 val seq = obj.optLong("seq", 0L)

@@ -537,6 +537,7 @@ fun SettingsScreen(
                     title = stringResource(id = R.string.settings_ringtone_title),
                     subtitle = stringResource(id = R.string.settings_ringtone_desc),
                     headerIcon = Icons.Rounded.NotificationsActive,
+                    options = TellmeRingtone.MESSAGE_OPTIONS,
                     selected = selectedRingtone,
                     testTagPrefix = "ringtone_option",
                     onSelect = { ringtone ->
@@ -550,6 +551,7 @@ fun SettingsScreen(
                     title = stringResource(id = R.string.settings_call_ringtone_title),
                     subtitle = stringResource(id = R.string.settings_call_ringtone_desc),
                     headerIcon = Icons.Rounded.Call,
+                    options = TellmeRingtone.CALL_OPTIONS,
                     selected = selectedCallRingtone,
                     testTagPrefix = "call_ringtone_option",
                     onSelect = { ringtone ->
@@ -777,6 +779,7 @@ private fun RingtonePickerCard(
     title: String,
     subtitle: String,
     headerIcon: androidx.compose.ui.graphics.vector.ImageVector,
+    options: List<TellmeRingtone>,
     selected: TellmeRingtone,
     testTagPrefix: String,
     onSelect: (TellmeRingtone) -> Unit
@@ -824,7 +827,7 @@ private fun RingtonePickerCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            TellmeRingtone.entries.forEachIndexed { idx, ringtone ->
+            options.forEachIndexed { idx, ringtone ->
                 if (idx > 0) {
                     HorizontalDivider(
                         color = TellmeThemeColors.divider,

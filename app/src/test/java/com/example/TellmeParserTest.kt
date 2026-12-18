@@ -147,7 +147,19 @@ class TellmeParserTest {
     @Test
     fun `ringtone theme and voip status enums parse wire ids cleanly`() {
         assertEquals(TellmeRingtone.CRYSTAL, TellmeRingtone.fromId("crystal"))
+        assertEquals(TellmeRingtone.AURORA, TellmeRingtone.fromId("aurora"))
+        assertEquals(TellmeRingtone.BUBBLE, TellmeRingtone.fromId("bubble"))
+        assertEquals(TellmeRingtone.HARMONY, TellmeRingtone.fromId("harmony"))
+        assertEquals(TellmeRingtone.CALL_DIGITAL, TellmeRingtone.fromId("call_digital"))
+        assertEquals(TellmeRingtone.CALL_MARIMBA, TellmeRingtone.fromId("call_marimba"))
+        assertEquals(TellmeRingtone.CALL_GALAXY, TellmeRingtone.fromId("call_galaxy"))
         assertEquals(TellmeRingtone.CHIME, TellmeRingtone.fromId("nonexistent"))
+        assertTrue(TellmeRingtone.MESSAGE_OPTIONS.containsAll(listOf(
+            TellmeRingtone.CHIME, TellmeRingtone.AURORA, TellmeRingtone.BUBBLE, TellmeRingtone.HARMONY
+        )))
+        assertTrue(TellmeRingtone.CALL_OPTIONS.containsAll(listOf(
+            TellmeRingtone.CALL_CLASSIC, TellmeRingtone.CALL_DIGITAL, TellmeRingtone.CALL_MARIMBA, TellmeRingtone.CALL_GALAXY
+        )))
         assertEquals(AppThemeMode.DARK, AppThemeMode.fromId("dark"))
         assertEquals(AppThemeMode.DEFAULT, AppThemeMode.fromId(null))
         assertEquals(VoipCallStatus.CONNECTED, VoipCallStatus.fromWire("connected"))

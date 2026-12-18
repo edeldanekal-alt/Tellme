@@ -13,17 +13,40 @@ import kotlinx.coroutines.flow.map
 
 private val Context.tellmeDataStore by preferencesDataStore(name = "tellme_settings_prefs")
 
-enum class TellmeRingtone(val id: String, val label: String, val description: String) {
-    CHIME("chime", "Tellme Chime", "Nada pesan klasik Tellme yang cerah"),
-    CALL_CLASSIC("call_classic", "Dering Klasik", "Nada dering telepon klasik untuk panggilan VoIP"),
-    CRYSTAL("crystal", "Kristal", "Dentingan kristal tiga nada"),
-    DOVE("dove", "Kicau Merpati", "Alunan ringan khas merpati Tellme"),
-    SOFT("soft", "Nada Lembut", "Lonceng lembut dan tenang"),
-    SILENT("silent", "Hening / Senyap", "Notifikasi masuk tanpa suara ringtone");
+enum class RingtoneCategory {
+    MESSAGE,
+    CALL,
+    BOTH
+}
+
+enum class TellmeRingtone(
+    val id: String,
+    val label: String,
+    val description: String,
+    val category: RingtoneCategory = RingtoneCategory.BOTH
+) {
+    CHIME("chime", "Tellme Chime", "Nada pesan klasik Tellme yang cerah", RingtoneCategory.MESSAGE),
+    AURORA("aurora", "Aurora Spark", "Arpeggio modern yang jernih dan ringan", RingtoneCategory.MESSAGE),
+    BUBBLE("bubble", "Crystal Pop", "Dentingan pop dua nada yang segar", RingtoneCategory.MESSAGE),
+    HARMONY("harmony", "Morning Dew", "Akor hangat lembut untuk pesan masuk", RingtoneCategory.MESSAGE),
+    CALL_CLASSIC("call_classic", "Dering Klasik", "Nada dering telepon klasik untuk panggilan VoIP", RingtoneCategory.CALL),
+    CALL_DIGITAL("call_digital", "Modern Ring", "Dering telepon digital modern berirama", RingtoneCategory.CALL),
+    CALL_MARIMBA("call_marimba", "Marimba Melody", "Melodi marimba ceria untuk suara & video call", RingtoneCategory.CALL),
+    CALL_GALAXY("call_galaxy", "Crystal Pulse", "Nada dering kristal elegan bertempo stabil", RingtoneCategory.CALL),
+    CRYSTAL("crystal", "Kristal", "Dentingan kristal tiga nada", RingtoneCategory.BOTH),
+    DOVE("dove", "Kicau Merpati", "Alunan ringan khas merpati Tellme", RingtoneCategory.BOTH),
+    SOFT("soft", "Nada Lembut", "Lonceng lembut dan tenang", RingtoneCategory.BOTH),
+    SILENT("silent", "Hening / Senyap", "Notifikasi masuk tanpa suara ringtone", RingtoneCategory.BOTH);
 
     companion object {
         val DEFAULT_MESSAGE: TellmeRingtone = CHIME
         val DEFAULT_CALL: TellmeRingtone = CALL_CLASSIC
+
+        val MESSAGE_OPTIONS: List<TellmeRingtone>
+            get() = entries.filter { it.category == RingtoneCategory.MESSAGE || it.category == RingtoneCategory.BOTH }
+
+        val CALL_OPTIONS: List<TellmeRingtone>
+            get() = entries.filter { it.category == RingtoneCategory.CALL || it.category == RingtoneCategory.BOTH }
 
         fun fromId(id: String?, default: TellmeRingtone = DEFAULT_MESSAGE): TellmeRingtone {
             return entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: default

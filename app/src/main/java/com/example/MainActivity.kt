@@ -40,6 +40,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.HowToReg
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Videocam
@@ -103,8 +104,14 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val viewModel: ChatViewModel by viewModels()
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.setAppForeground(true)
+    }
+
     override fun onStop() {
         super.onStop()
+        viewModel.setAppForeground(false)
         viewModel.onAppBackgrounded()
     }
 
@@ -574,6 +581,7 @@ class MainActivity : ComponentActivity() {
                                 val bannerIcon = when (topBanner.kind) {
                                     BannerKind.MESSAGE -> Icons.Rounded.NotificationsActive
                                     BannerKind.FRIEND_REQUEST -> Icons.Rounded.PersonAdd
+                                    BannerKind.FRIEND_CONFIRMED -> Icons.Rounded.HowToReg
                                     BannerKind.VOICE_CALL -> Icons.Rounded.Call
                                     BannerKind.VIDEO_CALL -> Icons.Rounded.Videocam
                                 }
@@ -603,6 +611,17 @@ class MainActivity : ComponentActivity() {
                                                     viewModel.closeSettings()
                                                     viewModel.closePrivateChat()
                                                     viewModel.selectTab(MainTab.FRIENDS)
+                                                }
+                                                BannerKind.FRIEND_CONFIRMED -> {
+                                                    val targetFriend = topBanner.targetFriend
+                                                    if (targetFriend != null) {
+                                                        viewModel.openPrivateChat(targetFriend)
+                                                    } else {
+                                                        viewModel.closeMyProfile()
+                                                        viewModel.closeSettings()
+                                                        viewModel.closePrivateChat()
+                                                        viewModel.selectTab(MainTab.FRIENDS)
+                                                    }
                                                 }
                                                 BannerKind.VOICE_CALL, BannerKind.VIDEO_CALL -> Unit
                                             }

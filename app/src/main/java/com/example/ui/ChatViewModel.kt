@@ -52,6 +52,7 @@ enum class MainTab {
 enum class BannerKind {
     MESSAGE,
     FRIEND_REQUEST,
+    FRIEND_CONFIRMED,
     VOICE_CALL,
     VIDEO_CALL
 }
@@ -166,9 +167,19 @@ class ChatViewModel @JvmOverloads constructor(
     private var hiddenMessagesJob: Job? = null
     private var bannerDismissJob: Job? = null
     private var typingIdleJob: Job? = null
+    private var incomingCallObserverJob: Job? = null
+    private var activeCallObserverJob: Job? = null
+    private var friendsSignalObserverJob: Job? = null
+    private var requestsSignalObserverJob: Job? = null
+    private var publicChatObserverJob: Job? = null
+    private var privateRoomsObserverJob: Job? = null
+    private var observedPrivateRoomsKey: String = ""
     private var lastTypingSentMillis: Long = 0L
     private var appLockInitialized = false
     private var suppressNextBackgroundLock = false
+
+    @Volatile
+    private var isAppInForeground = true
 
     // Notification tracking sets (seeded on first fetch so old history does not notify)
     private var publicInitialized = false
@@ -177,6 +188,9 @@ class ChatViewModel @JvmOverloads constructor(
     private val seenPrivateIds = mutableMapOf<String, MutableSet<String>>()
     private val seenFriendRequestUids = mutableSetOf<String>()
     private var friendReqInitialized = false
+    private val seenFriendUids = mutableSetOf<String>()
+    private val selfAcceptedFriendUids = mutableSetOf<String>()
+    private var friendsListInitialized = false
     private var pollTick = 0
 
     init {
@@ -251,7 +265,7 @@ class ChatViewModel @JvmOverloads constructor(
             _uiState.update { it.copy(showSplash = false) }
         }
 
-        // 2-second auto-refresh loop for chat-umum, private chat, friends, requests, VoIP & notifications
+        // Periodic sync loop (typing indicator, read receipts, & backup polling alongside Firebase SDK listeners)
         viewModelScope.launch {
             while (isActive) {
                 val state = _uiState.value
@@ -263,21 +277,30 @@ class ChatViewModel @JvmOverloads constructor(
                     val privateFriend = state.activePrivateFriend
                     if (privateFriend != null) {
                         refreshPrivateMessages(user, privateFriend)
-                    } else if (pollTick % 2 == 0) {
-                        refreshFriendsAndRequests(user.uid)
-                        checkFriendsPrivateNotifications(user, state.friends)
                     }
-
+                    if (pollTick % 2 == 0) {
+                        refreshFriendsAndRequests(user.uid)
+                        checkFriendsPrivateNotifications(
+                            user = user,
+                            friends = _uiState.value.friends,
+                            openFriendUid = if (isAppInForeground) privateFriend?.uid else null
+                        )
+                    }
                     pollVoipCallState(user)
                 }
-                val delayMs = if (_uiState.value.activePrivateFriend != null) 1400L else 2000L
+                val delayMs = if (_uiState.value.activePrivateFriend != null) 1400L else 2200L
                 delay(delayMs)
             }
         }
     }
 
+    fun setAppForeground(inForeground: Boolean) {
+        isAppInForeground = inForeground
+    }
+
     override fun onCleared() {
         super.onCleared()
+        stopRealtimeObservers()
         voipEngine.stop()
         TellmeSoundPlayer.stopCallRingTone()
         TellmeSoundPlayer.stopPreview()
@@ -306,10 +329,104 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    private fun stopRealtimeObservers() {
+        incomingCallObserverJob?.cancel()
+        incomingCallObserverJob = null
+        activeCallObserverJob?.cancel()
+        activeCallObserverJob = null
+        friendsSignalObserverJob?.cancel()
+        friendsSignalObserverJob = null
+        requestsSignalObserverJob?.cancel()
+        requestsSignalObserverJob = null
+        publicChatObserverJob?.cancel()
+        publicChatObserverJob = null
+        privateRoomsObserverJob?.cancel()
+        privateRoomsObserverJob = null
+        observedPrivateRoomsKey = ""
+    }
+
+    private fun startRealtimeObservers(user: TellmeUser) {
+        stopRealtimeObservers()
+
+        // 1. Firebase SDK Real-Time Incoming VoIP Call Listener (onValue + onChildAdded)
+        incomingCallObserverJob = viewModelScope.launch {
+            repository.observeIncomingCall(user.uid).collect { incoming ->
+                val activeUser = _uiState.value.currentUser ?: return@collect
+                if (incoming != null && incoming.status == VoipCallStatus.RINGING) {
+                    handleIncomingCallSession(activeUser, incoming)
+                }
+            }
+        }
+
+        // 2. Firebase SDK Real-Time Friend Request Listener
+        requestsSignalObserverJob = viewModelScope.launch {
+            repository.observeIncomingFriendRequestsSignal(user.uid).collect {
+                val activeUser = _uiState.value.currentUser ?: return@collect
+                refreshFriendsAndRequests(activeUser.uid)
+            }
+        }
+
+        // 3. Firebase SDK Real-Time Friends Listener (Detects Confirmed Requests Instantly)
+        friendsSignalObserverJob = viewModelScope.launch {
+            repository.observeFriendsSignal(user.uid).collect {
+                val activeUser = _uiState.value.currentUser ?: return@collect
+                refreshFriendsAndRequests(activeUser.uid)
+            }
+        }
+
+        // 4. Firebase SDK Real-Time Public Chat Listener
+        publicChatObserverJob = viewModelScope.launch {
+            repository.observePublicChatSignal().collect {
+                val activeUser = _uiState.value.currentUser ?: return@collect
+                if (!_uiState.value.showProfileCreatedBanner) {
+                    refreshPublicMessages(activeUser)
+                }
+            }
+        }
+    }
+
+    private fun syncPrivateRoomObservers(user: TellmeUser, friends: List<TellmeUser>) {
+        val rooms = friends.map { com.example.data.PinGenerator.buildPrivateRoomId(user.uid, it.uid) }.sorted()
+        val key = rooms.joinToString(",")
+        if (key == observedPrivateRoomsKey) return
+        observedPrivateRoomsKey = key
+        privateRoomsObserverJob?.cancel()
+        if (rooms.isEmpty()) return
+
+        privateRoomsObserverJob = viewModelScope.launch {
+            rooms.forEach { roomId ->
+                launch {
+                    repository.observePrivateRoomSignal(roomId).collect {
+                        val current = _uiState.value.currentUser ?: return@collect
+                        if (_uiState.value.showProfileCreatedBanner) return@collect
+                        val openFriend = _uiState.value.activePrivateFriend
+                        if (openFriend != null &&
+                            com.example.data.PinGenerator.buildPrivateRoomId(current.uid, openFriend.uid) == roomId
+                        ) {
+                            refreshPrivateMessages(current, openFriend)
+                        } else {
+                            val matchingFriend = _uiState.value.friends.firstOrNull {
+                                com.example.data.PinGenerator.buildPrivateRoomId(current.uid, it.uid) == roomId
+                            }
+                            if (matchingFriend != null) {
+                                checkFriendsPrivateNotifications(
+                                    user = current,
+                                    friends = listOf(matchingFriend),
+                                    openFriendUid = if (isAppInForeground) openFriend?.uid else null
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun onAuthUserChanged(firebaseUser: FirebaseUser?) {
         val newUid = firebaseUser?.uid
         if (newUid == null) {
             activeAuthUid = null
+            stopRealtimeObservers()
             hiddenMessagesJob?.cancel()
             hiddenMessagesJob = null
             bannerDismissJob?.cancel()
@@ -326,6 +443,9 @@ class ChatViewModel @JvmOverloads constructor(
             seenPrivateIds.clear()
             friendReqInitialized = false
             seenFriendRequestUids.clear()
+            friendsListInitialized = false
+            seenFriendUids.clear()
+            selfAcceptedFriendUids.clear()
             _uiState.update { state ->
                 TellmeUiState(
                     showSplash = state.showSplash,
@@ -394,9 +514,11 @@ class ChatViewModel @JvmOverloads constructor(
                             isOnline = true,
                             stealthMode = profile.stealthMode
                         )
+                        launch { repository.refreshAndSyncFcmToken(profile.uid) }
                         refreshCallLogs(profile.uid)
                         refreshFriendsAndRequests(profile.uid)
                         refreshPublicMessages(profile)
+                        startRealtimeObservers(profile)
                     }
                 },
                 onFailure = { error ->
@@ -479,8 +601,10 @@ class ChatViewModel @JvmOverloads constructor(
         _uiState.update { it.copy(showProfileCreatedBanner = false) }
         if (user != null) {
             viewModelScope.launch {
+                launch { repository.refreshAndSyncFcmToken(user.uid) }
                 refreshFriendsAndRequests(user.uid)
                 refreshPublicMessages(user)
+                startRealtimeObservers(user)
             }
         }
     }
@@ -925,6 +1049,8 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun acceptFriendRequest(request: FriendRequest) {
         val user = _uiState.value.currentUser ?: return
+        selfAcceptedFriendUids.add(request.fromUid)
+        seenFriendUids.add(request.fromUid)
         viewModelScope.launch {
             val result = repository.acceptFriendRequest(user.uid, request.fromUid)
             result.fold(
@@ -940,6 +1066,7 @@ class ChatViewModel @JvmOverloads constructor(
                     refreshFriendsAndRequests(user.uid)
                 },
                 onFailure = { err ->
+                    selfAcceptedFriendUids.remove(request.fromUid)
                     _uiState.update {
                         it.copy(toastFeedback = err.message ?: "Gagal menyetujui permintaan")
                     }
@@ -1053,6 +1180,8 @@ class ChatViewModel @JvmOverloads constructor(
                 }
                 val newReqs = reqRes.getOrElse { _uiState.value.incomingFriendRequests }
                 val blocked = blockedRes.getOrElse { _uiState.value.blockedUsers }
+                val appCtx = getApplication<Application>().applicationContext
+                val msgTone = _uiState.value.selectedRingtone
 
                 if (!friendReqInitialized) {
                     friendReqInitialized = true
@@ -1062,11 +1191,15 @@ class ChatViewModel @JvmOverloads constructor(
                     seenFriendRequestUids.addAll(newReqs.map { it.fromUid })
                     if (unseenReq != null) {
                         TellmeNotificationHelper.showIncomingFriendRequestNotification(
-                            context = getApplication<Application>().applicationContext,
+                            context = appCtx,
                             fromUsername = unseenReq.fromUsername,
                             notificationId = 3000 + unseenReq.fromUid.hashCode(),
-                            ringtone = _uiState.value.selectedRingtone
+                            ringtone = msgTone,
+                            silentInNotification = isAppInForeground
                         )
+                        if (isAppInForeground) {
+                            TellmeSoundPlayer.playIncomingMessageTone(appCtx, msgTone)
+                        }
                         showTopBanner(
                             InAppBannerAlert(
                                 id = "req_${unseenReq.fromUid}_${unseenReq.createdAt}",
@@ -1076,6 +1209,43 @@ class ChatViewModel @JvmOverloads constructor(
                             )
                         )
                     }
+                }
+
+                if (!friendsListInitialized) {
+                    friendsListInitialized = true
+                    seenFriendUids.addAll(list.map { it.uid })
+                } else {
+                    val confirmedFriend = list.firstOrNull {
+                        it.uid !in seenFriendUids && it.uid !in selfAcceptedFriendUids
+                    }
+                    seenFriendUids.addAll(list.map { it.uid })
+                    selfAcceptedFriendUids.retainAll(list.map { it.uid }.toSet())
+                    if (confirmedFriend != null) {
+                        val name = confirmedFriend.username.ifBlank { confirmedFriend.nama }
+                        TellmeNotificationHelper.showFriendRequestConfirmedNotification(
+                            context = appCtx,
+                            friendUsername = name,
+                            notificationId = 4000 + confirmedFriend.uid.hashCode(),
+                            ringtone = msgTone,
+                            silentInNotification = isAppInForeground
+                        )
+                        if (isAppInForeground) {
+                            TellmeSoundPlayer.playIncomingMessageTone(appCtx, msgTone)
+                        }
+                        showTopBanner(
+                            InAppBannerAlert(
+                                id = "confirmed_${confirmedFriend.uid}_${System.currentTimeMillis()}",
+                                kind = BannerKind.FRIEND_CONFIRMED,
+                                title = "Permintaan Pertemanan Disetujui",
+                                body = "$name telah menyetujui permintaan pertemanan Anda.",
+                                targetFriend = confirmedFriend
+                            )
+                        )
+                    }
+                }
+
+                _uiState.value.currentUser?.let { activeUser ->
+                    syncPrivateRoomObservers(activeUser, list)
                 }
 
                 val latestCallLogs = if (pollTick % 4 == 0 || _uiState.value.callLogs.isEmpty()) {
@@ -1396,20 +1566,26 @@ class ChatViewModel @JvmOverloads constructor(
                     val latest = newOnes.lastOrNull()
                     if (latest != null) {
                         val state = _uiState.value
-                        val isWatchingPublic = state.activePrivateFriend == null &&
+                        val isWatchingPublic = isAppInForeground &&
+                            state.activePrivateFriend == null &&
                             !state.showMyProfile &&
                             !state.showSettings &&
                             state.selectedTab == MainTab.PUBLIC_CHAT
+                        val appCtx = getApplication<Application>().applicationContext
                         if (!isWatchingPublic) {
                             val notifTitle = "Chat Umum • ${latest.sender}"
                             val notifBody = latest.text.ifBlank { attachmentSummary(latest.attachment) }
                             TellmeNotificationHelper.showIncomingMessageNotification(
-                                context = getApplication<Application>().applicationContext,
+                                context = appCtx,
                                 title = notifTitle,
                                 body = notifBody,
                                 notificationId = 1001,
-                                ringtone = state.selectedRingtone
+                                ringtone = state.selectedRingtone,
+                                silentInNotification = isAppInForeground
                             )
+                            if (isAppInForeground) {
+                                TellmeSoundPlayer.playIncomingMessageTone(appCtx, state.selectedRingtone)
+                            }
                             showTopBanner(
                                 InAppBannerAlert(
                                     id = "pub_${latest.id}",
@@ -1691,7 +1867,32 @@ class ChatViewModel @JvmOverloads constructor(
                     initializedPrivateRooms.add(friend.uid)
                     seenSet.addAll(serverMessages.map { it.id })
                 } else {
+                    val incomingWhileOpen = serverMessages.filter {
+                        it.id !in seenSet && it.senderUid != user.uid
+                    }
                     seenSet.addAll(serverMessages.map { it.id })
+                    if (incomingWhileOpen.isNotEmpty()) {
+                        val appCtx = getApplication<Application>().applicationContext
+                        if (isAppInForeground) {
+                            TellmeSoundPlayer.playIncomingMessageTone(
+                                context = appCtx,
+                                ringtone = _uiState.value.selectedRingtone,
+                                volume = 0.58f
+                            )
+                        } else {
+                            val latest = incomingWhileOpen.last()
+                            val notifTitle = "Pesan dari ${friend.username}"
+                            val notifBody = latest.text.ifBlank { attachmentSummary(latest.attachment) }
+                            TellmeNotificationHelper.showIncomingMessageNotification(
+                                context = appCtx,
+                                title = notifTitle,
+                                body = notifBody,
+                                notificationId = 2000 + friend.uid.hashCode(),
+                                ringtone = _uiState.value.selectedRingtone,
+                                silentInNotification = false
+                            )
+                        }
+                    }
                 }
 
                 // Mark incoming messages as read only when my own stealth mode is OFF
@@ -1725,10 +1926,13 @@ class ChatViewModel @JvmOverloads constructor(
 
     private suspend fun checkFriendsPrivateNotifications(
         user: TellmeUser,
-        friends: List<TellmeUser>
+        friends: List<TellmeUser>,
+        openFriendUid: String? = null
     ) {
         val ringtone = _uiState.value.selectedRingtone
-        friends.take(10).forEach { friend ->
+        val appCtx = getApplication<Application>().applicationContext
+        friends.forEach { friend ->
+            if (friend.uid == openFriendUid) return@forEach
             val result = repository.fetchPrivateMessages(
                 myUid = user.uid,
                 friendUid = friend.uid,
@@ -1753,12 +1957,16 @@ class ChatViewModel @JvmOverloads constructor(
                     val notifTitle = "Pesan dari ${friend.username}"
                     val notifBody = latest.text.ifBlank { attachmentSummary(latest.attachment) }
                     TellmeNotificationHelper.showIncomingMessageNotification(
-                        context = getApplication<Application>().applicationContext,
+                        context = appCtx,
                         title = notifTitle,
                         body = notifBody,
                         notificationId = 2000 + friend.uid.hashCode(),
-                        ringtone = ringtone
+                        ringtone = ringtone,
+                        silentInNotification = isAppInForeground
                     )
+                    if (isAppInForeground) {
+                        TellmeSoundPlayer.playIncomingMessageTone(appCtx, ringtone)
+                    }
                     showTopBanner(
                         InAppBannerAlert(
                             id = "priv_${latest.id}",
@@ -1860,6 +2068,7 @@ class ChatViewModel @JvmOverloads constructor(
                             useFrontCamera = true
                         )
                     }
+                    startActiveCallObserver(user, session.callId)
                     TellmeSoundPlayer.startCallRingTone(
                         getApplication<Application>().applicationContext,
                         _uiState.value.selectedCallRingtone,
@@ -1896,6 +2105,7 @@ class ChatViewModel @JvmOverloads constructor(
                     useFrontCamera = true
                 )
             }
+            startActiveCallObserver(user, connected.callId)
             startVoipEngineIfNeeded(connected, user.uid)
         }
     }
@@ -1903,6 +2113,8 @@ class ChatViewModel @JvmOverloads constructor(
     fun declineIncomingCall() {
         val session = _uiState.value.activeCall ?: return
         val user = _uiState.value.currentUser
+        activeCallObserverJob?.cancel()
+        activeCallObserverJob = null
         TellmeSoundPlayer.stopCallRingTone()
         TellmeNotificationHelper.cancelNotification(
             getApplication<Application>().applicationContext,
@@ -1931,6 +2143,8 @@ class ChatViewModel @JvmOverloads constructor(
     fun endActiveCall() {
         val session = _uiState.value.activeCall ?: return
         val user = _uiState.value.currentUser
+        activeCallObserverJob?.cancel()
+        activeCallObserverJob = null
         TellmeSoundPlayer.stopCallRingTone()
         TellmeNotificationHelper.cancelNotification(
             getApplication<Application>().applicationContext,
@@ -1986,89 +2200,118 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    private fun startActiveCallObserver(user: TellmeUser, callId: String) {
+        activeCallObserverJob?.cancel()
+        activeCallObserverJob = viewModelScope.launch {
+            repository.observeCallSession(callId).collect { remote ->
+                val currentCall = _uiState.value.activeCall ?: return@collect
+                if (currentCall.callId != callId) return@collect
+                applyRemoteCallSessionUpdate(user, currentCall, remote)
+            }
+        }
+    }
+
+    private suspend fun handleIncomingCallSession(user: TellmeUser, incoming: VoipCallSession) {
+        if (_uiState.value.activeCall != null) return
+        val blocked = repository.isBlockedEitherWay(user.uid, incoming.callerUid)
+        if (blocked) {
+            repository.updateCallStatus(incoming, VoipCallStatus.DECLINED)
+            return
+        }
+        val isVideo = incoming.callType == VoipCallType.VIDEO
+        callConnectedAtMillis = 0L
+        _uiState.update {
+            it.copy(
+                activeCall = incoming,
+                isCallMuted = false,
+                isCallSpeakerOn = isVideo,
+                isVideoCallCameraOn = true,
+                useFrontCamera = true
+            )
+        }
+        startActiveCallObserver(user, incoming.callId)
+        val appCtx = getApplication<Application>().applicationContext
+        val callRingtone = _uiState.value.selectedCallRingtone
+        TellmeNotificationHelper.showIncomingCallNotification(
+            context = appCtx,
+            callerName = incoming.callerName,
+            callRingtone = callRingtone,
+            isVideoCall = isVideo,
+            silentInNotification = true
+        )
+        showTopBanner(
+            InAppBannerAlert(
+                id = "call_${incoming.callId}",
+                kind = if (isVideo) BannerKind.VIDEO_CALL else BannerKind.VOICE_CALL,
+                title = if (isVideo) "Video Call Masuk" else "Panggilan Suara Masuk",
+                body = "${incoming.callerName} sedang memanggil Anda…"
+            ),
+            autoDismissMillis = 15_000L
+        )
+        TellmeSoundPlayer.startCallRingTone(
+            context = appCtx,
+            ringtone = callRingtone,
+            isIncoming = true
+        )
+    }
+
+    private fun applyRemoteCallSessionUpdate(
+        user: TellmeUser,
+        currentCall: VoipCallSession,
+        remote: VoipCallSession?
+    ) {
+        if (remote == null ||
+            remote.status == VoipCallStatus.ENDED ||
+            remote.status == VoipCallStatus.DECLINED
+        ) {
+            activeCallObserverJob?.cancel()
+            activeCallObserverJob = null
+            TellmeSoundPlayer.stopCallRingTone()
+            TellmeNotificationHelper.cancelNotification(
+                getApplication<Application>().applicationContext,
+                9001
+            )
+            dismissTopBannerAlert()
+            recordCallLogIfNeeded(currentCall, user.uid, remote?.status)
+            voipEngine.stop()
+            voipStartedCallId = null
+            callConnectedAtMillis = 0L
+            val reason = if (remote?.status == VoipCallStatus.DECLINED) {
+                "Panggilan ditolak"
+            } else {
+                "Panggilan berakhir"
+            }
+            _uiState.update {
+                it.copy(
+                    activeCall = null,
+                    isCallMuted = false,
+                    isCallSpeakerOn = false,
+                    isVideoCallCameraOn = true,
+                    toastFeedback = reason
+                )
+            }
+        } else if (remote.status == VoipCallStatus.CONNECTED) {
+            TellmeSoundPlayer.stopCallRingTone()
+            TellmeNotificationHelper.cancelNotification(
+                getApplication<Application>().applicationContext,
+                9001
+            )
+            dismissTopBannerAlert()
+            _uiState.update { it.copy(activeCall = remote) }
+            startVoipEngineIfNeeded(remote, user.uid)
+        }
+    }
+
     private suspend fun pollVoipCallState(user: TellmeUser) {
         val currentCall = _uiState.value.activeCall
         if (currentCall == null) {
             val incoming = repository.fetchIncomingCall(user.uid).getOrNull()
             if (incoming != null && incoming.status == VoipCallStatus.RINGING) {
-                val blocked = repository.isBlockedEitherWay(user.uid, incoming.callerUid)
-                if (blocked) {
-                    repository.updateCallStatus(incoming, VoipCallStatus.DECLINED)
-                } else {
-                    val isVideo = incoming.callType == VoipCallType.VIDEO
-                    callConnectedAtMillis = 0L
-                    _uiState.update {
-                        it.copy(
-                            activeCall = incoming,
-                            isCallMuted = false,
-                            isCallSpeakerOn = isVideo,
-                            isVideoCallCameraOn = true,
-                            useFrontCamera = true
-                        )
-                    }
-                    val callRingtone = _uiState.value.selectedCallRingtone
-                    TellmeNotificationHelper.showIncomingCallNotification(
-                        context = getApplication<Application>().applicationContext,
-                        callerName = incoming.callerName,
-                        callRingtone = callRingtone,
-                        isVideoCall = isVideo
-                    )
-                    showTopBanner(
-                        InAppBannerAlert(
-                            id = "call_${incoming.callId}",
-                            kind = if (isVideo) BannerKind.VIDEO_CALL else BannerKind.VOICE_CALL,
-                            title = if (isVideo) "Video Call Masuk" else "Panggilan Suara Masuk",
-                            body = "${incoming.callerName} sedang memanggil Anda…"
-                        ),
-                        autoDismissMillis = 15_000L
-                    )
-                    TellmeSoundPlayer.startCallRingTone(
-                        context = getApplication<Application>().applicationContext,
-                        ringtone = callRingtone,
-                        isIncoming = true
-                    )
-                }
+                handleIncomingCallSession(user, incoming)
             }
         } else {
             val remote = repository.fetchCallSession(currentCall.callId).getOrNull()
-            if (remote == null ||
-                remote.status == VoipCallStatus.ENDED ||
-                remote.status == VoipCallStatus.DECLINED
-            ) {
-                TellmeSoundPlayer.stopCallRingTone()
-                TellmeNotificationHelper.cancelNotification(
-                    getApplication<Application>().applicationContext,
-                    9001
-                )
-                dismissTopBannerAlert()
-                recordCallLogIfNeeded(currentCall, user.uid, remote?.status)
-                voipEngine.stop()
-                voipStartedCallId = null
-                callConnectedAtMillis = 0L
-                val reason = if (remote?.status == VoipCallStatus.DECLINED) {
-                    "Panggilan ditolak"
-                } else {
-                    "Panggilan berakhir"
-                }
-                _uiState.update {
-                    it.copy(
-                        activeCall = null,
-                        isCallMuted = false,
-                        isCallSpeakerOn = false,
-                        isVideoCallCameraOn = true,
-                        toastFeedback = reason
-                    )
-                }
-            } else if (remote.status == VoipCallStatus.CONNECTED) {
-                TellmeSoundPlayer.stopCallRingTone()
-                TellmeNotificationHelper.cancelNotification(
-                    getApplication<Application>().applicationContext,
-                    9001
-                )
-                dismissTopBannerAlert()
-                _uiState.update { it.copy(activeCall = remote) }
-                startVoipEngineIfNeeded(remote, user.uid)
-            }
+            applyRemoteCallSessionUpdate(user, currentCall, remote)
         }
     }
 

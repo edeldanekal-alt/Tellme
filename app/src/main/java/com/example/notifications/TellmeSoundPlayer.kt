@@ -11,13 +11,20 @@ import com.example.data.TellmeRingtone
 
 object TellmeSoundPlayer {
     private var activePreviewPlayer: MediaPlayer? = null
+    private var activeIncomingPlayer: MediaPlayer? = null
     private var activeLoopPlayer: MediaPlayer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     fun rawResForRingtone(ringtone: TellmeRingtone): Int? {
         return when (ringtone) {
             TellmeRingtone.CHIME -> R.raw.ringtone_chime
+            TellmeRingtone.AURORA -> R.raw.ringtone_aurora
+            TellmeRingtone.BUBBLE -> R.raw.ringtone_bubble
+            TellmeRingtone.HARMONY -> R.raw.ringtone_harmony
             TellmeRingtone.CALL_CLASSIC -> R.raw.ringtone_call_classic
+            TellmeRingtone.CALL_DIGITAL -> R.raw.ringtone_call_digital
+            TellmeRingtone.CALL_MARIMBA -> R.raw.ringtone_call_marimba
+            TellmeRingtone.CALL_GALAXY -> R.raw.ringtone_call_galaxy
             TellmeRingtone.CRYSTAL -> R.raw.ringtone_crystal
             TellmeRingtone.DOVE -> R.raw.ringtone_dove
             TellmeRingtone.SOFT -> R.raw.ringtone_soft
@@ -30,11 +37,51 @@ object TellmeSoundPlayer {
         return Uri.parse("android.resource://${context.packageName}/$resId")
     }
 
+    private fun createConfiguredPlayer(
+        context: Context,
+        resId: Int,
+        usage: Int,
+        volume: Float,
+        looping: Boolean = false
+    ): MediaPlayer? {
+        val appCtx = context.applicationContext
+        val afd = runCatching { appCtx.resources.openRawResourceFd(resId) }.getOrNull()
+        return try {
+            if (afd != null) {
+                MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(usage)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                    runCatching { afd.close() }
+                    isLooping = looping
+                    setVolume(volume, volume)
+                    prepare()
+                }
+            } else {
+                MediaPlayer.create(appCtx, resId)?.apply {
+                    isLooping = looping
+                    setVolume(volume, volume)
+                }
+            }
+        } catch (_: Throwable) {
+            runCatching { afd?.close() }
+            null
+        }
+    }
+
     fun playOutgoingSentPing(context: Context) {
         mainHandler.post {
             try {
-                val mp = MediaPlayer.create(context.applicationContext, R.raw.sent_ping) ?: return@post
-                mp.setVolume(0.38f, 0.38f)
+                val mp = createConfiguredPlayer(
+                    context = context,
+                    resId = R.raw.sent_ping,
+                    usage = AudioAttributes.USAGE_NOTIFICATION,
+                    volume = 0.38f
+                ) ?: return@post
                 mp.setOnCompletionListener { runCatching { it.release() } }
                 mp.setOnErrorListener { player, _, _ ->
                     runCatching { player.release() }
@@ -46,13 +93,53 @@ object TellmeSoundPlayer {
         }
     }
 
+    fun playIncomingMessageTone(
+        context: Context,
+        ringtone: TellmeRingtone,
+        volume: Float = 0.88f
+    ) {
+        val resId = rawResForRingtone(ringtone) ?: return
+        mainHandler.post {
+            try {
+                val previous = activeIncomingPlayer
+                activeIncomingPlayer = null
+                if (previous != null) {
+                    runCatching { if (previous.isPlaying) previous.stop() }
+                    runCatching { previous.release() }
+                }
+                val mp = createConfiguredPlayer(
+                    context = context,
+                    resId = resId,
+                    usage = AudioAttributes.USAGE_NOTIFICATION,
+                    volume = volume
+                ) ?: return@post
+                mp.setOnCompletionListener { player ->
+                    if (activeIncomingPlayer === player) activeIncomingPlayer = null
+                    runCatching { player.release() }
+                }
+                mp.setOnErrorListener { player, _, _ ->
+                    if (activeIncomingPlayer === player) activeIncomingPlayer = null
+                    runCatching { player.release() }
+                    true
+                }
+                activeIncomingPlayer = mp
+                mp.start()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     fun previewRingtone(context: Context, ringtone: TellmeRingtone) {
         stopPreview()
         val resId = rawResForRingtone(ringtone) ?: return
         mainHandler.post {
             try {
-                val mp = MediaPlayer.create(context.applicationContext, resId) ?: return@post
-                mp.setVolume(0.85f, 0.85f)
+                val mp = createConfiguredPlayer(
+                    context = context,
+                    resId = resId,
+                    usage = AudioAttributes.USAGE_MEDIA,
+                    volume = 0.88f
+                ) ?: return@post
                 mp.setOnCompletionListener { player ->
                     if (activePreviewPlayer === player) activePreviewPlayer = null
                     runCatching { player.release() }
@@ -90,30 +177,26 @@ object TellmeSoundPlayer {
         val resId = rawResForRingtone(effectiveRingtone) ?: return
         mainHandler.post {
             try {
-                val mp = MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(
-                                if (isIncoming) AudioAttributes.USAGE_NOTIFICATION_RINGTONE
-                                else AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING
-                            )
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    )
-                    val uri = Uri.parse("android.resource://${context.packageName}/$resId")
-                    setDataSource(context.applicationContext, uri)
-                    isLooping = true
-                    val vol = if (isIncoming) 0.85f else 0.35f
-                    setVolume(vol, vol)
-                    setOnErrorListener { player, _, _ ->
-                        if (activeLoopPlayer === player) activeLoopPlayer = null
-                        runCatching { player.release() }
-                        true
-                    }
-                    prepare()
-                    start()
+                val usage = if (isIncoming) {
+                    AudioAttributes.USAGE_NOTIFICATION_RINGTONE
+                } else {
+                    AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING
+                }
+                val vol = if (isIncoming) 0.92f else 0.35f
+                val mp = createConfiguredPlayer(
+                    context = context,
+                    resId = resId,
+                    usage = usage,
+                    volume = vol,
+                    looping = true
+                ) ?: return@post
+                mp.setOnErrorListener { player, _, _ ->
+                    if (activeLoopPlayer === player) activeLoopPlayer = null
+                    runCatching { player.release() }
+                    true
                 }
                 activeLoopPlayer = mp
+                mp.start()
             } catch (_: Throwable) {
             }
         }
