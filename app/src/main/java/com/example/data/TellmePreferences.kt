@@ -122,6 +122,7 @@ class TellmePreferences(private val context: Context) {
     private val keyLockHash = stringPreferencesKey("app_lock_hash")
     private val keyLastBackupMillis = longPreferencesKey("gdrive_last_backup_millis")
     private val keyExplicitSignedOut = booleanPreferencesKey("explicit_signed_out")
+    private val keySparkleMode = booleanPreferencesKey("sparkle_mode_enabled")
 
     private fun hiddenMessagesKey(uid: String) =
         stringSetPreferencesKey("hidden_msgs_${uid.ifBlank { "anon" }}")
@@ -143,6 +144,10 @@ class TellmePreferences(private val context: Context) {
 
     val chatBackgroundFlow: Flow<ChatBackgroundStyle> = context.tellmeDataStore.data.map { prefs ->
         ChatBackgroundStyle.fromId(prefs[keyChatBg])
+    }
+
+    val sparkleModeFlow: Flow<Boolean> = context.tellmeDataStore.data.map { prefs ->
+        prefs[keySparkleMode] ?: false
     }
 
     val appLockConfigFlow: Flow<AppLockConfig> = context.tellmeDataStore.data.map { prefs ->
@@ -216,6 +221,12 @@ class TellmePreferences(private val context: Context) {
     suspend fun setChatBackground(style: ChatBackgroundStyle) {
         context.tellmeDataStore.edit { prefs ->
             prefs[keyChatBg] = style.id
+        }
+    }
+
+    suspend fun setSparkleMode(enabled: Boolean) {
+        context.tellmeDataStore.edit { prefs ->
+            prefs[keySparkleMode] = enabled
         }
     }
 

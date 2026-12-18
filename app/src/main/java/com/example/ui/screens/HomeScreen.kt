@@ -39,6 +39,7 @@ import androidx.compose.material.icons.automirrored.rounded.CallMissed
 import androidx.compose.material.icons.automirrored.rounded.CallReceived
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
@@ -92,6 +93,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -117,6 +119,7 @@ import com.example.data.VoipCallType
 import com.example.data.resolveEnglishGreeting
 import com.example.ui.MainTab
 import com.example.ui.TellmeUiState
+import com.example.ui.components.SparkleStarsOverlay
 import com.example.ui.components.TellmeUserAvatar
 import com.example.ui.components.copyPinToClipboard
 import com.example.ui.components.sharePinIntent
@@ -153,6 +156,7 @@ fun HomeScreen(
     onStartVideoCallFromLog: (TellmeUser) -> Unit = {},
     onDeleteCallLog: (String) -> Unit = {},
     onDeleteRecentChats: (Set<String>) -> Unit = {},
+    onOpenAskGemini: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val currentUser = uiState.currentUser ?: return
@@ -164,12 +168,13 @@ fun HomeScreen(
         }
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(TellmeThemeColors.surfaceScreenBg)
-            .imePadding()
-    ) {
+    Box(modifier = modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(TellmeThemeColors.surfaceScreenBg)
+                .imePadding()
+        ) {
         // Sticky Glossy Header
         Surface(
             color = Color.Transparent,
@@ -497,6 +502,70 @@ fun HomeScreen(
                     onUnblockUser = onUnblockUser,
                     onFriendClick = onOpenPrivateChat,
                     onInspectFriendProfile = onInspectFriendProfile
+                )
+            }
+        }
+        }
+
+        // Optional subtle twinkling stars overlay (Settings -> Sparkle Mode)
+        if (uiState.sparkleModeEnabled) {
+            SparkleStarsOverlay(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("home_sparkle_overlay")
+            )
+        }
+
+        // Floating edge Ask Gemini icon button with compact label
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .navigationBarsPadding()
+                .padding(end = 14.dp, bottom = 18.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .clickable(onClick = onOpenAskGemini)
+                .padding(horizontal = 4.dp, vertical = 4.dp)
+                .testTag("home_ask_gemini_button")
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = Color.Transparent,
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .size(48.dp)
+                    .background(
+                        Brush.linearGradient(
+                            listOf(Color(0xFF38BDF8), Color(0xFF6366F1), Color(0xFFA855F7))
+                        ),
+                        CircleShape
+                    )
+                    .border(1.dp, Color.White.copy(alpha = 0.55f), CircleShape)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = stringResource(id = R.string.ask_gemini_label),
+                        tint = Color.White,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(3.dp))
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = Color(0xCC0F172A)
+            ) {
+                Text(
+                    text = stringResource(id = R.string.ask_gemini_label),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = Color.White,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                 )
             }
         }

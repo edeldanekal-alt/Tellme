@@ -16,7 +16,7 @@ import java.io.FileOutputStream
 import kotlin.math.max
 
 object MediaAttachmentHelper {
-    private const val MAX_ATTACHMENT_BYTES = 3_000_000L // ~3 MB raw limit for RTDB safety
+    const val MAX_ATTACHMENT_BYTES = 30L * 1024L * 1024L // 30 MB max per file
 
     fun toCoilImageModel(photoOrDataUri: String?): Any? {
         if (photoOrDataUri.isNullOrBlank()) return null
@@ -152,7 +152,7 @@ object MediaAttachmentHelper {
                     ?: return@withContext Result.failure(IllegalStateException("Gagal memproses gambar"))
                 if (bytes.size > MAX_ATTACHMENT_BYTES) {
                     return@withContext Result.failure(
-                        IllegalArgumentException("Ukuran gambar terlalu besar (maks 2.5 MB)")
+                        IllegalArgumentException("max 30mb")
                     )
                 }
                 val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
@@ -201,7 +201,7 @@ object MediaAttachmentHelper {
                     total += read
                     if (total > MAX_ATTACHMENT_BYTES) {
                         return@withContext Result.failure(
-                            IllegalArgumentException("Ukuran file maksimal 3 MB")
+                            IllegalArgumentException("max 30mb")
                         )
                     }
                     buffer.write(chunk, 0, read)
@@ -236,7 +236,7 @@ object MediaAttachmentHelper {
                 }
                 if (bytes.size > MAX_ATTACHMENT_BYTES) {
                     return@withContext Result.failure(
-                        IllegalArgumentException("Durasi voice note terlalu panjang")
+                        IllegalArgumentException("max 30mb")
                     )
                 }
                 val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
@@ -560,5 +560,31 @@ object MediaAttachmentHelper {
             type == AttachmentType.VOICE -> "audio/mp4"
             else -> "application/octet-stream"
         }
+    }
+
+    fun resolveGalleryMediaType(context: Context, uri: Uri): AttachmentType {
+        val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
+        if (mime.startsWith("video/")) return AttachmentType.VIDEO
+        if (mime.startsWith("image/")) return AttachmentType.IMAGE
+        val name = queryDisplayName(context, uri).orEmpty().lowercase()
+        return if (name.endsWith(".mp4") || name.endsWith(".mov") || name.endsWith(".mkv") || name.endsWith(".webm") || name.endsWith(".3gp")) {
+            AttachmentType.VIDEO
+        } else {
+            AttachmentType.IMAGE
+        }
+    }
+
+    fun createCameraCaptureUri(context: Context, isVideo: Boolean): Uri? {
+        return runCatching {
+            val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+            val ext = if (isVideo) "mp4" else "jpg"
+            val prefix = if (isVideo) "vid_" else "img_"
+            val file = File(dir, "$prefix${System.currentTimeMillis()}.$ext")
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+        }.getOrNull()
     }
 }

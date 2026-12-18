@@ -81,12 +81,14 @@ import com.example.auth.GoogleAuthHelper
 import com.example.data.AppThemeMode
 import com.example.data.TellmeRepository
 import com.example.data.VoipCallType
+import com.example.ui.AskGeminiViewModel
 import com.example.ui.BannerKind
 import com.example.ui.ChatViewModel
 import com.example.ui.MainTab
 import com.example.ui.components.ForwardMessageDialog
 import com.example.ui.components.FriendProfilePhotoDialog
 import com.example.ui.screens.AppLockGateScreen
+import com.example.ui.screens.AskGeminiScreen
 import com.example.ui.screens.CreateProfileScreen
 import com.example.ui.screens.GroupChatScreen
 import com.example.ui.screens.HomeScreen
@@ -108,6 +110,7 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val viewModel: ChatViewModel by viewModels()
+    private val askGeminiViewModel: AskGeminiViewModel by viewModels()
 
     override fun onStart() {
         super.onStart()
@@ -122,6 +125,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Configure Firebase App Check with launch intent before UI, ViewModels, or Firebase operations
+        configureAppCheck(this, intent)
         val initialFirebaseReady = TellmeFirebaseBootstrap.ensureInitialized(this)
         runCatching {
             enableEdgeToEdge(
@@ -132,6 +137,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+            val askGeminiState by askGeminiViewModel.uiState.collectAsStateWithLifecycle()
             val remoteVideoBitmap by viewModel.remoteVideoBitmap.collectAsStateWithLifecycle()
             val isDarkMode = uiState.themeMode == AppThemeMode.DARK
 
@@ -244,6 +250,7 @@ class MainActivity : ComponentActivity() {
                     uiState.appLockConfig.enabled && uiState.isAppLocked -> "app_lock"
                     uiState.activeCall != null -> "voice_call"
                     uiState.showSettings -> "settings"
+                    uiState.showAskGemini -> "ask_gemini"
                     uiState.showMyProfile -> "my_profile"
                     uiState.activePrivateFriend != null -> "private_chat"
                     uiState.activeGroup != null -> "group_chat"
@@ -484,6 +491,7 @@ class MainActivity : ComponentActivity() {
                                 selectedCallRingtone = uiState.selectedCallRingtone,
                                 themeMode = uiState.themeMode,
                                 chatBackground = uiState.chatBackground,
+                                sparkleModeEnabled = uiState.sparkleModeEnabled,
                                 appLockConfig = uiState.appLockConfig,
                                 blockedUsers = uiState.blockedUsers,
                                 isDriveBusy = uiState.isDriveBusy,
@@ -493,6 +501,7 @@ class MainActivity : ComponentActivity() {
                                 onSelectCallRingtone = viewModel::selectCallRingtone,
                                 onSelectThemeMode = viewModel::selectThemeMode,
                                 onSelectChatBackground = viewModel::selectChatBackground,
+                                onToggleSparkleMode = viewModel::setSparkleMode,
                                 onSaveAppLock = viewModel::saveAppLock,
                                 onDisableAppLock = viewModel::disableAppLock,
                                 onRunDriveBackup = viewModel::backupChatsToGoogleDrive,
@@ -501,6 +510,15 @@ class MainActivity : ComponentActivity() {
                                 onUnblockUser = viewModel::unblockUser,
                                 onBeforeExternalDriveAuth = viewModel::suppressNextBackgroundLockOnce,
                                 onBackClick = viewModel::closeSettings
+                            )
+
+                            "ask_gemini" -> AskGeminiScreen(
+                                uiState = askGeminiState,
+                                onInputChanged = askGeminiViewModel::onInputChanged,
+                                onSendClick = { askGeminiViewModel.sendMessage() },
+                                onClearConversation = askGeminiViewModel::clearConversation,
+                                onDismissError = askGeminiViewModel::dismissError,
+                                onBackClick = viewModel::closeAskGemini
                             )
 
                             "my_profile" -> {
@@ -630,7 +648,8 @@ class MainActivity : ComponentActivity() {
                                 onStartVoiceCallFromLog = viewModel::startVoiceCall,
                                 onStartVideoCallFromLog = viewModel::startVideoCall,
                                 onDeleteCallLog = viewModel::deleteCallLog,
-                                onDeleteRecentChats = viewModel::deleteRecentChats
+                                onDeleteRecentChats = viewModel::deleteRecentChats,
+                                onOpenAskGemini = viewModel::openAskGemini
                             )
                         }
 

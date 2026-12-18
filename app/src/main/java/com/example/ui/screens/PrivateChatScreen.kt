@@ -181,13 +181,61 @@ fun PrivateChatScreen(
         }
     }
 
-    val imagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri -> if (uri != null) onSendMediaAttachment(uri, AttachmentType.IMAGE) }
+    var pendingCameraPhotoUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraVideoUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraActionIsVideo by remember { mutableStateOf<Boolean?>(null) }
 
-    val videoPicker = rememberLauncherForActivityResult(
+    val galleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri -> if (uri != null) onSendMediaAttachment(uri, AttachmentType.VIDEO) }
+    ) { uri ->
+        if (uri != null) {
+            val resolvedType = com.example.data.MediaAttachmentHelper.resolveGalleryMediaType(context, uri)
+            onSendMediaAttachment(uri, resolvedType)
+        }
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCameraPhotoUri
+        pendingCameraPhotoUri = null
+        if (success && uri != null) {
+            onSendMediaAttachment(uri, AttachmentType.IMAGE)
+        }
+    }
+
+    val captureVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CaptureVideo()
+    ) { success ->
+        val uri = pendingCameraVideoUri
+        pendingCameraVideoUri = null
+        if (success && uri != null) {
+            onSendMediaAttachment(uri, AttachmentType.VIDEO)
+        }
+    }
+
+    val launchCameraCapture: (Boolean) -> Unit = { isVideo ->
+        val uri = com.example.data.MediaAttachmentHelper.createCameraCaptureUri(context, isVideo)
+        if (uri != null) {
+            if (isVideo) {
+                pendingCameraVideoUri = uri
+                captureVideoLauncher.launch(uri)
+            } else {
+                pendingCameraPhotoUri = uri
+                takePictureLauncher.launch(uri)
+            }
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val isVideo = pendingCameraActionIsVideo
+        pendingCameraActionIsVideo = null
+        if (granted && isVideo != null) {
+            launchCameraCapture(isVideo)
+        }
+    }
 
     val audioPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -718,15 +766,34 @@ fun PrivateChatScreen(
     if (showAttachSheet) {
         AttachmentPickerSheet(
             onDismiss = { showAttachSheet = false },
-            onPickImage = {
-                imagePicker.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            onPickGallery = {
+                galleryPicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                 )
             },
-            onPickVideo = {
-                videoPicker.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                )
+            onCapturePhoto = {
+                val camOk = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                if (camOk) {
+                    launchCameraCapture(false)
+                } else {
+                    pendingCameraActionIsVideo = false
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            },
+            onCaptureVideo = {
+                val camOk = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                if (camOk) {
+                    launchCameraCapture(true)
+                } else {
+                    pendingCameraActionIsVideo = true
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
             },
             onPickAudio = {
                 audioPicker.launch(AUDIO_MIME_TYPES)

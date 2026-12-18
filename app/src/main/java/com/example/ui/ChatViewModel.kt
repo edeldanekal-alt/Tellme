@@ -88,6 +88,7 @@ data class TellmeUiState(
     val selectedTab: MainTab = MainTab.CHATS,
     val showMyProfile: Boolean = false,
     val showSettings: Boolean = false,
+    val showAskGemini: Boolean = false,
     val activePrivateFriend: TellmeUser? = null,
     val activeGroup: TellmeGroup? = null,
 
@@ -96,6 +97,7 @@ data class TellmeUiState(
     val selectedCallRingtone: TellmeRingtone = TellmeRingtone.DEFAULT_CALL,
     val themeMode: AppThemeMode = AppThemeMode.DEFAULT,
     val chatBackground: ChatBackgroundStyle = ChatBackgroundStyle.DEFAULT,
+    val sparkleModeEnabled: Boolean = false,
 
     // App Lock (PIN 6 Digit / Password)
     val appLockConfig: AppLockConfig = AppLockConfig(),
@@ -265,6 +267,12 @@ class ChatViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             preferences.chatBackgroundFlow.collect { bg ->
                 _uiState.update { it.copy(chatBackground = bg) }
+            }
+        }
+
+        viewModelScope.launch {
+            preferences.sparkleModeFlow.collect { enabled ->
+                _uiState.update { it.copy(sparkleModeEnabled = enabled) }
             }
         }
 
@@ -814,6 +822,26 @@ class ChatViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             preferences.setChatBackground(style)
         }
+    }
+
+    fun setSparkleMode(enabled: Boolean) {
+        viewModelScope.launch {
+            preferences.setSparkleMode(enabled)
+        }
+    }
+
+    fun openAskGemini() {
+        _uiState.update {
+            it.copy(
+                showAskGemini = true,
+                showSettings = false,
+                showMyProfile = false
+            )
+        }
+    }
+
+    fun closeAskGemini() {
+        _uiState.update { it.copy(showAskGemini = false) }
     }
 
     fun saveAppLock(mode: AppLockMode, secret: String) {

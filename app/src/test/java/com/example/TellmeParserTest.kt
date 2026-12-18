@@ -420,6 +420,7 @@ class TellmeParserTest {
         assertEquals("application/zip", MediaAttachmentHelper.guessMimeType("bundle.zip", AttachmentType.FILE))
         assertEquals("application/vnd.rar", MediaAttachmentHelper.guessMimeType("bundle.rar", AttachmentType.FILE))
         assertEquals("application/octet-stream", MediaAttachmentHelper.guessMimeType("setup.exe", AttachmentType.FILE))
+        assertEquals(30L * 1024L * 1024L, MediaAttachmentHelper.MAX_ATTACHMENT_BYTES)
     }
 }
 

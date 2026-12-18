@@ -58,6 +58,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -113,6 +115,7 @@ fun SettingsScreen(
     selectedCallRingtone: TellmeRingtone,
     themeMode: AppThemeMode,
     chatBackground: ChatBackgroundStyle,
+    sparkleModeEnabled: Boolean = false,
     appLockConfig: AppLockConfig,
     blockedUsers: List<TellmeUser>,
     isDriveBusy: Boolean,
@@ -122,6 +125,7 @@ fun SettingsScreen(
     onSelectCallRingtone: (TellmeRingtone) -> Unit,
     onSelectThemeMode: (AppThemeMode) -> Unit,
     onSelectChatBackground: (ChatBackgroundStyle) -> Unit,
+    onToggleSparkleMode: (Boolean) -> Unit = {},
     onSaveAppLock: (AppLockMode, String) -> Unit,
     onDisableAppLock: () -> Unit,
     onRunDriveBackup: (String) -> Unit,
@@ -313,6 +317,63 @@ fun SettingsScreen(
                     selected = chatBackground,
                     onSelect = onSelectChatBackground
                 )
+
+                // 1c. Sparkle Mode ON/OFF toggle for frontpage twinkling stars
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = TellmeThemeColors.glassCard,
+                    shadowElevation = 3.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
+                        .testTag("settings_sparkle_mode_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleSparkleMode(!sparkleModeEnabled) }
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = TellmeThemeColors.softMint,
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = if (sparkleModeEnabled) TellmeSendGreen else TellmeThemeColors.accentDarkOrMint,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(id = R.string.settings_sparkle_title),
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = TellmeThemeColors.textPrimary
+                            )
+                            Text(
+                                text = stringResource(id = R.string.settings_sparkle_desc),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TellmeThemeColors.textSecondary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = sparkleModeEnabled,
+                            onCheckedChange = onToggleSparkleMode,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = TellmeSendGreen
+                            ),
+                            modifier = Modifier.testTag("settings_sparkle_mode_switch")
+                        )
+                    }
+                }
 
                 // 2. App Lock Card (PIN 6 Digit / Password)
                 Surface(

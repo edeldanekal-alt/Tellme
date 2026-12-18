@@ -72,6 +72,7 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Schedule
@@ -2474,12 +2475,15 @@ fun TellmeRichInputBar(
 @Composable
 fun AttachmentPickerSheet(
     onDismiss: () -> Unit,
-    onPickImage: () -> Unit,
-    onPickVideo: () -> Unit,
+    onPickGallery: () -> Unit,
+    onCapturePhoto: () -> Unit,
+    onCaptureVideo: () -> Unit,
     onPickAudio: () -> Unit = {},
     onPickOfficeDocument: () -> Unit,
     onPickAnyFile: () -> Unit = {}
 ) {
+    var showGalleryChooser by remember { mutableStateOf(false) }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = TellmeThemeColors.glassCard
@@ -2491,81 +2495,133 @@ fun AttachmentPickerSheet(
                 .navigationBarsPadding(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(
-                text = stringResource(id = R.string.attach_sheet_title),
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                color = TellmeThemeColors.accentDarkOrMint
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "Maks. 3 MB • Foto, Video, Musik (MP3/WAV/OGG/MP4), PDF, APK, ZIP, RAR, EXE",
-                style = MaterialTheme.typography.labelSmall,
-                color = TellmeThemeColors.textSecondary,
-                textAlign = TextAlign.Center
-            )
-            Spacer(modifier = Modifier.height(18.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                AttachOptionTile(
-                    icon = Icons.Rounded.Image,
-                    label = stringResource(id = R.string.attach_image),
-                    color = Color(0xFF0EA5E9),
-                    testTag = "attach_option_image",
-                    onClick = {
-                        onDismiss()
-                        onPickImage()
-                    }
+            if (!showGalleryChooser) {
+                Text(
+                    text = stringResource(id = R.string.attach_sheet_title),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = TellmeThemeColors.accentDarkOrMint
                 )
-                AttachOptionTile(
-                    icon = Icons.Rounded.Videocam,
-                    label = stringResource(id = R.string.attach_video),
-                    color = Color(0xFF8B5CF6),
-                    testTag = "attach_option_video",
-                    onClick = {
-                        onDismiss()
-                        onPickVideo()
-                    }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = stringResource(id = R.string.attach_sheet_subtitle),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TellmeThemeColors.textSecondary,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.testTag("attach_sheet_subtitle")
                 )
-                AttachOptionTile(
-                    icon = Icons.Rounded.MusicNote,
-                    label = stringResource(id = R.string.attach_audio),
-                    color = Color(0xFFEC4899),
-                    testTag = "attach_option_audio",
-                    onClick = {
-                        onDismiss()
-                        onPickAudio()
-                    }
+                Spacer(modifier = Modifier.height(18.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    AttachOptionTile(
+                        icon = Icons.Rounded.PhotoLibrary,
+                        label = stringResource(id = R.string.attach_gallery),
+                        color = Color(0xFF0EA5E9),
+                        testTag = "attach_option_gallery",
+                        onClick = { showGalleryChooser = true }
+                    )
+                    AttachOptionTile(
+                        icon = Icons.Rounded.MusicNote,
+                        label = stringResource(id = R.string.attach_audio),
+                        color = Color(0xFFEC4899),
+                        testTag = "attach_option_audio",
+                        onClick = {
+                            onDismiss()
+                            onPickAudio()
+                        }
+                    )
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    AttachOptionTile(
+                        icon = Icons.Rounded.Description,
+                        label = stringResource(id = R.string.attach_office),
+                        color = TellmeSendGreen,
+                        testTag = "attach_option_office",
+                        onClick = {
+                            onDismiss()
+                            onPickOfficeDocument()
+                        }
+                    )
+                    AttachOptionTile(
+                        icon = Icons.Rounded.FolderZip,
+                        label = stringResource(id = R.string.attach_any_file),
+                        color = Color(0xFFD97706),
+                        testTag = "attach_option_any_file",
+                        onClick = {
+                            onDismiss()
+                            onPickAnyFile()
+                        }
+                    )
+                }
+            } else {
+                Text(
+                    text = stringResource(id = R.string.attach_gallery),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = TellmeThemeColors.accentDarkOrMint
                 )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = stringResource(id = R.string.attach_sheet_subtitle),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TellmeThemeColors.textSecondary,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(18.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    AttachOptionTile(
+                        icon = Icons.Rounded.PhotoLibrary,
+                        label = stringResource(id = R.string.attach_gallery_choose),
+                        color = Color(0xFF0EA5E9),
+                        testTag = "attach_option_gallery_picker",
+                        onClick = {
+                            onDismiss()
+                            onPickGallery()
+                        }
+                    )
+                    AttachOptionTile(
+                        icon = Icons.Rounded.CameraAlt,
+                        label = stringResource(id = R.string.attach_camera_photo),
+                        color = TellmeSendGreen,
+                        testTag = "attach_option_camera_photo",
+                        onClick = {
+                            onDismiss()
+                            onCapturePhoto()
+                        }
+                    )
+                    AttachOptionTile(
+                        icon = Icons.Rounded.Videocam,
+                        label = stringResource(id = R.string.attach_camera_video),
+                        color = Color(0xFF8B5CF6),
+                        testTag = "attach_option_camera_video",
+                        onClick = {
+                            onDismiss()
+                            onCaptureVideo()
+                        }
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                TextButton(
+                    onClick = { showGalleryChooser = false },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("attach_gallery_back")
+                ) {
+                    Text(
+                        text = stringResource(id = R.string.chat_back_cd),
+                        color = TellmeThemeColors.accentDarkOrMint,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
-            Spacer(modifier = Modifier.height(12.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                AttachOptionTile(
-                    icon = Icons.Rounded.Description,
-                    label = stringResource(id = R.string.attach_office),
-                    color = TellmeSendGreen,
-                    testTag = "attach_option_office",
-                    onClick = {
-                        onDismiss()
-                        onPickOfficeDocument()
-                    }
-                )
-                AttachOptionTile(
-                    icon = Icons.Rounded.FolderZip,
-                    label = stringResource(id = R.string.attach_any_file),
-                    color = Color(0xFFD97706),
-                    testTag = "attach_option_any_file",
-                    onClick = {
-                        onDismiss()
-                        onPickAnyFile()
-                    }
-                )
-            }
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 }
