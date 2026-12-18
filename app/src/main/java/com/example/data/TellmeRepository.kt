@@ -1200,7 +1200,7 @@ class TellmeRepository(
             if (friendVisibleOnline) {
                 runCatching {
                     database.getReference("private_chat_meta").child(roomId)
-                        .child("lastDelivered").child(friendUid).setValue(now).awaitResult()
+                        .child("lastDelivered").child(friendUid).setValue(now)
                 }
             }
             Result.success(key)
@@ -1485,7 +1485,9 @@ class TellmeRepository(
             close()
             return@callbackFlow
         }
-        val query = db.getReference("private_chat/$roomId").limitToLast(1)
+        val ref = db.getReference("private_chat/$roomId")
+        runCatching { ref.keepSynced(true) }
+        val query = ref.limitToLast(1)
         val listener = object : ChildEventListener {
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
                 trySend(System.currentTimeMillis())
@@ -1764,6 +1766,31 @@ class TellmeRepository(
         }.getOrNull()
     }
 
+    fun observeVoipAudioFrame(callId: String, peerUid: String): Flow<Pair<Long, String>> = callbackFlow {
+        val activeDb = databaseOrNull()
+        if (activeDb == null || callId.isBlank() || peerUid.isBlank() ||
+            runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull() == null
+        ) {
+            close()
+            return@callbackFlow
+        }
+        val ref = activeDb.getReference("voip_audio").child(callId).child(peerUid)
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                if (!snapshot.exists()) return
+                val seq = snapshot.readLong("seq", 0L)
+                val data = snapshot.readStr("data")
+                if (seq > 0L && data.isNotBlank()) {
+                    trySend(seq to data)
+                }
+            }
+
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
+
     fun pushVoipVideoFrame(callId: String, senderUid: String, seq: Long, encryptedPayload: String) {
         runCatching {
             if (FirebaseAuth.getInstance().currentUser == null) return
@@ -1789,6 +1816,31 @@ class TellmeRepository(
             val data = snap.readStr("data")
             if (seq > 0L && data.isNotBlank()) seq to data else null
         }.getOrNull()
+    }
+
+    fun observeVoipVideoFrame(callId: String, peerUid: String): Flow<Pair<Long, String>> = callbackFlow {
+        val activeDb = databaseOrNull()
+        if (activeDb == null || callId.isBlank() || peerUid.isBlank() ||
+            runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull() == null
+        ) {
+            close()
+            return@callbackFlow
+        }
+        val ref = activeDb.getReference("voip_video").child(callId).child(peerUid)
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                if (!snapshot.exists()) return
+                val seq = snapshot.readLong("seq", 0L)
+                val data = snapshot.readStr("data")
+                if (seq > 0L && data.isNotBlank()) {
+                    trySend(seq to data)
+                }
+            }
+
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
     }
 
     // =====================================================================

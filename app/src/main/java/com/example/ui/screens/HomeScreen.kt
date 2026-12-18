@@ -108,6 +108,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.aistudio.tellme.kqmtxz.R
+import com.example.data.AppThemeMode
 import com.example.data.CallLogDirection
 import com.example.data.CallLogEntry
 import com.example.data.FriendRequest
@@ -458,6 +459,7 @@ fun HomeScreen(
                     friends = uiState.friends,
                     hiddenRecentChatUids = uiState.hiddenRecentChatUids,
                     chatSearchIndex = uiState.privateChatSearchIndex,
+                    lastMessageTimestamps = uiState.privateChatLastTimestamp,
                     incomingGroupInvitesCount = uiState.incomingGroupInvites.size,
                     callLogs = uiState.callLogs,
                     isLoadingFriends = uiState.isLoadingFriends,
@@ -510,6 +512,7 @@ fun HomeScreen(
         // Optional subtle twinkling stars overlay (Settings -> Sparkle Mode)
         if (uiState.sparkleModeEnabled) {
             SparkleStarsOverlay(
+                isDarkTheme = uiState.themeMode == AppThemeMode.DARK,
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("home_sparkle_overlay")
@@ -578,6 +581,7 @@ private fun ChatsTabContent(
     friends: List<TellmeUser>,
     hiddenRecentChatUids: Set<String>,
     chatSearchIndex: Map<String, String>,
+    lastMessageTimestamps: Map<String, Long>,
     incomingGroupInvitesCount: Int,
     callLogs: List<CallLogEntry>,
     isLoadingFriends: Boolean,
@@ -598,9 +602,13 @@ private fun ChatsTabContent(
     var selectedRecentUids by remember { mutableStateOf(setOf<String>()) }
     var pendingDeleteUids by remember { mutableStateOf<Set<String>?>(null) }
 
-    val recentFriends = remember(friends, hiddenRecentChatUids) {
-        if (hiddenRecentChatUids.isEmpty()) friends
+    val recentFriends = remember(friends, hiddenRecentChatUids, lastMessageTimestamps) {
+        val visible = if (hiddenRecentChatUids.isEmpty()) friends
         else friends.filterNot { it.uid in hiddenRecentChatUids }
+        visible.sortedWith(
+            compareByDescending<TellmeUser> { lastMessageTimestamps[it.uid] ?: 0L }
+                .thenBy { it.username.ifBlank { it.nama }.lowercase() }
+        )
     }
     val filteredRecentFriends = remember(recentFriends, searchQuery, chatSearchIndex) {
         val q = searchQuery.trim().lowercase()
@@ -851,110 +859,6 @@ private fun ChatsTabContent(
                 }
             }
             return@LazyColumn
-        }
-
-        // WhatsApp-style Status Teman horizontal strip
-        item(key = "status_strip") {
-            val statusFriends = remember(friends) {
-                friends.filter { it.statusText.isNotBlank() }
-            }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp, bottom = 2.dp)
-            ) {
-                Text(
-                    text = stringResource(id = R.string.status_info_title),
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.5.sp
-                    ),
-                    color = TellmeTealGreen,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                )
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.testTag("friends_status_strip")
-                ) {
-                    item(key = "own_status_chip") {
-                        Surface(
-                            onClick = onOpenMyProfile,
-                            shape = RoundedCornerShape(16.dp),
-                            color = TellmeThemeColors.softMint,
-                            modifier = Modifier
-                                .heightIn(min = 58.dp)
-                                .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(16.dp))
-                                .testTag("own_status_chip")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-                            ) {
-                                TellmeUserAvatar(
-                                    photoUrl = currentUser.foto,
-                                    displayName = currentUser.username.ifBlank { currentUser.nama },
-                                    size = 38.dp
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Column {
-                                    Text(
-                                        text = "Status Saya",
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = TellmeThemeColors.textPrimary,
-                                        maxLines = 1
-                                    )
-                                    Text(
-                                        text = currentUser.statusText.ifBlank { "Ketuk untuk buat status" },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = TellmeThemeColors.accentDarkOrMint,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    items(items = statusFriends, key = { "st_${it.uid}" }) { sf ->
-                        Surface(
-                            onClick = { onInspectFriendProfile(sf) },
-                            shape = RoundedCornerShape(16.dp),
-                            color = TellmeThemeColors.glassCard,
-                            modifier = Modifier
-                                .heightIn(min = 58.dp)
-                                .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(16.dp))
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-                            ) {
-                                TellmeUserAvatar(
-                                    photoUrl = sf.foto,
-                                    displayName = sf.username.ifBlank { sf.nama },
-                                    size = 38.dp
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Column {
-                                    Text(
-                                        text = sf.username.ifBlank { sf.nama },
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = TellmeThemeColors.textPrimary,
-                                        maxLines = 1
-                                    )
-                                    Text(
-                                        text = sf.statusText,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontStyle = FontStyle.Italic),
-                                        color = TellmeThemeColors.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         if (incomingGroupInvitesCount > 0) {

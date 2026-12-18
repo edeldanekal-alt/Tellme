@@ -1,10 +1,12 @@
 package com.example
 
 import android.Manifest
+import android.app.PictureInPictureParams
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -20,9 +22,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +35,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -39,11 +44,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.HowToReg
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.WifiOff
@@ -59,6 +66,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -66,29 +74,40 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.core.app.PictureInPictureModeChangedInfo
 import androidx.core.content.ContextCompat
+import androidx.core.util.Consumer
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aistudio.tellme.kqmtxz.R
 import com.example.auth.GoogleAuthHelper
 import com.example.data.AppThemeMode
 import com.example.data.TellmeRepository
+import com.example.data.VoipCallStatus
 import com.example.data.VoipCallType
+import com.example.notifications.TellmeBackgroundSyncService
 import com.example.ui.AskGeminiViewModel
 import com.example.ui.BannerKind
 import com.example.ui.ChatViewModel
 import com.example.ui.MainTab
 import com.example.ui.components.ForwardMessageDialog
 import com.example.ui.components.FriendProfilePhotoDialog
+import com.example.ui.components.TellmeUserAvatar
 import com.example.ui.screens.AppLockGateScreen
 import com.example.ui.screens.AskGeminiScreen
+import com.example.ui.screens.CameraXLocalPreviewAndStream
 import com.example.ui.screens.CreateProfileScreen
 import com.example.ui.screens.GroupChatScreen
 import com.example.ui.screens.HomeScreen
@@ -100,6 +119,7 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SplashScreen
 import com.example.ui.screens.VoiceCallScreen
 import com.example.ui.theme.TellmeDarkGreen
+import com.example.ui.theme.TellmeErrorRed
 import com.example.ui.theme.TellmeGlassHighlight
 import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeTealGreen
@@ -107,24 +127,62 @@ import com.example.ui.theme.TellmeTheme
 import com.example.ui.theme.TellmeThemeColors
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private val viewModel: ChatViewModel by viewModels()
     private val askGeminiViewModel: AskGeminiViewModel by viewModels()
+    private val isInPipModeState = mutableStateOf(false)
+    private val pipChangedListener = Consumer<PictureInPictureModeChangedInfo> { info ->
+        isInPipModeState.value = info.isInPictureInPictureMode
+        if (info.isInPictureInPictureMode) {
+            viewModel.expandActiveCall()
+        }
+    }
 
     override fun onStart() {
         super.onStart()
         viewModel.setAppForeground(true)
+        TellmeBackgroundSyncService.stop(this)
     }
 
     override fun onStop() {
         super.onStop()
         viewModel.setAppForeground(false)
-        viewModel.onAppBackgrounded()
+        if (!isInPipModeState.value) {
+            viewModel.onAppBackgrounded()
+        }
+        val uid = viewModel.uiState.value.currentUser?.uid
+        if (!uid.isNullOrBlank()) {
+            TellmeBackgroundSyncService.start(this, uid)
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        val call = viewModel.uiState.value.activeCall
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            call != null &&
+            call.callType == VoipCallType.VIDEO &&
+            call.status == VoipCallStatus.CONNECTED
+        ) {
+            runCatching {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(9, 16))
+                    .build()
+                enterPictureInPictureMode(params)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        runCatching { removeOnPictureInPictureModeChangedListener(pipChangedListener) }
+        super.onDestroy()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        addOnPictureInPictureModeChangedListener(pipChangedListener)
         // Configure Firebase App Check with launch intent before UI, ViewModels, or Firebase operations
         configureAppCheck(this, intent)
         val initialFirebaseReady = TellmeFirebaseBootstrap.ensureInitialized(this)
@@ -239,6 +297,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val isInPipMode by isInPipModeState
                 val screenKey = when {
                     uiState.showSplash -> "splash"
                     !isFirebaseReady -> "firebase_init_error"
@@ -248,7 +307,7 @@ class MainActivity : ComponentActivity() {
                     uiState.currentUser == null -> "create_profile"
                     uiState.showProfileCreatedBanner -> "profile_created"
                     uiState.appLockConfig.enabled && uiState.isAppLocked -> "app_lock"
-                    uiState.activeCall != null -> "voice_call"
+                    uiState.activeCall != null && (!uiState.isCallMinimized || isInPipMode) -> "voice_call"
                     uiState.showSettings -> "settings"
                     uiState.showAskGemini -> "ask_gemini"
                     uiState.showMyProfile -> "my_profile"
@@ -449,6 +508,8 @@ class MainActivity : ComponentActivity() {
                                         remoteVideoBitmap = remoteVideoBitmap,
                                         isCameraEnabled = uiState.isVideoCallCameraOn,
                                         useFrontCamera = uiState.useFrontCamera,
+                                        isInPipMode = isInPipMode,
+                                        onMinimizeToPip = viewModel::minimizeActiveCall,
                                         onAcceptCall = {
                                             val micGranted = ContextCompat.checkSelfPermission(
                                                 context,
@@ -537,6 +598,7 @@ class MainActivity : ComponentActivity() {
                                         onChangePhoto = viewModel::updateProfilePhoto,
                                         onToggleStealth = viewModel::toggleStealthMode,
                                         onLogoutClick = {
+                                            TellmeBackgroundSyncService.stop(context)
                                             scope.launch {
                                                 viewModel.markOfflineBeforeSignOut()
                                                 GoogleAuthHelper.signOut(
@@ -808,6 +870,128 @@ class MainActivity : ComponentActivity() {
                                 onForwardToGroup = viewModel::forwardToGroup,
                                 onForwardToFriend = viewModel::forwardToFriend
                             )
+                        }
+
+                        // Draggable In-App Picture-in-Picture Call Overlay while chatting or browsing Tellme
+                        val minCall = uiState.activeCall
+                        val minMe = uiState.currentUser
+                        if (minCall != null && minMe != null && uiState.isCallMinimized && !isInPipMode) {
+                            var pipOffsetX by remember { mutableFloatStateOf(0f) }
+                            var pipOffsetY by remember { mutableFloatStateOf(0f) }
+                            val peerName = minCall.peerName(minMe.uid)
+                            val peerFoto = minCall.peerFoto(minMe.uid)
+                            val isVideo = minCall.callType == VoipCallType.VIDEO
+
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = TellmeDarkGreen,
+                                shadowElevation = 12.dp,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .statusBarsPadding()
+                                    .padding(top = 64.dp, end = 12.dp)
+                                    .offset { IntOffset(pipOffsetX.roundToInt(), pipOffsetY.roundToInt()) }
+                                    .size(
+                                        width = if (isVideo) 124.dp else 172.dp,
+                                        height = if (isVideo) 176.dp else 74.dp
+                                    )
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .border(1.5.dp, TellmeGlassHighlight, RoundedCornerShape(18.dp))
+                                    .pointerInput(minCall.callId) {
+                                        detectDragGestures { change, dragAmount ->
+                                            change.consume()
+                                            pipOffsetX += dragAmount.x
+                                            pipOffsetY += dragAmount.y
+                                        }
+                                    }
+                                    .clickable(onClick = viewModel::expandActiveCall)
+                                    .testTag("voip_inapp_pip_overlay")
+                            ) {
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    // Keep local camera streaming while minimized in-app
+                                    if (isVideo && minCall.status == VoipCallStatus.CONNECTED && uiState.isVideoCallCameraOn) {
+                                        Box(modifier = Modifier.size(1.dp)) {
+                                            CameraXLocalPreviewAndStream(
+                                                useFrontCamera = uiState.useFrontCamera,
+                                                onSendVideoFrame = viewModel::sendLocalVideoFrame
+                                            )
+                                        }
+                                    }
+
+                                    if (isVideo && remoteVideoBitmap != null) {
+                                        Image(
+                                            bitmap = remoteVideoBitmap!!.asImageBitmap(),
+                                            contentDescription = peerName,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    } else {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier
+                                                .align(Alignment.Center)
+                                                .padding(horizontal = 10.dp)
+                                        ) {
+                                            TellmeUserAvatar(
+                                                photoUrl = peerFoto,
+                                                displayName = peerName,
+                                                size = 38.dp,
+                                                containerColor = TellmeTealGreen,
+                                                textColor = androidx.compose.ui.graphics.Color.White
+                                            )
+                                            Column(modifier = Modifier.weight(1f, fill = false)) {
+                                                Text(
+                                                    text = peerName,
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                    color = androidx.compose.ui.graphics.Color.White,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = stringResource(id = R.string.voip_connected_status),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = androidx.compose.ui.graphics.Color(0xFFA7F3D0),
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Row(
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .fillMaxWidth()
+                                            .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.45f))
+                                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    ) {
+                                        IconButton(
+                                            onClick = viewModel::expandActiveCall,
+                                            modifier = Modifier.testTag("voip_pip_expand_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.OpenInFull,
+                                                contentDescription = stringResource(id = R.string.voip_expand_cd),
+                                                tint = androidx.compose.ui.graphics.Color.White,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = viewModel::endActiveCall,
+                                            modifier = Modifier.testTag("voip_pip_end_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CallEnd,
+                                                contentDescription = stringResource(id = R.string.voip_end_call),
+                                                tint = TellmeErrorRed,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

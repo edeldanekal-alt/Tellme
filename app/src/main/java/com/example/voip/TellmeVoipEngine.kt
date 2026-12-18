@@ -39,7 +39,7 @@ class TellmeVoipEngine(
 ) {
     companion object {
         private const val SAMPLE_RATE = 16_000
-        private const val CHUNK_SAMPLES = 1_600 // 100ms low-latency packet at 16 kHz
+        private const val CHUNK_SAMPLES = 960 // 60ms ultra-low-latency packet at 16 kHz
     }
 
     private var captureJob: Job? = null
@@ -207,9 +207,9 @@ class TellmeVoipEngine(
             var lastSeq = 0L
             try {
                 track.play()
-                while (isActive && isRunning) {
-                    val packet = repository.fetchVoipAudioFrame(callId, peerUid)
-                    if (packet != null && packet.first > lastSeq) {
+                repository.observeVoipAudioFrame(callId, peerUid).collect { packet ->
+                    if (!isRunning) return@collect
+                    if (packet.first > lastSeq) {
                         lastSeq = packet.first
                         val decodedMuLaw = TellmeCrypto.decryptBytes(packet.second, scopeKey)
                         if (decodedMuLaw != null && decodedMuLaw.isNotEmpty()) {
@@ -217,7 +217,6 @@ class TellmeVoipEngine(
                             track.write(pcm, 0, pcm.size)
                         }
                     }
-                    delay(75L)
                 }
             } catch (_: Throwable) {
             } finally {
@@ -232,25 +231,27 @@ class TellmeVoipEngine(
                 val options = BitmapFactory.Options().apply {
                     inPreferredConfig = Bitmap.Config.RGB_565
                 }
-                while (isActive && isRunning) {
-                    val packet = repository.fetchVoipVideoFrame(callId, peerUid)
-                    if (packet != null && packet.first > lastVideoSeq) {
-                        lastVideoSeq = packet.first
-                        if (packet.second == "VIDEO_OFF") {
-                            _remoteVideoBitmap.value = null
-                        } else {
-                            val jpegBytes = TellmeCrypto.decryptBytes(packet.second, scopeKey)
-                            if (jpegBytes != null && jpegBytes.isNotEmpty()) {
-                                val bmp = runCatching {
-                                    BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, options)
-                                }.getOrNull()
-                                if (bmp != null) {
-                                    _remoteVideoBitmap.value = bmp
+                try {
+                    repository.observeVoipVideoFrame(callId, peerUid).collect { packet ->
+                        if (!isRunning) return@collect
+                        if (packet.first > lastVideoSeq) {
+                            lastVideoSeq = packet.first
+                            if (packet.second == "VIDEO_OFF") {
+                                _remoteVideoBitmap.value = null
+                            } else {
+                                val jpegBytes = TellmeCrypto.decryptBytes(packet.second, scopeKey)
+                                if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+                                    val bmp = runCatching {
+                                        BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, options)
+                                    }.getOrNull()
+                                    if (bmp != null) {
+                                        _remoteVideoBitmap.value = bmp
+                                    }
                                 }
                             }
                         }
                     }
-                    delay(95L)
+                } catch (_: Throwable) {
                 }
             }
         }

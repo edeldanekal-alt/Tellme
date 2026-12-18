@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -112,6 +113,19 @@ object TellmeNotificationHelper {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    @Suppress("DEPRECATION")
+    private fun pulseWakeLockForNotification(context: Context, durationMs: Long = 4_000L) {
+        runCatching {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val wl = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "tellme:notification_pulse"
+            )
+            wl.setReferenceCounted(false)
+            wl.acquire(durationMs)
+        }
+    }
+
     fun showIncomingMessageNotification(
         context: Context,
         title: String,
@@ -155,6 +169,7 @@ object TellmeNotificationHelper {
                 builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
             }
 
+            pulseWakeLockForNotification(context)
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
         }
     }
@@ -202,6 +217,7 @@ object TellmeNotificationHelper {
                 builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
             }
 
+            pulseWakeLockForNotification(context)
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
         }
     }
@@ -249,6 +265,7 @@ object TellmeNotificationHelper {
                 builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
             }
 
+            pulseWakeLockForNotification(context)
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
         }
     }
@@ -304,6 +321,7 @@ object TellmeNotificationHelper {
                 builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
             }
 
+            pulseWakeLockForNotification(context, durationMs = 6_000L)
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
         }
     }

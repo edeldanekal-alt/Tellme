@@ -56,7 +56,10 @@ sealed interface GeminiChatUiStatus {
     data object Idle : GeminiChatUiStatus
     data object Loading : GeminiChatUiStatus
     data object Streaming : GeminiChatUiStatus
-    data class Error(val message: String) : GeminiChatUiStatus
+    data class Error(
+        val message: String,
+        val isAppCheckError: Boolean = false
+    ) : GeminiChatUiStatus
 }
 
 data class AskGeminiUiState(
@@ -256,11 +259,16 @@ class AskGeminiViewModel : ViewModel() {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Ask Gemini generation failed", e)
+                val rawMessage = e.localizedMessage ?: "Failed to reach Gemini."
+                val isAppCheck = rawMessage.contains("app check", ignoreCase = true) ||
+                    rawMessage.contains("attestation", ignoreCase = true) ||
+                    (rawMessage.contains("403") && rawMessage.contains("token", ignoreCase = true))
                 _uiState.update { state ->
                     state.copy(
                         messages = state.messages.filterNot { it.id == assistantMsgId && it.isStreaming },
                         status = GeminiChatUiStatus.Error(
-                            e.localizedMessage ?: "Failed to reach Gemini."
+                            message = rawMessage,
+                            isAppCheckError = isAppCheck
                         )
                     )
                 }

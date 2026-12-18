@@ -115,6 +115,9 @@
     <string name="ask_gemini_empty_subtitle">Ask anything, translate text, draft replies, or brainstorm ideas right inside Tellme.</string>
     <string name="ask_gemini_thinking">Gemini is thinking…</string>
     <string name="ask_gemini_input_placeholder">Ask Gemini anything…</string>
+    <string name="ask_gemini_app_check_debug_hint">Firebase App Check token is not registered for this device yet. Copy this debug token and add it in Firebase Console → App Check → Apps → Manage debug tokens:</string>
+    <string name="ask_gemini_copy_debug_token">Copy Debug Token</string>
+    <string name="ask_gemini_debug_token_copied">Debug token copied</string>
 
     <!-- Settings, Security, Drive Backup & About -->
     <string name="settings_title">Settings</string>
@@ -169,7 +172,7 @@
     <string name="voip_incoming_title">Incoming Voice Call</string>
     <string name="voip_incoming_video_title">Incoming Video Call</string>
     <string name="voip_outgoing_status">Calling…</string>
-    <string name="voip_connected_status">Connected (Encrypted)</string>
+    <string name="voip_connected_status">Connected</string>
     <string name="voip_accept">Accept</string>
     <string name="voip_decline">Decline</string>
     <string name="voip_end_call">End</string>
@@ -177,6 +180,12 @@
     <string name="voip_speaker">Speaker</string>
     <string name="voip_camera">Camera</string>
     <string name="voip_flip_camera">Flip</string>
+    <string name="voip_pip_cd">Minimize to Picture-in-Picture</string>
+    <string name="voip_expand_cd">Expand call</string>
+    <string name="sync_service_channel_name">Background Sync</string>
+    <string name="sync_service_channel_desc">Keeps messages, friend requests, and calls arriving immediately</string>
+    <string name="sync_service_notif_title">Tellme is active</string>
+    <string name="sync_service_notif_body">Listening for incoming messages &amp; requests</string>
     <string name="call_logs_tab_chats">Chats</string>
     <string name="call_logs_tab_history">Call Logs</string>
     <string name="call_logs_empty_title">No call history yet</string>

@@ -58,7 +58,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import com.aistudio.tellme.kqmtxz.BuildConfig
 import com.aistudio.tellme.kqmtxz.R
+import com.example.getAppCheckDebugToken
 import com.example.ui.AskGeminiUiState
 import com.example.ui.GeminiChatMessage
 import com.example.ui.GeminiChatUiStatus
@@ -175,8 +179,13 @@ fun AskGeminiScreen(
         }
 
         // Error Banner
-        val errorMsg = (uiState.status as? GeminiChatUiStatus.Error)?.message
-        if (!errorMsg.isNullOrBlank()) {
+        val errorState = uiState.status as? GeminiChatUiStatus.Error
+        if (errorState != null && errorState.message.isNotBlank()) {
+            val debugToken = if (errorState.isAppCheckError && BuildConfig.DEBUG) {
+                getAppCheckDebugToken(context)
+            } else {
+                null
+            }
             Surface(
                 color = TellmeErrorRed.copy(alpha = 0.14f),
                 modifier = Modifier
@@ -185,23 +194,67 @@ fun AskGeminiScreen(
                     .border(1.dp, TellmeErrorRed.copy(alpha = 0.4f), RoundedCornerShape(14.dp)),
                 shape = RoundedCornerShape(14.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Column(
+                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = if (debugToken != null) 10.dp else 6.dp)
                 ) {
-                    Text(
-                        text = errorMsg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TellmeErrorRed,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = onDismissError) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = stringResource(id = R.string.confirm_cancel),
-                            tint = TellmeErrorRed,
-                            modifier = Modifier.size(18.dp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (debugToken != null) {
+                                stringResource(id = R.string.ask_gemini_app_check_debug_hint)
+                            } else {
+                                errorState.message
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TellmeErrorRed,
+                            modifier = Modifier.weight(1f)
                         )
+                        IconButton(onClick = onDismissError) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = stringResource(id = R.string.confirm_cancel),
+                                tint = TellmeErrorRed,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    if (debugToken != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = debugToken,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TellmeThemeColors.textSecondary,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Button(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("App Check Debug Token", debugToken))
+                                Toast.makeText(
+                                    context,
+                                    context.getString(R.string.ask_gemini_debug_token_copied),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = TellmeErrorRed),
+                            modifier = Modifier
+                                .padding(end = 8.dp)
+                                .heightIn(min = 48.dp)
+                                .testTag("ask_gemini_copy_debug_token")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(id = R.string.ask_gemini_copy_debug_token),
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
                     }
                 }
             }

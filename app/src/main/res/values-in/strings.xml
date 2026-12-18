@@ -115,6 +115,9 @@
     <string name="ask_gemini_empty_subtitle">Tanyakan apa saja, terjemahkan teks, atau cari ide langsung di dalam Tellme.</string>
     <string name="ask_gemini_thinking">Gemini sedang berpikir…</string>
     <string name="ask_gemini_input_placeholder">Tanya Gemini apa saja…</string>
+    <string name="ask_gemini_app_check_debug_hint">Token Firebase App Check untuk perangkat ini belum terdaftar. Salin debug token berikut lalu tambahkan di Firebase Console → App Check → Apps → Manage debug tokens:</string>
+    <string name="ask_gemini_copy_debug_token">Salin Debug Token</string>
+    <string name="ask_gemini_debug_token_copied">Debug token disalin</string>
 
     <!-- Settings, Security, Drive Backup & About -->
     <string name="settings_title">Setting</string>
@@ -169,7 +172,7 @@
     <string name="voip_incoming_title">Panggilan Suara Masuk</string>
     <string name="voip_incoming_video_title">Video Call Masuk</string>
     <string name="voip_outgoing_status">Memanggil…</string>
-    <string name="voip_connected_status">Terhubung (Terenkripsi)</string>
+    <string name="voip_connected_status">Terhubung</string>
     <string name="voip_accept">Terima</string>
     <string name="voip_decline">Tolak</string>
     <string name="voip_end_call">Akhiri</string>
@@ -177,6 +180,12 @@
     <string name="voip_speaker">Speaker</string>
     <string name="voip_camera">Kamera</string>
     <string name="voip_flip_camera">Balik</string>
+    <string name="voip_pip_cd">Perkecil ke Picture-in-Picture</string>
+    <string name="voip_expand_cd">Perbesar panggilan</string>
+    <string name="sync_service_channel_name">Sinkronisasi Latar Belakang</string>
+    <string name="sync_service_channel_desc">Menjaga pesan, permintaan pertemanan, dan panggilan langsung masuk</string>
+    <string name="sync_service_notif_title">Tellme aktif</string>
+    <string name="sync_service_notif_body">Menunggu pesan &amp; permintaan pertemanan masuk</string>
     <string name="call_logs_tab_chats">Percakapan</string>
     <string name="call_logs_tab_history">Log Panggilan</string>
     <string name="call_logs_empty_title">Belum ada riwayat panggilan</string>

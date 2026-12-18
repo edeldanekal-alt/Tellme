@@ -47,9 +47,11 @@ import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -58,6 +60,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -101,6 +104,8 @@ fun VoiceCallScreen(
     remoteVideoBitmap: Bitmap? = null,
     isCameraEnabled: Boolean = true,
     useFrontCamera: Boolean = true,
+    isInPipMode: Boolean = false,
+    onMinimizeToPip: () -> Unit = {},
     onAcceptCall: () -> Unit,
     onDeclineCall: () -> Unit,
     onEndCall: () -> Unit,
@@ -115,6 +120,7 @@ fun VoiceCallScreen(
     val isIncoming = session.calleeUid == myUid && session.status == VoipCallStatus.RINGING
     val peerName = session.peerName(myUid)
     val peerFoto = session.peerFoto(myUid)
+    var showCallControls by remember(session.callId) { mutableStateOf(true) }
 
     var connectedSeconds by remember(session.callId, session.status) { mutableIntStateOf(0) }
     LaunchedEffect(session.callId, session.status) {
@@ -141,12 +147,14 @@ fun VoiceCallScreen(
         session.status == VoipCallStatus.CONNECTED -> {
             val mm = connectedSeconds / 60
             val ss = connectedSeconds % 60
-            String.format("%02d:%02d • Terenkripsi AES-256", mm, ss)
+            String.format("%02d:%02d", mm, ss)
         }
         isIncoming && isVideoCall -> stringResource(id = R.string.voip_incoming_video_title)
         isIncoming -> stringResource(id = R.string.voip_incoming_title)
         else -> stringResource(id = R.string.voip_outgoing_status)
     }
+
+    val hasRemoteVideo = isVideoCall && session.status == VoipCallStatus.CONNECTED && remoteVideoBitmap != null
 
     Box(
         modifier = modifier
@@ -156,10 +164,14 @@ fun VoiceCallScreen(
                     colors = listOf(Color(0xFF032C21), TellmeDarkGreen, Color(0xFF064036))
                 )
             )
+            .clickable(
+                enabled = hasRemoteVideo && !isInPipMode,
+                onClick = { showCallControls = !showCallControls }
+            )
             .testTag("voip_call_screen")
     ) {
         // Remote Video Canvas when Video Call is connected and frames arrive
-        if (isVideoCall && session.status == VoipCallStatus.CONNECTED && remoteVideoBitmap != null) {
+        if (hasRemoteVideo && remoteVideoBitmap != null) {
             Image(
                 bitmap = remoteVideoBitmap.asImageBitmap(),
                 contentDescription = "Video $peerName",
@@ -168,64 +180,130 @@ fun VoiceCallScreen(
                     .fillMaxSize()
                     .testTag("voip_remote_video")
             )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Black.copy(alpha = 0.45f),
-                                Color.Transparent,
-                                Color.Black.copy(alpha = 0.55f)
+            if (!isInPipMode && showCallControls) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Black.copy(alpha = 0.42f),
+                                    Color.Transparent,
+                                    Color.Black.copy(alpha = 0.52f)
+                                )
                             )
                         )
-                    )
-            )
+                )
+            }
         }
 
-        // Top Bar Status Pill
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 14.dp, start = 16.dp, end = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = Color.Black.copy(alpha = 0.34f),
-                modifier = Modifier.border(1.dp, TellmeGlassHighlight, RoundedCornerShape(18.dp))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = if (isVideoCall) Icons.Rounded.Videocam else Icons.Rounded.Lock,
-                        contentDescription = null,
-                        tint = Color(0xFF6EE7B7),
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (isVideoCall) {
-                            "Tellme Video Call (Terenkripsi)"
-                        } else {
-                            "Tellme Voice Call (VoIP)"
-                        },
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = Color.White
+        // Pure full-bleed video mode when inside Android System PiP
+        if (isInPipMode) {
+            if (isVideoCall && session.status == VoipCallStatus.CONNECTED && isCameraEnabled) {
+                Box(modifier = Modifier.size(1.dp)) {
+                    CameraXLocalPreviewAndStream(
+                        useFrontCamera = useFrontCamera,
+                        onSendVideoFrame = onSendVideoFrame
                     )
                 }
             }
+            if (!hasRemoteVideo) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    TellmeUserAvatar(
+                        photoUrl = peerFoto,
+                        displayName = peerName,
+                        size = 56.dp,
+                        containerColor = TellmeTealGreen,
+                        textColor = Color.White
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = peerName,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            return@Box
+        }
 
-            if (isVideoCall && session.status == VoipCallStatus.CONNECTED && remoteVideoBitmap != null) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "$peerName • $statusText",
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                    color = Color.White
-                )
+        // Top Bar Minimize-to-PiP Button + Status Pill
+        if (!hasRemoteVideo || showCallControls) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(top = 12.dp, start = 12.dp, end = 12.dp)
+            ) {
+                if (session.status == VoipCallStatus.CONNECTED) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.34f),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .border(1.dp, TellmeGlassHighlight, CircleShape)
+                    ) {
+                        IconButton(
+                            onClick = onMinimizeToPip,
+                            modifier = Modifier.testTag("voip_pip_minimize_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PictureInPictureAlt,
+                                contentDescription = stringResource(id = R.string.voip_pip_cd),
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.align(Alignment.TopCenter),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = Color.Black.copy(alpha = 0.34f),
+                        modifier = Modifier.border(1.dp, TellmeGlassHighlight, RoundedCornerShape(18.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (isVideoCall) Icons.Rounded.Videocam else Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = Color(0xFF6EE7B7),
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isVideoCall) {
+                                    "Tellme Video Call"
+                                } else {
+                                    "Tellme Voice Call (VoIP)"
+                                },
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White
+                            )
+                        }
+                    }
+
+                    if (hasRemoteVideo) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "$peerName • $statusText",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White
+                        )
+                    }
+                }
             }
         }
 
@@ -325,7 +403,8 @@ fun VoiceCallScreen(
             }
         }
 
-        // Bottom Call Controls
+        // Bottom Call Controls (hidden only in immersive full-screen remote video toggle)
+        if (!hasRemoteVideo || showCallControls) {
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -407,11 +486,12 @@ fun VoiceCallScreen(
                 }
             }
         }
+        }
     }
 }
 
 @Composable
-private fun CameraXLocalPreviewAndStream(
+fun CameraXLocalPreviewAndStream(
     useFrontCamera: Boolean,
     onSendVideoFrame: (ByteArray) -> Unit
 ) {
@@ -444,8 +524,8 @@ private fun CameraXLocalPreviewAndStream(
                 val resolutionSelector = ResolutionSelector.Builder()
                     .setResolutionStrategy(
                         ResolutionStrategy(
-                            Size(480, 360),
-                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                            Size(640, 480),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                         )
                     )
                     .build()
@@ -458,7 +538,7 @@ private fun CameraXLocalPreviewAndStream(
                 analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                     try {
                         val now = System.currentTimeMillis()
-                        if (now - lastSentAt >= 95L) {
+                        if (now - lastSentAt >= 60L) {
                             lastSentAt = now
                             imageProxyToUprightJpeg(imageProxy, mirror = useFrontCamera)?.let { bytes ->
                                 onSendVideoFrame(bytes)
@@ -509,7 +589,7 @@ private fun imageProxyToUprightJpeg(imageProxy: ImageProxy, mirror: Boolean): By
 
         val yuvImage = YuvImage(nv21, ImageFormat.NV21, imageProxy.width, imageProxy.height, null)
         val rawOut = ByteArrayOutputStream()
-        yuvImage.compressToJpeg(Rect(0, 0, imageProxy.width, imageProxy.height), 68, rawOut)
+        yuvImage.compressToJpeg(Rect(0, 0, imageProxy.width, imageProxy.height), 74, rawOut)
         val rawJpeg = rawOut.toByteArray()
 
         val rotation = imageProxy.imageInfo.rotationDegrees
@@ -524,7 +604,7 @@ private fun imageProxyToUprightJpeg(imageProxy: ImageProxy, mirror: Boolean): By
         }
         val rotated = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
         val finalOut = ByteArrayOutputStream()
-        rotated.compress(Bitmap.CompressFormat.JPEG, 62, finalOut)
+        rotated.compress(Bitmap.CompressFormat.JPEG, 72, finalOut)
         if (rotated != src) src.recycle()
         rotated.recycle()
         finalOut.toByteArray()

@@ -1,0 +1,284 @@
+package com.example.notifications
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.aistudio.tellme.kqmtxz.R
+import com.example.MainActivity
+import com.example.TellmeFirebaseBootstrap
+import com.example.data.PinGenerator
+import com.example.data.TellmePreferences
+import com.example.data.TellmeRepository
+import com.example.data.TellmeRingtone
+import com.example.data.VoipCallStatus
+import com.example.data.VoipCallType
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+/**
+ * Lightweight Play-Policy-compliant dataSync foreground service that keeps
+ * Firebase RTDB listeners alive when the app is backgrounded or the phone is idle/screen-off,
+ * so incoming messages, friend requests, and calls trigger notifications immediately.
+ */
+class TellmeBackgroundSyncService : Service() {
+
+    companion object {
+        private const val CHANNEL_ID = "tellme_bg_sync_v1"
+        private const val NOTIF_ID = 8801
+        const val ACTION_START = "com.aistudio.tellme.action.START_SYNC"
+        const val ACTION_STOP = "com.aistudio.tellme.action.STOP_SYNC"
+        private const val EXTRA_UID = "extra_uid"
+
+        fun start(context: Context, uid: String) {
+            if (uid.isBlank()) return
+            runCatching {
+                val intent = Intent(context, TellmeBackgroundSyncService::class.java).apply {
+                    action = ACTION_START
+                    putExtra(EXTRA_UID, uid)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ContextCompat.startForegroundService(context, intent)
+                } else {
+                    context.startService(intent)
+                }
+            }
+        }
+
+        fun stop(context: Context) {
+            runCatching {
+                val intent = Intent(context, TellmeBackgroundSyncService::class.java).apply {
+                    action = ACTION_STOP
+                }
+                context.stopService(intent)
+            }
+        }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val repository by lazy { TellmeRepository() }
+    private val preferences by lazy { TellmePreferences(applicationContext) }
+
+    private var activeUid: String = ""
+    private var listenersJob: Job? = null
+    private val seenRequestIds = mutableSetOf<String>()
+    private var initializedRequests = false
+    private val seenMessageIdsByRoom = mutableMapOf<String, MutableSet<String>>()
+    private val initializedRooms = mutableSetOf<String>()
+    private var lastNotifiedCallId: String = ""
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopForegroundCompat()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val uid = intent?.getStringExtra(EXTRA_UID)
+            ?.takeIf { it.isNotBlank() }
+            ?: runCatching { TellmeFirebaseBootstrap.safeAuth(applicationContext)?.currentUser?.uid }.getOrNull().orEmpty()
+
+        if (uid.isBlank()) {
+            stopForegroundCompat()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        promoteToForeground()
+
+        if (activeUid != uid || listenersJob?.isActive != true) {
+            activeUid = uid
+            startBackgroundObservers(uid)
+        }
+
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        listenersJob?.cancel()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun promoteToForeground() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    getString(R.string.sync_service_channel_name),
+                    NotificationManager.IMPORTANCE_MIN
+                ).apply {
+                    description = getString(R.string.sync_service_channel_desc)
+                    setShowBadge(false)
+                    enableVibration(false)
+                    setSound(null, null)
+                }
+                nm.createNotificationChannel(channel)
+            }
+        }
+
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            NOTIF_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_dove_logo)
+            .setContentTitle(getString(R.string.sync_service_notif_title))
+            .setContentText(getString(R.string.sync_service_notif_body))
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(pi)
+            .build()
+
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        }
+    }
+
+    private fun stopForegroundCompat() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
+    }
+
+    private fun startBackgroundObservers(uid: String) {
+        listenersJob?.cancel()
+        initializedRequests = false
+        seenRequestIds.clear()
+        initializedRooms.clear()
+        seenMessageIdsByRoom.clear()
+
+        listenersJob = serviceScope.launch {
+            TellmeFirebaseBootstrap.ensureInitialized(applicationContext)
+
+            // 1. Incoming calls while idle / screen off
+            launch {
+                repository.observeIncomingCall(uid).collect { call ->
+                    if (call != null &&
+                        call.status == VoipCallStatus.RINGING &&
+                        call.callId != lastNotifiedCallId
+                    ) {
+                        lastNotifiedCallId = call.callId
+                        val callTone = runCatching { preferences.selectedCallRingtoneFlow.first() }
+                            .getOrDefault(TellmeRingtone.DEFAULT_CALL)
+                        TellmeNotificationHelper.showIncomingCallNotification(
+                            context = applicationContext,
+                            callerName = call.callerName,
+                            callRingtone = callTone,
+                            isVideoCall = call.callType == VoipCallType.VIDEO
+                        )
+                    }
+                }
+            }
+
+            // 2. Incoming friend requests while idle / screen off
+            launch {
+                repository.observeIncomingFriendRequestsSignal(uid).collect {
+                    val reqs = repository.fetchIncomingFriendRequests(uid).getOrNull().orEmpty()
+                    if (!initializedRequests) {
+                        initializedRequests = true
+                        seenRequestIds.addAll(reqs.map { it.fromUid })
+                    } else {
+                        val fresh = reqs.filter { it.fromUid !in seenRequestIds }
+                        seenRequestIds.clear()
+                        seenRequestIds.addAll(reqs.map { it.fromUid })
+                        if (fresh.isNotEmpty()) {
+                            val msgTone = runCatching { preferences.selectedRingtoneFlow.first() }
+                                .getOrDefault(TellmeRingtone.DEFAULT_MESSAGE)
+                            fresh.forEach { req ->
+                                TellmeNotificationHelper.showIncomingFriendRequestNotification(
+                                    context = applicationContext,
+                                    fromUsername = req.fromUsername,
+                                    notificationId = 3000 + req.fromUid.hashCode(),
+                                    ringtone = msgTone
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Incoming private messages across all friends while idle / screen off
+            launch {
+                var activeRoomJobs = mapOf<String, Job>()
+                repository.observeFriendsSignal(uid).collect {
+                    val friends = repository.fetchFriends(uid).getOrNull().orEmpty()
+                    val desiredRooms = friends.associateBy { PinGenerator.buildPrivateRoomId(uid, it.uid) }
+
+                    // Cancel removed rooms
+                    activeRoomJobs.keys.filterNot { it in desiredRooms.keys }.forEach { removed ->
+                        activeRoomJobs[removed]?.cancel()
+                    }
+
+                    val updatedJobs = activeRoomJobs.filterKeys { it in desiredRooms.keys }.toMutableMap()
+                    desiredRooms.forEach { (roomId, friend) ->
+                        if (roomId !in updatedJobs) {
+                            updatedJobs[roomId] = launch {
+                                repository.observePrivateRoomSignal(roomId).collect {
+                                    val msgs = repository.fetchPrivateMessages(uid, friend.uid).getOrNull().orEmpty()
+                                    val seen = seenMessageIdsByRoom.getOrPut(roomId) { mutableSetOf() }
+                                    if (roomId !in initializedRooms) {
+                                        initializedRooms.add(roomId)
+                                        seen.addAll(msgs.map { it.id })
+                                    } else {
+                                        val incoming = msgs.filter { it.id !in seen && it.senderUid != uid }
+                                        seen.addAll(msgs.map { it.id })
+                                        val latest = incoming.lastOrNull()
+                                        if (latest != null) {
+                                            val msgTone = runCatching { preferences.selectedRingtoneFlow.first() }
+                                                .getOrDefault(TellmeRingtone.DEFAULT_MESSAGE)
+                                            val body = latest.text.ifBlank { "Pesan baru masuk" }
+                                            TellmeNotificationHelper.showIncomingMessageNotification(
+                                                context = applicationContext,
+                                                title = "Pesan dari ${friend.username.ifBlank { friend.nama }}",
+                                                body = body,
+                                                notificationId = 2000 + friend.uid.hashCode(),
+                                                ringtone = msgTone
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    activeRoomJobs = updatedJobs
+                }
+            }
+        }
+    }
+}

@@ -108,6 +108,7 @@ data class TellmeUiState(
     val hiddenMessageIds: Set<String> = emptySet(),
     val hiddenRecentChatUids: Set<String> = emptySet(),
     val privateChatSearchIndex: Map<String, String> = emptyMap(),
+    val privateChatLastTimestamp: Map<String, Long> = emptyMap(),
 
     // Google Drive Cloud Backup & Restore
     val isDriveBusy: Boolean = false,
@@ -148,6 +149,7 @@ data class TellmeUiState(
     val isCallSpeakerOn: Boolean = false,
     val isVideoCallCameraOn: Boolean = true,
     val useFrontCamera: Boolean = true,
+    val isCallMinimized: Boolean = false,
     val callLogs: List<CallLogEntry> = emptyList(),
 
     // Connectivity indicator
@@ -588,6 +590,7 @@ class ChatViewModel @JvmOverloads constructor(
             val localHidden = preferences.getHiddenMessageIdsSnapshot(uid)
             val localHiddenRecent = preferences.getHiddenRecentChatUidsSnapshot(uid)
             val cachedSearchIndex = buildSearchIndexFromCache(uid, cached?.privateChats.orEmpty())
+            val cachedTimestamps = buildLastTimestampFromCache(uid, cached?.privateChats.orEmpty())
             if (cached?.user != null) {
                 seenFriendUids.addAll(cached.friends.map { it.uid })
                 _uiState.update {
@@ -600,6 +603,7 @@ class ChatViewModel @JvmOverloads constructor(
                         hiddenMessageIds = it.hiddenMessageIds + localHidden,
                         hiddenRecentChatUids = it.hiddenRecentChatUids + localHiddenRecent,
                         privateChatSearchIndex = cachedSearchIndex,
+                        privateChatLastTimestamp = cachedTimestamps,
                         isOnline = false,
                         isOfflineMode = true,
                         showProfileCreatedBanner = false,
@@ -612,6 +616,7 @@ class ChatViewModel @JvmOverloads constructor(
                         isProfileLoading = true,
                         hiddenRecentChatUids = it.hiddenRecentChatUids + localHiddenRecent,
                         privateChatSearchIndex = cachedSearchIndex,
+                        privateChatLastTimestamp = cachedTimestamps,
                         profileLoadError = null
                     )
                 }
@@ -2532,12 +2537,13 @@ class ChatViewModel @JvmOverloads constructor(
                 privateMessageInput = if (attachment == null) "" else it.privateMessageInput,
                 isSendingPrivate = true,
                 privateChatError = null,
-                privateMessages = it.privateMessages + optimistic
+                privateMessages = it.privateMessages + optimistic,
+                privateChatLastTimestamp = it.privateChatLastTimestamp + (friend.uid to now)
             )
         }
 
         viewModelScope.launch {
-            repository.setPrivateTypingStatus(user.uid, friend.uid, false)
+            launch { repository.setPrivateTypingStatus(user.uid, friend.uid, false) }
             val latestFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
             val result = repository.sendPrivateMessage(
                 myUid = user.uid,
@@ -2667,28 +2673,38 @@ class ChatViewModel @JvmOverloads constructor(
                     }
                 }
 
-                // Mark incoming messages as read only when my own stealth mode is OFF
-                val latestPeerMsgTs = serverMessages
-                    .filter { it.senderUid == friend.uid }
-                    .maxOfOrNull { it.timestampMillis } ?: 0L
-                if (latestPeerMsgTs > 0L && !user.stealthMode) {
-                    repository.markPrivateChatRead(user.uid, friend.uid, latestPeerMsgTs)
-                }
-
-                val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
-                offlineCache.savePrivateChat(user.uid, roomId, serverMessages)
                 val updatedSearchChunk = buildSearchBlobForMessages(serverMessages)
+                val latestAnyTs = serverMessages.maxOfOrNull { it.timestampMillis } ?: 0L
 
                 _uiState.update { state ->
                     if (state.activePrivateFriend?.uid != friend.uid) return@update state
+                    val nextTimestamps = if (latestAnyTs > 0L) {
+                        val prev = state.privateChatLastTimestamp[friend.uid] ?: 0L
+                        state.privateChatLastTimestamp + (friend.uid to maxOf(prev, latestAnyTs))
+                    } else {
+                        state.privateChatLastTimestamp
+                    }
                     state.copy(
                         privateMessages = serverMessages + pendingPrivateMessages,
                         privateChatSearchIndex = state.privateChatSearchIndex + (friend.uid to updatedSearchChunk),
+                        privateChatLastTimestamp = nextTimestamps,
                         isPrivateFriendTyping = snapshot.isFriendTyping,
                         isOnline = true,
                         isOfflineMode = false,
                         isInitialPrivateLoading = false
                     )
+                }
+
+                // Persist cache and mark read asynchronously so incoming messages render with zero lag
+                val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
+                val latestPeerMsgTs = serverMessages
+                    .filter { it.senderUid == friend.uid }
+                    .maxOfOrNull { it.timestampMillis } ?: 0L
+                viewModelScope.launch {
+                    offlineCache.savePrivateChat(user.uid, roomId, serverMessages)
+                    if (latestPeerMsgTs > 0L && !user.stealthMode) {
+                        repository.markPrivateChatRead(user.uid, friend.uid, latestPeerMsgTs)
+                    }
                 }
             },
             onFailure = {
@@ -2718,6 +2734,15 @@ class ChatViewModel @JvmOverloads constructor(
                 friendVisibleOnline = friend.isVisibleOnline
             )
             val msgs = result.getOrNull() ?: return@forEach
+            val latestAnyTs = msgs.maxOfOrNull { it.timestampMillis } ?: 0L
+            if (latestAnyTs > 0L) {
+                val prev = _uiState.value.privateChatLastTimestamp[friend.uid] ?: 0L
+                if (latestAnyTs > prev) {
+                    _uiState.update { s ->
+                        s.copy(privateChatLastTimestamp = s.privateChatLastTimestamp + (friend.uid to latestAnyTs))
+                    }
+                }
+            }
             val seenSet = seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }
             if (!initializedPrivateRooms.contains(friend.uid)) {
                 initializedPrivateRooms.add(friend.uid)
@@ -2860,7 +2885,8 @@ class ChatViewModel @JvmOverloads constructor(
                             isCallMuted = false,
                             isCallSpeakerOn = isVideo,
                             isVideoCallCameraOn = true,
-                            useFrontCamera = true
+                            useFrontCamera = true,
+                            isCallMinimized = false
                         )
                     }
                     startActiveCallObserver(user, session.callId)
@@ -2902,7 +2928,8 @@ class ChatViewModel @JvmOverloads constructor(
                     activeCall = connected,
                     isCallSpeakerOn = isVideo || it.isCallSpeakerOn,
                     isVideoCallCameraOn = true,
-                    useFrontCamera = true
+                    useFrontCamera = true,
+                    isCallMinimized = false
                 )
             }
             startActiveCallObserver(user, connected.callId)
@@ -2932,7 +2959,8 @@ class ChatViewModel @JvmOverloads constructor(
                 activeCall = null,
                 isCallMuted = false,
                 isCallSpeakerOn = false,
-                isVideoCallCameraOn = true
+                isVideoCallCameraOn = true,
+                isCallMinimized = false
             )
         }
         viewModelScope.launch {
@@ -2962,12 +2990,23 @@ class ChatViewModel @JvmOverloads constructor(
                 activeCall = null,
                 isCallMuted = false,
                 isCallSpeakerOn = false,
-                isVideoCallCameraOn = true
+                isVideoCallCameraOn = true,
+                isCallMinimized = false
             )
         }
         viewModelScope.launch {
             repository.updateCallStatus(session, VoipCallStatus.ENDED)
         }
+    }
+
+    fun minimizeActiveCall() {
+        if (_uiState.value.activeCall != null) {
+            _uiState.update { it.copy(isCallMinimized = true) }
+        }
+    }
+
+    fun expandActiveCall() {
+        _uiState.update { it.copy(isCallMinimized = false) }
     }
 
     fun toggleCallMute() {
@@ -3087,6 +3126,7 @@ class ChatViewModel @JvmOverloads constructor(
                     isCallMuted = false,
                     isCallSpeakerOn = false,
                     isVideoCallCameraOn = true,
+                    isCallMinimized = false,
                     toastFeedback = reason
                 )
             }
@@ -3166,6 +3206,21 @@ class ChatViewModel @JvmOverloads constructor(
             val parts = roomId.split("_")
             val peerUid = parts.firstOrNull { it != myUid } ?: return@forEach
             result[peerUid] = buildSearchBlobForMessages(msgs)
+        }
+        return result
+    }
+
+    private fun buildLastTimestampFromCache(
+        myUid: String,
+        privateChats: Map<String, List<PrivateMessage>>
+    ): Map<String, Long> {
+        if (privateChats.isEmpty()) return emptyMap()
+        val result = mutableMapOf<String, Long>()
+        privateChats.forEach { (roomId, msgs) ->
+            val parts = roomId.split("_")
+            val peerUid = parts.firstOrNull { it != myUid } ?: return@forEach
+            val latest = msgs.maxOfOrNull { it.timestampMillis } ?: 0L
+            if (latest > 0L) result[peerUid] = latest
         }
         return result
     }
