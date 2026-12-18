@@ -4,9 +4,16 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.aistudio.tellme.kqmtxz.R
 import com.example.data.CallLogDirection
+import com.example.data.CallLogEntry
+import com.example.data.MediaAttachmentHelper
+import com.example.data.MessageDeliveryState
+import com.example.data.PrivateMessage
 import com.example.data.TellmeCrypto
+import com.example.data.TellmeGroup
+import com.example.data.TellmeOfflineCache
 import com.example.data.TellmePreferences
 import com.example.data.TellmeRepository
+import com.example.data.TellmeUser
 import com.example.data.VoipCallType
 import com.google.firebase.FirebaseApp
 import kotlinx.coroutines.runBlocking
@@ -82,5 +89,71 @@ class ExampleRobolectricTest {
     assertTrue(prefs.isExplicitlySignedOut())
     prefs.setExplicitSignedOut(false)
     assertFalse(prefs.isExplicitlySignedOut())
+  }
+
+  @Test
+  fun `isGifPhoto detects data uris urls and GIF89a headers accurately`() {
+    assertTrue(MediaAttachmentHelper.isGifPhoto("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"))
+    assertTrue(MediaAttachmentHelper.isGifPhoto("https://cdn.example.com/avatar.gif?v=2"))
+    // Base64 of "GIF89a..." inside generic image data URI
+    assertTrue(MediaAttachmentHelper.isGifPhoto("data:image/png;base64,R0lGODlhAQAB"))
+    assertFalse(MediaAttachmentHelper.isGifPhoto("data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ"))
+    assertFalse(MediaAttachmentHelper.isGifPhoto(null))
+  }
+
+  @Test
+  fun `tellmeOfflineCache encrypts and restores chats friends and groups for offline read mode`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val cache = TellmeOfflineCache(context)
+    val myUid = "uid_offline_test_1"
+    val user = TellmeUser(uid = myUid, username = "Raka", statusText = "Ada di Tellme", statusUpdatedAt = 999L)
+    val friend = TellmeUser(uid = "uid_friend_2", username = "Sinta", statusText = "Ngopi ☕")
+    val group = TellmeGroup(groupId = "grp_1", name = "Keluarga", creatorUid = myUid, memberUids = listOf(myUid, "uid_friend_2"))
+    val pMsg = PrivateMessage(
+      id = "msg_1",
+      senderUid = "uid_friend_2",
+      senderName = "Sinta",
+      text = "Halo Raka offline!",
+      timestampMillis = 1_750_000_000_000L,
+      formattedTime = "10:00",
+      deliveryState = MessageDeliveryState.DELIVERED_DOUBLE_GRAY
+    )
+    val gMsg = PrivateMessage(
+      id = "gmsg_1",
+      senderUid = myUid,
+      senderName = "Raka",
+      text = "Selamat pagi grup",
+      timestampMillis = 1_750_000_005_000L,
+      formattedTime = "10:01"
+    )
+    val call = CallLogEntry(
+      id = "call_1",
+      peerUid = "uid_friend_2",
+      peerName = "Sinta",
+      callType = VoipCallType.VIDEO,
+      direction = CallLogDirection.INCOMING,
+      timestampMillis = 1_750_000_010_000L,
+      durationSec = 42
+    )
+
+    cache.saveUser(user)
+    cache.saveFriends(myUid, listOf(friend))
+    cache.saveGroups(myUid, listOf(group))
+    cache.saveCallLogs(myUid, listOf(call))
+    cache.savePrivateChat(myUid, "${myUid}_uid_friend_2", listOf(pMsg))
+    cache.saveGroupChat(myUid, "grp_1", listOf(gMsg))
+
+    val loaded = cache.loadSnapshot(myUid)
+    assertNotNull(loaded)
+    assertEquals("Raka", loaded!!.user?.username)
+    assertEquals("Ada di Tellme", loaded.user?.statusText)
+    assertEquals(1, loaded.friends.size)
+    assertEquals("Ngopi ☕", loaded.friends.first().statusText)
+    assertEquals(1, loaded.groups.size)
+    assertEquals("Keluarga", loaded.groups.first().name)
+    assertEquals(1, loaded.callLogs.size)
+    assertEquals(42, loaded.callLogs.first().durationSec)
+    assertEquals("Halo Raka offline!", loaded.privateChats["${myUid}_uid_friend_2"]?.firstOrNull()?.text)
+    assertEquals("Selamat pagi grup", loaded.groupChats["grp_1"]?.firstOrNull()?.text)
   }
 }

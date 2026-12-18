@@ -16,7 +16,9 @@ data class TellmeUser(
     val createdAt: Long = 0L,
     val isOnline: Boolean = false,
     val stealthMode: Boolean = false,
-    val lastSeen: Long = 0L
+    val lastSeen: Long = 0L,
+    val statusText: String = "",
+    val statusUpdatedAt: Long = 0L
 ) {
     val isVisibleOnline: Boolean
         get() = isOnline && !stealthMode
@@ -29,6 +31,26 @@ data class FriendRequest(
     val fromFoto: String,
     val fromPin: String,
     val createdAt: Long = 0L
+)
+
+data class TellmeGroup(
+    val groupId: String = "",
+    val name: String = "",
+    val creatorUid: String = "",
+    val creatorName: String = "",
+    val createdAt: Long = 0L,
+    val memberUids: List<String> = emptyList(),
+    val pendingInviteUids: List<String> = emptyList(),
+    val memberProfiles: List<TellmeUser> = emptyList()
+)
+
+data class GroupInvite(
+    val groupId: String = "",
+    val groupName: String = "",
+    val inviterUid: String = "",
+    val inviterName: String = "",
+    val createdAt: Long = 0L,
+    val memberCount: Int = 1
 )
 
 enum class VoipCallType {

@@ -115,6 +115,7 @@ fun PrivateChatScreen(
     isSending: Boolean,
     isInitialLoading: Boolean,
     isFriendTyping: Boolean = false,
+    isOnline: Boolean = true,
     chatBackground: ChatBackgroundStyle = ChatBackgroundStyle.DEFAULT,
     errorMessage: String?,
     onBackClick: () -> Unit,
@@ -296,21 +297,25 @@ fun PrivateChatScreen(
                                         modifier = Modifier.testTag("private_chat_typing_status")
                                     )
                                 } else {
-                                    val friendOnline = friend.isVisibleOnline
+                                    val friendOnline = isOnline && friend.isVisibleOnline
                                     Box(
                                         modifier = Modifier
                                             .size(8.dp)
                                             .clip(CircleShape)
                                             .background(
-                                                if (friendOnline) TellmeMintOnline else TellmeOfflineGray
+                                                when {
+                                                    !isOnline -> TellmeErrorRed
+                                                    friendOnline -> TellmeMintOnline
+                                                    else -> TellmeOfflineGray
+                                                }
                                             )
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = if (friendOnline) {
-                                            "${friend.nama.ifBlank { "Teman" }} • Online"
-                                        } else {
-                                            "${friend.nama.ifBlank { "Teman" }} • Offline"
+                                        text = when {
+                                            !isOnline -> "${stringResource(id = R.string.no_connection_label)} • Mode Baca"
+                                            friendOnline -> "${friend.nama.ifBlank { "Teman" }} • Online"
+                                            else -> "${friend.nama.ifBlank { "Teman" }} • Offline"
                                         },
                                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
                                         color = Color.White.copy(alpha = 0.9f),

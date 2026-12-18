@@ -40,10 +40,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.HowToReg
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -76,6 +79,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aistudio.tellme.kqmtxz.R
 import com.example.auth.GoogleAuthHelper
 import com.example.data.AppThemeMode
+import com.example.data.TellmeRepository
 import com.example.data.VoipCallType
 import com.example.ui.BannerKind
 import com.example.ui.ChatViewModel
@@ -84,6 +88,7 @@ import com.example.ui.components.ForwardMessageDialog
 import com.example.ui.components.FriendProfilePhotoDialog
 import com.example.ui.screens.AppLockGateScreen
 import com.example.ui.screens.CreateProfileScreen
+import com.example.ui.screens.GroupChatScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LoginScreen
 import com.example.ui.screens.MyProfileScreen
@@ -241,6 +246,7 @@ class MainActivity : ComponentActivity() {
                     uiState.showSettings -> "settings"
                     uiState.showMyProfile -> "my_profile"
                     uiState.activePrivateFriend != null -> "private_chat"
+                    uiState.activeGroup != null -> "group_chat"
                     else -> "home"
                 }
 
@@ -275,11 +281,23 @@ class MainActivity : ComponentActivity() {
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.Center
                                 ) {
+                                    val rawErr = TellmeFirebaseBootstrap.getLastError()
+                                    val displayErr = if (rawErr != null && TellmeRepository.isConnectionError(IllegalStateException(rawErr))) {
+                                        TellmeRepository.NO_CONNECTION_TEXT
+                                    } else {
+                                        rawErr ?: TellmeRepository.NO_CONNECTION_TEXT
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Rounded.WifiOff,
+                                        contentDescription = displayErr,
+                                        tint = TellmeThemeColors.textSecondary,
+                                        modifier = Modifier.size(44.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(12.dp))
                                     Text(
-                                        text = TellmeFirebaseBootstrap.getLastError()
-                                            ?: "Firebase belum terinisialisasi pada build ini.",
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = TellmeThemeColors.textSecondary,
+                                        text = displayErr,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = TellmeThemeColors.textPrimary,
                                         textAlign = TextAlign.Center
                                     )
                                     Spacer(modifier = Modifier.height(16.dp))
@@ -335,10 +353,25 @@ class MainActivity : ComponentActivity() {
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.Center
                                 ) {
+                                    val rawProfileErr = uiState.profileLoadError.orEmpty()
+                                    val displayProfileErr = if (rawProfileErr.isBlank() ||
+                                        TellmeRepository.isConnectionError(IllegalStateException(rawProfileErr))
+                                    ) {
+                                        TellmeRepository.NO_CONNECTION_TEXT
+                                    } else {
+                                        rawProfileErr
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Rounded.WifiOff,
+                                        contentDescription = displayProfileErr,
+                                        tint = TellmeThemeColors.textSecondary,
+                                        modifier = Modifier.size(44.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(12.dp))
                                     Text(
-                                        text = uiState.profileLoadError ?: "Gagal memuat profil",
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = TellmeThemeColors.textSecondary,
+                                        text = displayProfileErr,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = TellmeThemeColors.textPrimary,
                                         textAlign = TextAlign.Center
                                     )
                                     Spacer(modifier = Modifier.height(16.dp))
@@ -478,9 +511,11 @@ class MainActivity : ComponentActivity() {
                                         isUpdatingName = uiState.isUpdatingName,
                                         isUpdatingPhoto = uiState.isUpdatingPhoto,
                                         isUpdatingStealth = uiState.isUpdatingStealth,
+                                        isUpdatingStatus = uiState.isUpdatingStatus,
                                         actionMessage = uiState.profileActionMessage,
                                         onBackClick = viewModel::closeMyProfile,
                                         onUpdateName = viewModel::updateProfileName,
+                                        onUpdateStatus = viewModel::updateProfileStatus,
                                         onChangePhoto = viewModel::updateProfilePhoto,
                                         onToggleStealth = viewModel::toggleStealthMode,
                                         onLogoutClick = {
@@ -513,6 +548,7 @@ class MainActivity : ComponentActivity() {
                                         isSending = uiState.isSendingPrivate,
                                         isInitialLoading = uiState.isInitialPrivateLoading,
                                         isFriendTyping = uiState.isPrivateFriendTyping,
+                                        isOnline = uiState.isOnline,
                                         chatBackground = uiState.chatBackground,
                                         errorMessage = uiState.privateChatError,
                                         onBackClick = viewModel::closePrivateChat,
@@ -535,31 +571,57 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
 
+                            "group_chat" -> {
+                                val me = uiState.currentUser
+                                val group = uiState.activeGroup
+                                if (me != null && group != null) {
+                                    GroupChatScreen(
+                                        myUser = me,
+                                        group = group,
+                                        allFriends = uiState.friends,
+                                        messages = uiState.groupMessages,
+                                        hiddenMessageIds = uiState.hiddenMessageIds,
+                                        messageInput = uiState.groupMessageInput,
+                                        isSending = uiState.isSendingGroup,
+                                        isInitialLoading = uiState.isInitialGroupLoading,
+                                        isOnline = uiState.isOnline,
+                                        chatBackground = uiState.chatBackground,
+                                        errorMessage = uiState.groupChatError,
+                                        onBackClick = viewModel::closeGroupChat,
+                                        onMessageInputChanged = viewModel::onGroupMessageInputChanged,
+                                        onAppendEmoji = viewModel::appendEmojiToGroupInput,
+                                        onBackspaceEmoji = viewModel::backspaceGroupInput,
+                                        onSendClick = { viewModel.sendGroupMessage() },
+                                        onSendMediaAttachment = viewModel::sendGroupMediaAttachment,
+                                        onSendVoiceNote = viewModel::sendGroupVoiceNote,
+                                        onSaveAttachment = viewModel::saveAttachmentToDevice,
+                                        onForwardMessage = viewModel::openForwardPicker,
+                                        onDeleteForMe = viewModel::deleteMessageForMe,
+                                        onDeleteForEveryone = viewModel::deleteGroupMessageForEveryone,
+                                        onInviteFriendsToGroup = viewModel::inviteFriendsToGroup,
+                                        onLeaveGroup = viewModel::leaveGroup,
+                                        onDismissError = viewModel::clearGroupChatError
+                                    )
+                                }
+                            }
+
                             "home" -> HomeScreen(
                                 uiState = uiState,
                                 onSelectTab = viewModel::selectTab,
                                 onOpenMyProfile = viewModel::openMyProfile,
                                 onOpenSettings = viewModel::openSettings,
                                 onOpenPrivateChat = viewModel::openPrivateChat,
+                                onOpenGroupChat = viewModel::openGroupChat,
                                 onInspectFriendProfile = viewModel::inspectFriendProfile,
                                 onAddFriendInputChanged = viewModel::onAddFriendInputChanged,
                                 onAddFriendClick = viewModel::addFriend,
                                 onAcceptFriendRequest = viewModel::acceptFriendRequest,
                                 onDeclineFriendRequest = viewModel::declineFriendRequest,
                                 onBlockFriend = viewModel::blockUser,
-                                onBlockSenderByUsername = viewModel::blockUserByUsername,
                                 onUnblockUser = viewModel::unblockUser,
-                                onPublicMessageInputChanged = viewModel::onPublicMessageInputChanged,
-                                onAppendPublicEmoji = viewModel::appendEmojiToPublicInput,
-                                onBackspacePublicEmoji = viewModel::backspacePublicInput,
-                                onSendPublicClick = { viewModel.sendPublicMessage() },
-                                onSendPublicMediaAttachment = viewModel::sendPublicMediaAttachment,
-                                onSendPublicVoiceNote = viewModel::sendPublicVoiceNote,
-                                onSaveAttachment = viewModel::saveAttachmentToDevice,
-                                onForwardMessage = viewModel::openForwardPicker,
-                                onDeletePublicMessageForMe = viewModel::deleteMessageForMe,
-                                onDeletePublicMessageForEveryone = viewModel::deletePublicMessageForEveryone,
-                                onDismissPublicError = viewModel::clearPublicChatError,
+                                onCreateGroup = viewModel::createGroup,
+                                onAcceptGroupInvite = viewModel::acceptGroupInvite,
+                                onDeclineGroupInvite = viewModel::declineGroupInvite,
                                 onStartVoiceCallFromLog = viewModel::startVoiceCall,
                                 onStartVideoCallFromLog = viewModel::startVideoCall,
                                 onDeleteCallLog = viewModel::deleteCallLog
@@ -580,6 +642,8 @@ class MainActivity : ComponentActivity() {
                             if (topBanner != null) {
                                 val bannerIcon = when (topBanner.kind) {
                                     BannerKind.MESSAGE -> Icons.Rounded.NotificationsActive
+                                    BannerKind.GROUP_MESSAGE -> Icons.Rounded.Group
+                                    BannerKind.GROUP_INVITE -> Icons.Rounded.GroupAdd
                                     BannerKind.FRIEND_REQUEST -> Icons.Rounded.PersonAdd
                                     BannerKind.FRIEND_CONFIRMED -> Icons.Rounded.HowToReg
                                     BannerKind.VOICE_CALL -> Icons.Rounded.Call
@@ -603,13 +667,31 @@ class MainActivity : ComponentActivity() {
                                                     } else {
                                                         viewModel.closeMyProfile()
                                                         viewModel.closeSettings()
-                                                        viewModel.selectTab(MainTab.PUBLIC_CHAT)
+                                                        viewModel.selectTab(MainTab.CHATS)
                                                     }
+                                                }
+                                                BannerKind.GROUP_MESSAGE -> {
+                                                    val targetGroup = topBanner.targetGroup
+                                                    if (targetGroup != null) {
+                                                        viewModel.openGroupChat(targetGroup)
+                                                    } else {
+                                                        viewModel.closeMyProfile()
+                                                        viewModel.closeSettings()
+                                                        viewModel.selectTab(MainTab.GROUPS)
+                                                    }
+                                                }
+                                                BannerKind.GROUP_INVITE -> {
+                                                    viewModel.closeMyProfile()
+                                                    viewModel.closeSettings()
+                                                    viewModel.closePrivateChat()
+                                                    viewModel.closeGroupChat()
+                                                    viewModel.selectTab(MainTab.GROUPS)
                                                 }
                                                 BannerKind.FRIEND_REQUEST -> {
                                                     viewModel.closeMyProfile()
                                                     viewModel.closeSettings()
                                                     viewModel.closePrivateChat()
+                                                    viewModel.closeGroupChat()
                                                     viewModel.selectTab(MainTab.FRIENDS)
                                                 }
                                                 BannerKind.FRIEND_CONFIRMED -> {
@@ -620,6 +702,7 @@ class MainActivity : ComponentActivity() {
                                                         viewModel.closeMyProfile()
                                                         viewModel.closeSettings()
                                                         viewModel.closePrivateChat()
+                                                        viewModel.closeGroupChat()
                                                         viewModel.selectTab(MainTab.FRIENDS)
                                                     }
                                                 }
@@ -695,8 +778,9 @@ class MainActivity : ComponentActivity() {
                         if (uiState.pendingForwardPayload != null) {
                             ForwardMessageDialog(
                                 friends = uiState.friends,
+                                groups = uiState.groups,
                                 onDismiss = viewModel::dismissForwardPicker,
-                                onForwardToPublic = viewModel::forwardToPublic,
+                                onForwardToGroup = viewModel::forwardToGroup,
                                 onForwardToFriend = viewModel::forwardToFriend
                             )
                         }

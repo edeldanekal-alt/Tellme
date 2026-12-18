@@ -58,13 +58,13 @@ import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SentimentSatisfiedAlt
@@ -132,6 +132,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
+import coil.request.repeatCount
 import coil.size.Size as CoilSize
 import com.aistudio.tellme.kqmtxz.R
 import com.example.auth.findActivity
@@ -141,6 +142,7 @@ import com.example.data.ChatBackgroundStyle
 import com.example.data.ForwardPayload
 import com.example.data.MediaAttachmentHelper
 import com.example.data.MessageDeliveryState
+import com.example.data.TellmeGroup
 import com.example.data.TellmeUser
 import com.example.ui.theme.SenderNamePalette
 import com.example.ui.theme.TellmeDarkGreen
@@ -190,14 +192,19 @@ fun TellmeUserAvatar(
         MediaAttachmentHelper.toCoilImageModel(photoUrl)
     }
     val isGifPhoto = remember(photoUrl) {
-        photoUrl?.contains("image/gif", ignoreCase = true) == true
+        MediaAttachmentHelper.isGifPhoto(photoUrl)
     }
     val imageRequest = remember(model, context, isGifPhoto) {
         model?.let {
             ImageRequest.Builder(context)
                 .data(it)
+                .allowHardware(false)
                 .apply {
-                    if (!isGifPhoto) size(CoilSize(256, 256))
+                    if (isGifPhoto) {
+                        repeatCount(-1)
+                    } else {
+                        size(CoilSize(256, 256))
+                    }
                 }
                 .crossfade(false)
                 .build()
@@ -745,8 +752,9 @@ fun WhatsAppBubbleItem(
 @Composable
 fun ForwardMessageDialog(
     friends: List<TellmeUser>,
+    groups: List<TellmeGroup> = emptyList(),
     onDismiss: () -> Unit,
-    onForwardToPublic: () -> Unit,
+    onForwardToGroup: (TellmeGroup) -> Unit = {},
     onForwardToFriend: (TellmeUser) -> Unit
 ) {
     AlertDialog(
@@ -761,12 +769,12 @@ fun ForwardMessageDialog(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 340.dp),
+                    .heightIn(max = 360.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                item(key = "forward_public") {
+                items(items = groups, key = { "fwd_grp_${it.groupId}" }) { group ->
                     Surface(
-                        onClick = onForwardToPublic,
+                        onClick = { onForwardToGroup(group) },
                         shape = RoundedCornerShape(14.dp),
                         color = TellmeThemeColors.softMint,
                         modifier = Modifier
@@ -774,20 +782,36 @@ fun ForwardMessageDialog(
                             .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(14.dp))
                     ) {
                         Row(
-                            modifier = Modifier.padding(12.dp),
+                            modifier = Modifier.padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Public,
-                                contentDescription = null,
-                                tint = TellmeSendGreen
-                            )
+                            Surface(
+                                shape = CircleShape,
+                                color = TellmeSendGreen,
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Group,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
                             Spacer(modifier = Modifier.width(12.dp))
-                            Text(
-                                text = "Chat Umum Tellme",
-                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
-                                color = TellmeThemeColors.textPrimary
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = group.name,
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = TellmeThemeColors.textPrimary
+                                )
+                                Text(
+                                    text = "Grup • ${group.memberUids.size} anggota",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TellmeThemeColors.textSecondary
+                                )
+                            }
                         }
                     }
                 }
@@ -879,6 +903,19 @@ fun FriendProfilePhotoDialog(
     val model = remember(friend.foto) {
         MediaAttachmentHelper.toCoilImageModel(friend.foto)
     }
+    val isGifPhoto = remember(friend.foto) {
+        MediaAttachmentHelper.isGifPhoto(friend.foto)
+    }
+    val photoRequest = remember(model, context, isGifPhoto) {
+        model?.let {
+            ImageRequest.Builder(context)
+                .data(it)
+                .allowHardware(false)
+                .apply { if (isGifPhoto) repeatCount(-1) }
+                .crossfade(false)
+                .build()
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -950,10 +987,10 @@ fun FriendProfilePhotoDialog(
                             .clip(RoundedCornerShape(20.dp))
                             .clickable(enabled = model != null) { showEdgeToEdgePhoto = true }
                     ) {
-                        if (model != null) {
+                        if (photoRequest != null) {
                             Box(modifier = Modifier.fillMaxSize()) {
                                 SubcomposeAsyncImage(
-                                    model = model,
+                                    model = photoRequest,
                                     contentDescription = friend.username,
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier.fillMaxSize()
@@ -1025,7 +1062,44 @@ fun FriendProfilePhotoDialog(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // WhatsApp-style Status / Info
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = TellmeThemeColors.softMint,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(14.dp))
+                            .testTag("friend_modal_status_card")
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                            Text(
+                                text = stringResource(id = R.string.status_info_title),
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = TellmeTealGreen
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = friend.statusText.ifBlank { stringResource(id = R.string.status_info_default) },
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = TellmeThemeColors.textPrimary
+                            )
+                            if (friend.statusUpdatedAt > 0L && friend.statusText.isNotBlank()) {
+                                val fmt = remember(friend.statusUpdatedAt) {
+                                    java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.getDefault())
+                                        .format(java.util.Date(friend.statusUpdatedAt))
+                                }
+                                Text(
+                                    text = "Diperbarui $fmt",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TellmeThemeColors.textSecondary
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     // PIN number displayed below full photo
                     Surface(
@@ -1130,7 +1204,7 @@ fun FriendProfilePhotoDialog(
         }
     }
 
-    if (showEdgeToEdgePhoto && model != null) {
+    if (showEdgeToEdgePhoto && photoRequest != null) {
         Dialog(
             onDismissRequest = { showEdgeToEdgePhoto = false },
             properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -1143,7 +1217,7 @@ fun FriendProfilePhotoDialog(
                     .clickable { showEdgeToEdgePhoto = false }
             ) {
                 SubcomposeAsyncImage(
-                    model = model,
+                    model = photoRequest,
                     contentDescription = friend.username,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
@@ -1202,8 +1276,22 @@ fun OwnProfilePhotoPreviewDialog(
     onDismiss: () -> Unit,
     onChangePhotoClick: () -> Unit
 ) {
+    val context = LocalContext.current
     val model = remember(user.foto) {
         MediaAttachmentHelper.toCoilImageModel(user.foto)
+    }
+    val isGifPhoto = remember(user.foto) {
+        MediaAttachmentHelper.isGifPhoto(user.foto)
+    }
+    val photoRequest = remember(model, context, isGifPhoto) {
+        model?.let {
+            ImageRequest.Builder(context)
+                .data(it)
+                .allowHardware(false)
+                .apply { if (isGifPhoto) repeatCount(-1) }
+                .crossfade(false)
+                .build()
+        }
     }
 
     Dialog(
@@ -1252,9 +1340,9 @@ fun OwnProfilePhotoPreviewDialog(
                     .fillMaxSize()
                     .padding(vertical = 76.dp)
             ) {
-                if (model != null) {
+                if (photoRequest != null) {
                     SubcomposeAsyncImage(
-                        model = model,
+                        model = photoRequest,
                         contentDescription = user.username,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
@@ -1483,6 +1571,8 @@ fun ProfilePhotoEditorDialog(
                         SubcomposeAsyncImage(
                             model = ImageRequest.Builder(context)
                                 .data(uri)
+                                .allowHardware(false)
+                                .apply { if (isGif) repeatCount(-1) }
                                 .crossfade(false)
                                 .build(),
                             contentDescription = "Preview Foto Profil",

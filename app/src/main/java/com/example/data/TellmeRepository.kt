@@ -8,6 +8,7 @@ import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
 import com.google.firebase.messaging.FirebaseMessaging
+import com.google.android.gms.tasks.Tasks
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -21,24 +22,71 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 class TellmeRepository(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .writeTimeout(22, TimeUnit.SECONDS)
         .build()
 ) {
     companion object {
         const val BASE_URL =
             "https://tellme-a51e3-default-rtdb.asia-southeast1.firebasedatabase.app"
         const val CHAT_ENDPOINT = "$BASE_URL/chat-umum.json"
+        const val NO_CONNECTION_TEXT = "No connection"
+        private const val PROFILE_CACHE_TTL_MS = 20_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun isConnectionError(error: Throwable?): Boolean {
+            var cur: Throwable? = error
+            var depth = 0
+            while (cur != null && depth < 8) {
+                if (cur is UnknownHostException ||
+                    cur is ConnectException ||
+                    cur is SocketTimeoutException ||
+                    cur is SSLException
+                ) {
+                    return true
+                }
+                val msg = cur.message?.lowercase().orEmpty()
+                if (msg.contains("failed to connect") ||
+                    msg.contains("unable to resolve host") ||
+                    msg.contains("network is unreachable") ||
+                    msg.contains("software caused connection abort") ||
+                    msg.contains("connection reset") ||
+                    msg.contains("connection refused") ||
+                    msg.contains("timeout") ||
+                    msg.contains("no address associated") ||
+                    msg.contains("no connection") ||
+                    msg.contains("client is offline")
+                ) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
+        fun friendlyNetworkMessage(error: Throwable?, fallback: String): String {
+            return if (isConnectionError(error)) {
+                NO_CONNECTION_TEXT
+            } else {
+                error?.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
+            }
+        }
     }
 
     @Volatile
@@ -49,6 +97,16 @@ class TellmeRepository(
 
     @Volatile
     private var cachedTokenFetchedAt: Long = 0L
+
+    private val profileCache = ConcurrentHashMap<String, Pair<TellmeUser, Long>>()
+
+    fun invalidateProfileCache(uid: String? = null) {
+        if (uid.isNullOrBlank()) {
+            profileCache.clear()
+        } else {
+            profileCache.remove(uid)
+        }
+    }
 
     private fun encodeSegment(segment: String): String =
         URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
@@ -327,7 +385,9 @@ class TellmeRepository(
         nama: String,
         foto: String,
         pin: String,
-        createdAt: Long
+        createdAt: Long,
+        statusText: String = "",
+        statusUpdatedAt: Long = 0L
     ): String {
         val personalJson = JSONObject().apply {
             put("email", email)
@@ -335,12 +395,24 @@ class TellmeRepository(
             put("foto", foto)
             put("pin", pin)
             put("createdAt", createdAt)
+            put("statusText", statusText)
+            put("statusUpdatedAt", statusUpdatedAt)
         }.toString()
         return personalJson
     }
 
-    suspend fun fetchUserProfile(uid: String): Result<TellmeUser?> = withContext(Dispatchers.IO) {
+    suspend fun fetchUserProfile(
+        uid: String,
+        useCache: Boolean = false
+    ): Result<TellmeUser?> = withContext(Dispatchers.IO) {
         try {
+            if (uid.isBlank()) return@withContext Result.success(null)
+            if (useCache) {
+                val cached = profileCache[uid]
+                if (cached != null && System.currentTimeMillis() - cached.second < PROFILE_CACHE_TTL_MS) {
+                    return@withContext Result.success(cached.first)
+                }
+            }
             val body = getRawJson("$BASE_URL/users/${encodeSegment(uid)}.json").orEmpty()
             if (body.isEmpty() || body == "null") {
                 return@withContext Result.success(null)
@@ -367,8 +439,11 @@ class TellmeRepository(
                 createdAt = personalObj.optLong("createdAt", obj.optLong("createdAt", 0L)),
                 isOnline = obj.optBoolean("isOnline", false),
                 stealthMode = obj.optBoolean("stealthMode", false),
-                lastSeen = obj.optLong("lastSeen", 0L)
+                lastSeen = obj.optLong("lastSeen", 0L),
+                statusText = personalObj.optString("statusText", obj.optString("statusText", "")),
+                statusUpdatedAt = personalObj.optLong("statusUpdatedAt", obj.optLong("statusUpdatedAt", 0L))
             )
+            profileCache[uid] = user to System.currentTimeMillis()
             Result.success(user)
         } catch (e: Exception) {
             Result.failure(e)
@@ -435,7 +510,16 @@ class TellmeRepository(
 
             val pin = generateUniquePin().getOrThrow()
             val createdAt = System.currentTimeMillis()
-            val personalJson = buildEncryptedProfileBlob(email, nama, foto, pin, createdAt)
+            val defaultStatus = "Ada di Tellme 💬"
+            val personalJson = buildEncryptedProfileBlob(
+                email = email,
+                nama = nama,
+                foto = foto,
+                pin = pin,
+                createdAt = createdAt,
+                statusText = defaultStatus,
+                statusUpdatedAt = createdAt
+            )
             val encryptedBlob = TellmeCrypto.encryptText(personalJson, TellmeCrypto.userProfileScope(uid))
 
             val userJson = JSONObject().apply {
@@ -445,6 +529,8 @@ class TellmeRepository(
                 put("isOnline", true)
                 put("stealthMode", false)
                 put("lastSeen", createdAt)
+                put("statusText", defaultStatus)
+                put("statusUpdatedAt", createdAt)
             }
 
             putJson("$BASE_URL/users/${encodeSegment(uid)}.json", userJson.toString())
@@ -457,20 +543,22 @@ class TellmeRepository(
                 JSONObject.quote(uid)
             )
 
-            Result.success(
-                TellmeUser(
-                    uid = uid,
-                    username = cleanedUsername,
-                    email = email,
-                    nama = nama,
-                    foto = foto,
-                    pin = pin,
-                    createdAt = createdAt,
-                    isOnline = true,
-                    stealthMode = false,
-                    lastSeen = createdAt
-                )
+            val created = TellmeUser(
+                uid = uid,
+                username = cleanedUsername,
+                email = email,
+                nama = nama,
+                foto = foto,
+                pin = pin,
+                createdAt = createdAt,
+                isOnline = true,
+                stealthMode = false,
+                lastSeen = createdAt,
+                statusText = defaultStatus,
+                statusUpdatedAt = createdAt
             )
+            profileCache[uid] = created to System.currentTimeMillis()
+            Result.success(created)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -481,14 +569,16 @@ class TellmeRepository(
             try {
                 val cleanName = newNama.trim()
                 require(cleanName.isNotEmpty()) { "Nama tidak boleh kosong" }
-                val current = fetchUserProfile(uid).getOrThrow()
+                val current = fetchUserProfile(uid, useCache = false).getOrThrow()
                     ?: throw IllegalStateException("Profil tidak ditemukan")
                 val personalJson = buildEncryptedProfileBlob(
                     email = current.email,
                     nama = cleanName,
                     foto = current.foto,
                     pin = current.pin,
-                    createdAt = current.createdAt
+                    createdAt = current.createdAt,
+                    statusText = current.statusText,
+                    statusUpdatedAt = current.statusUpdatedAt
                 )
                 val patchBody = JSONObject().apply {
                     put(
@@ -501,6 +591,7 @@ class TellmeRepository(
                     put("pin", JSONObject.NULL)
                 }.toString()
                 patchJson("$BASE_URL/users/${encodeSegment(uid)}.json", patchBody)
+                invalidateProfileCache(uid)
                 Result.success(Unit)
             } catch (e: Exception) {
                 Result.failure(e)
@@ -510,14 +601,16 @@ class TellmeRepository(
     suspend fun updateProfilePhoto(uid: String, fotoDataOrUrl: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
-                val current = fetchUserProfile(uid).getOrThrow()
+                val current = fetchUserProfile(uid, useCache = false).getOrThrow()
                     ?: throw IllegalStateException("Profil tidak ditemukan")
                 val personalJson = buildEncryptedProfileBlob(
                     email = current.email,
                     nama = current.nama,
                     foto = fotoDataOrUrl,
                     pin = current.pin,
-                    createdAt = current.createdAt
+                    createdAt = current.createdAt,
+                    statusText = current.statusText,
+                    statusUpdatedAt = current.statusUpdatedAt
                 )
                 val patchBody = JSONObject().apply {
                     put(
@@ -530,7 +623,40 @@ class TellmeRepository(
                     put("pin", JSONObject.NULL)
                 }.toString()
                 patchJson("$BASE_URL/users/${encodeSegment(uid)}.json", patchBody)
+                invalidateProfileCache(uid)
                 Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun updateProfileStatus(uid: String, newStatus: String): Result<Long> =
+        withContext(Dispatchers.IO) {
+            try {
+                val cleanStatus = newStatus.trim().take(140)
+                val updatedAt = System.currentTimeMillis()
+                val current = fetchUserProfile(uid, useCache = false).getOrThrow()
+                    ?: throw IllegalStateException("Profil tidak ditemukan")
+                val personalJson = buildEncryptedProfileBlob(
+                    email = current.email,
+                    nama = current.nama,
+                    foto = current.foto,
+                    pin = current.pin,
+                    createdAt = current.createdAt,
+                    statusText = cleanStatus,
+                    statusUpdatedAt = updatedAt
+                )
+                val patchBody = JSONObject().apply {
+                    put(
+                        "encProfile",
+                        TellmeCrypto.encryptText(personalJson, TellmeCrypto.userProfileScope(uid))
+                    )
+                    put("statusText", cleanStatus)
+                    put("statusUpdatedAt", updatedAt)
+                }.toString()
+                patchJson("$BASE_URL/users/${encodeSegment(uid)}.json", patchBody)
+                invalidateProfileCache(uid)
+                Result.success(updatedAt)
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -548,6 +674,7 @@ class TellmeRepository(
                 put("lastSeen", System.currentTimeMillis())
             }.toString()
             patchJson("$BASE_URL/users/${encodeSegment(uid)}.json", patchBody)
+            invalidateProfileCache(uid)
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
@@ -911,9 +1038,24 @@ class TellmeRepository(
             }
         }
 
-    suspend fun fetchFriends(myUid: String): Result<List<TellmeUser>> = withContext(Dispatchers.IO) {
+    suspend fun fetchFriends(
+        myUid: String,
+        useProfileCache: Boolean = true
+    ): Result<List<TellmeUser>> = withContext(Dispatchers.IO) {
         try {
-            val blockedBody = getRawJson("$BASE_URL/users/${encodeSegment(myUid)}/blocked.json")
+            resolveAuthToken(forceRefresh = false)
+            val (blockedBody, friendsBody) = coroutineScope {
+                val blockedDeferred = async {
+                    runCatching {
+                        getRawJson("$BASE_URL/users/${encodeSegment(myUid)}/blocked.json")
+                    }.getOrNull()
+                }
+                val friendsDeferred = async {
+                    getRawJson("$BASE_URL/users/${encodeSegment(myUid)}/friends.json")
+                }
+                blockedDeferred.await() to friendsDeferred.await()
+            }
+
             val blockedSet = if (!blockedBody.isNullOrBlank() && blockedBody != "null") {
                 val bObj = JSONObject(blockedBody)
                 buildSet {
@@ -927,11 +1069,10 @@ class TellmeRepository(
                 emptySet()
             }
 
-            val body = getRawJson("$BASE_URL/users/${encodeSegment(myUid)}/friends.json")
-            if (body == null || body == "null") {
+            if (friendsBody == null || friendsBody == "null") {
                 return@withContext Result.success(emptyList())
             }
-            val friendsObj = JSONObject(body)
+            val friendsObj = JSONObject(friendsBody)
             val friendUids = buildList {
                 val iter = friendsObj.keys()
                 while (iter.hasNext()) {
@@ -943,7 +1084,7 @@ class TellmeRepository(
             }
             val profiles = coroutineScope {
                 friendUids.map { friendUid ->
-                    async { fetchUserProfile(friendUid).getOrNull() }
+                    async { fetchUserProfile(friendUid, useCache = useProfileCache).getOrNull() }
                 }.awaitAll()
             }.filterNotNull().sortedBy { it.username.lowercase() }
 
@@ -1257,20 +1398,21 @@ class TellmeRepository(
                     trySend(null)
                     return
                 }
-                launch(Dispatchers.IO) {
-                    val session = fetchCallSession(callId).getOrNull()
-                    if (session != null &&
-                        session.status == VoipCallStatus.RINGING &&
-                        System.currentTimeMillis() - session.createdAt <= 90_000L
-                    ) {
-                        trySend(session)
-                    } else if (session == null ||
-                        session.status == VoipCallStatus.ENDED ||
-                        session.status == VoipCallStatus.DECLINED
-                    ) {
-                        trySend(null)
+                db.getReference("voip_calls").child(callId).get()
+                    .addOnSuccessListener { callSnap ->
+                        val session = parseCallSnapshot(callSnap)
+                        if (session != null &&
+                            session.status == VoipCallStatus.RINGING &&
+                            System.currentTimeMillis() - session.createdAt <= 90_000L
+                        ) {
+                            trySend(session)
+                        } else if (session == null ||
+                            session.status == VoipCallStatus.ENDED ||
+                            session.status == VoipCallStatus.DECLINED
+                        ) {
+                            trySend(null)
+                        }
                     }
-                }
             }
 
             override fun onCancelled(error: DatabaseError) = Unit
@@ -1441,8 +1583,15 @@ class TellmeRepository(
     }
 
     // =====================================================================
-    // VOIP SIGNALING & ENCRYPTED AUDIO FRAME RELAY
+    // VOIP SIGNALING & ENCRYPTED AUDIO/VIDEO FRAME RELAY (100% FIREBASE SDK)
     // =====================================================================
+
+    private suspend fun isUserBlockedSdk(db: FirebaseDatabase, ownerUid: String, otherUid: String): Boolean {
+        val snap = runCatching {
+            db.getReference("users").child(ownerUid).child("blocked").child(otherUid).get().awaitResult()
+        }.getOrNull() ?: return false
+        return snap.getValue(Boolean::class.java) == true
+    }
 
     suspend fun initiateVoipCall(
         caller: TellmeUser,
@@ -1450,21 +1599,37 @@ class TellmeRepository(
         callType: VoipCallType = VoipCallType.AUDIO
     ): Result<VoipCallSession> = withContext(Dispatchers.IO) {
         try {
-            // Always fetch a fresh live ID token via getIdToken(true) before initiating VoIP call
-            requireLiveIdToken(forceRefresh = true)
+            val firebaseUser = runCatching { Firebase.auth.currentUser }.getOrNull()
+                ?: return@withContext Result.failure(
+                    IllegalStateException("Sesi login tidak aktif. Silakan login ulang.")
+                )
+            runCatching { firebaseUser.getIdToken(false).awaitResult() }
 
-            if (isBlockedEitherWay(caller.uid, callee.uid)) {
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap."))
+
+            if (isUserBlockedSdk(db, caller.uid, callee.uid) || isUserBlockedSdk(db, callee.uid, caller.uid)) {
                 return@withContext Result.failure(
                     IllegalStateException("Tidak dapat melakukan panggilan karena pengguna diblokir")
                 )
             }
+
             val roomId = PinGenerator.buildPrivateRoomId(caller.uid, callee.uid)
             val callId = "call_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
             val createdAt = System.currentTimeMillis()
 
-            // Refresh caller FCM token & read callee's latest FCM token if available
-            val callerFcm = runCatching { refreshAndSyncFcmToken(caller.uid) }.getOrNull().orEmpty()
-            val calleeFcm = runCatching { fetchUserFcmToken(callee.uid) }.getOrNull().orEmpty()
+            val callerFcm = runCatching {
+                FirebaseMessaging.getInstance().token.awaitResult()
+            }.getOrNull()?.takeIf { it.isNotBlank() }.orEmpty()
+            if (callerFcm.isNotBlank()) {
+                runCatching {
+                    db.getReference("users").child(caller.uid).child("fcmToken").setValue(callerFcm)
+                }
+            }
+            val calleeFcm = runCatching {
+                db.getReference("users").child(callee.uid).child("fcmToken").get().awaitResult()
+                    .getValue(String::class.java)
+            }.getOrNull().orEmpty()
 
             val session = VoipCallSession(
                 callId = callId,
@@ -1480,33 +1645,25 @@ class TellmeRepository(
                 createdAt = createdAt
             )
 
-            val payload = JSONObject().apply {
-                put("callId", session.callId)
-                put("roomId", session.roomId)
-                put("callerUid", session.callerUid)
-                put("callerName", session.callerName)
-                put("callerFoto", session.callerFoto)
-                put("calleeUid", session.calleeUid)
-                put("calleeName", session.calleeName)
-                put("calleeFoto", session.calleeFoto)
-                put("type", session.callType.name)
-                put("callType", session.callType.name)
-                put("status", session.status.name)
-                put("createdAt", session.createdAt)
-                if (callerFcm.isNotBlank()) put("callerFcmToken", callerFcm)
-                if (calleeFcm.isNotBlank()) put("calleeFcmToken", calleeFcm)
-            }.toString()
+            val payload = hashMapOf<String, Any>(
+                "callId" to session.callId,
+                "roomId" to session.roomId,
+                "callerUid" to session.callerUid,
+                "callerName" to session.callerName,
+                "callerFoto" to session.callerFoto,
+                "calleeUid" to session.calleeUid,
+                "calleeName" to session.calleeName,
+                "calleeFoto" to session.calleeFoto,
+                "type" to session.callType.name,
+                "callType" to session.callType.name,
+                "status" to session.status.name,
+                "createdAt" to session.createdAt
+            )
+            if (callerFcm.isNotBlank()) payload["callerFcmToken"] = callerFcm
+            if (calleeFcm.isNotBlank()) payload["calleeFcmToken"] = calleeFcm
 
-            putJson(
-                "$BASE_URL/voip_calls/${encodeSegment(callId)}.json",
-                payload,
-                forceFreshAuth = true
-            )
-            putJson(
-                "$BASE_URL/users/${encodeSegment(callee.uid)}/incoming_call.json",
-                JSONObject.quote(callId),
-                forceFreshAuth = true
-            )
+            db.getReference("voip_calls").child(callId).setValue(payload).awaitResult()
+            db.getReference("users").child(callee.uid).child("incoming_call").setValue(callId).awaitResult()
             Result.success(session)
         } catch (e: Exception) {
             Result.failure(e)
@@ -1516,13 +1673,13 @@ class TellmeRepository(
     suspend fun fetchIncomingCall(myUid: String): Result<VoipCallSession?> =
         withContext(Dispatchers.IO) {
             try {
-                requireLiveIdToken(forceRefresh = true)
-                val callId = parseStringValue(
-                    getRawJson(
-                        "$BASE_URL/users/${encodeSegment(myUid)}/incoming_call.json",
-                        forceFreshAuth = false
-                    )
-                ) ?: return@withContext Result.success(null)
+                if (runCatching { Firebase.auth.currentUser }.getOrNull() == null) {
+                    return@withContext Result.success(null)
+                }
+                val db = databaseOrNull() ?: return@withContext Result.success(null)
+                val incomingSnap = db.getReference("users").child(myUid).child("incoming_call").get().awaitResult()
+                val callId = incomingSnap.getValue(String::class.java)?.trim().orEmpty()
+                if (callId.isBlank()) return@withContext Result.success(null)
 
                 val session = fetchCallSession(callId).getOrNull()
                 if (session == null ||
@@ -1531,10 +1688,7 @@ class TellmeRepository(
                     (System.currentTimeMillis() - session.createdAt > 90_000L && session.status == VoipCallStatus.RINGING)
                 ) {
                     runCatching {
-                        deletePath(
-                            "$BASE_URL/users/${encodeSegment(myUid)}/incoming_call.json",
-                            forceFreshAuth = true
-                        )
+                        db.getReference("users").child(myUid).child("incoming_call").removeValue()
                     }
                     return@withContext Result.success(null)
                 }
@@ -1547,30 +1701,12 @@ class TellmeRepository(
     suspend fun fetchCallSession(callId: String): Result<VoipCallSession?> =
         withContext(Dispatchers.IO) {
             try {
-                val raw = getRawJson(
-                    "$BASE_URL/voip_calls/${encodeSegment(callId)}.json",
-                    forceFreshAuth = true
-                )
-                if (raw.isNullOrBlank() || raw == "null") {
+                if (callId.isBlank() || runCatching { Firebase.auth.currentUser }.getOrNull() == null) {
                     return@withContext Result.success(null)
                 }
-                val obj = JSONObject(raw)
-                val typeRaw = obj.optString("callType").ifBlank { obj.optString("type", "AUDIO") }
-                Result.success(
-                    VoipCallSession(
-                        callId = obj.optString("callId", callId),
-                        roomId = obj.optString("roomId", ""),
-                        callerUid = obj.optString("callerUid", ""),
-                        callerName = obj.optString("callerName", "Teman"),
-                        callerFoto = obj.optString("callerFoto", ""),
-                        calleeUid = obj.optString("calleeUid", ""),
-                        calleeName = obj.optString("calleeName", "Teman"),
-                        calleeFoto = obj.optString("calleeFoto", ""),
-                        callType = VoipCallType.fromWire(typeRaw),
-                        status = VoipCallStatus.fromWire(obj.optString("status", "")),
-                        createdAt = obj.optLong("createdAt", 0L)
-                    )
-                )
+                val db = databaseOrNull() ?: return@withContext Result.success(null)
+                val snapshot = db.getReference("voip_calls").child(callId).get().awaitResult()
+                Result.success(parseCallSnapshot(snapshot))
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -1581,31 +1717,26 @@ class TellmeRepository(
         newStatus: VoipCallStatus
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            requireLiveIdToken(forceRefresh = true)
-            val patch = JSONObject().apply { put("status", newStatus.name) }.toString()
-            patchJson(
-                "$BASE_URL/voip_calls/${encodeSegment(session.callId)}.json",
-                patch,
-                forceFreshAuth = true
-            )
+            if (runCatching { Firebase.auth.currentUser }.getOrNull() == null) {
+                return@withContext Result.failure(IllegalStateException("Sesi login tidak aktif"))
+            }
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+
+            db.getReference("voip_calls")
+                .child(session.callId)
+                .updateChildren(mapOf("status" to newStatus.name))
+                .awaitResult()
+
             if (newStatus == VoipCallStatus.ENDED || newStatus == VoipCallStatus.DECLINED) {
                 runCatching {
-                    deletePath(
-                        "$BASE_URL/users/${encodeSegment(session.calleeUid)}/incoming_call.json",
-                        forceFreshAuth = true
-                    )
+                    db.getReference("users").child(session.calleeUid).child("incoming_call").removeValue()
                 }
                 runCatching {
-                    deletePath(
-                        "$BASE_URL/voip_audio/${encodeSegment(session.callId)}.json",
-                        forceFreshAuth = true
-                    )
+                    db.getReference("voip_audio").child(session.callId).removeValue()
                 }
                 runCatching {
-                    deletePath(
-                        "$BASE_URL/voip_video/${encodeSegment(session.callId)}.json",
-                        forceFreshAuth = true
-                    )
+                    db.getReference("voip_video").child(session.callId).removeValue()
                 }
             }
             Result.success(Unit)
@@ -1616,107 +1747,59 @@ class TellmeRepository(
 
     fun pushVoipAudioFrame(callId: String, senderUid: String, seq: Long, encryptedPayload: String) {
         runCatching {
-            val json = JSONObject().apply {
-                put("seq", seq)
-                put("data", encryptedPayload)
-            }.toString()
-            val rawUrl = "$BASE_URL/voip_audio/${encodeSegment(callId)}/${encodeSegment(senderUid)}.json"
-            val token = blockingAuthToken(false) ?: blockingAuthToken(true) ?: return
-            val req = Request.Builder()
-                .url(appendAuthParam(rawUrl, token))
-                .put(json.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (resp.code == 401 || resp.code == 403) {
-                    invalidateCachedToken()
-                    val refreshed = blockingAuthToken(true) ?: return
-                    val retryReq = Request.Builder()
-                        .url(appendAuthParam(rawUrl, refreshed))
-                        .put(json.toRequestBody(JSON_MEDIA_TYPE))
-                        .build()
-                    client.newCall(retryReq).execute().close()
-                }
-            }
+            if (Firebase.auth.currentUser == null) return
+            val db = databaseOrNull() ?: return
+            db.getReference("voip_audio")
+                .child(callId)
+                .child(senderUid)
+                .setValue(mapOf("seq" to seq, "data" to encryptedPayload))
         }
     }
 
     fun fetchVoipAudioFrame(callId: String, peerUid: String): Pair<Long, String>? {
         return runCatching {
-            val rawUrl = "$BASE_URL/voip_audio/${encodeSegment(callId)}/${encodeSegment(peerUid)}.json"
-            val token = blockingAuthToken(false) ?: blockingAuthToken(true) ?: return null
-            val request = Request.Builder().url(appendAuthParam(rawUrl, token)).get().build()
-            client.newCall(request).execute().use { resp ->
-                val body = if (resp.code == 401 || resp.code == 403) {
-                    invalidateCachedToken()
-                    val refreshed = blockingAuthToken(true) ?: return null
-                    val retryReq = Request.Builder().url(appendAuthParam(rawUrl, refreshed)).get().build()
-                    client.newCall(retryReq).execute().use { r2 ->
-                        if (!r2.isSuccessful) return null
-                        r2.body?.string()?.trim().orEmpty()
-                    }
-                } else {
-                    if (!resp.isSuccessful) return null
-                    resp.body?.string()?.trim().orEmpty()
-                }
-                if (body.isEmpty() || body == "null") return null
-                val obj = JSONObject(body)
-                val seq = obj.optLong("seq", 0L)
-                val data = obj.optString("data", "")
-                if (seq > 0L && data.isNotBlank()) seq to data else null
-            }
+            if (Firebase.auth.currentUser == null) return null
+            val db = databaseOrNull() ?: return null
+            val snap = Tasks.await(
+                db.getReference("voip_audio").child(callId).child(peerUid).get(),
+                3,
+                TimeUnit.SECONDS
+            )
+            if (!snap.exists()) return null
+            val seq = snap.child("seq").getValue(Long::class.java)
+                ?: snap.child("seq").getValue(Double::class.java)?.toLong()
+                ?: 0L
+            val data = snap.child("data").getValue(String::class.java).orEmpty()
+            if (seq > 0L && data.isNotBlank()) seq to data else null
         }.getOrNull()
     }
 
     fun pushVoipVideoFrame(callId: String, senderUid: String, seq: Long, encryptedPayload: String) {
         runCatching {
-            val json = JSONObject().apply {
-                put("seq", seq)
-                put("data", encryptedPayload)
-            }.toString()
-            val rawUrl = "$BASE_URL/voip_video/${encodeSegment(callId)}/${encodeSegment(senderUid)}.json"
-            val token = blockingAuthToken(false) ?: blockingAuthToken(true) ?: return
-            val req = Request.Builder()
-                .url(appendAuthParam(rawUrl, token))
-                .put(json.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (resp.code == 401 || resp.code == 403) {
-                    invalidateCachedToken()
-                    val refreshed = blockingAuthToken(true) ?: return
-                    val retryReq = Request.Builder()
-                        .url(appendAuthParam(rawUrl, refreshed))
-                        .put(json.toRequestBody(JSON_MEDIA_TYPE))
-                        .build()
-                    client.newCall(retryReq).execute().close()
-                }
-            }
+            if (Firebase.auth.currentUser == null) return
+            val db = databaseOrNull() ?: return
+            db.getReference("voip_video")
+                .child(callId)
+                .child(senderUid)
+                .setValue(mapOf("seq" to seq, "data" to encryptedPayload))
         }
     }
 
     fun fetchVoipVideoFrame(callId: String, peerUid: String): Pair<Long, String>? {
         return runCatching {
-            val rawUrl = "$BASE_URL/voip_video/${encodeSegment(callId)}/${encodeSegment(peerUid)}.json"
-            val token = blockingAuthToken(false) ?: blockingAuthToken(true) ?: return null
-            val request = Request.Builder().url(appendAuthParam(rawUrl, token)).get().build()
-            client.newCall(request).execute().use { resp ->
-                val body = if (resp.code == 401 || resp.code == 403) {
-                    invalidateCachedToken()
-                    val refreshed = blockingAuthToken(true) ?: return null
-                    val retryReq = Request.Builder().url(appendAuthParam(rawUrl, refreshed)).get().build()
-                    client.newCall(retryReq).execute().use { r2 ->
-                        if (!r2.isSuccessful) return null
-                        r2.body?.string()?.trim().orEmpty()
-                    }
-                } else {
-                    if (!resp.isSuccessful) return null
-                    resp.body?.string()?.trim().orEmpty()
-                }
-                if (body.isEmpty() || body == "null") return null
-                val obj = JSONObject(body)
-                val seq = obj.optLong("seq", 0L)
-                val data = obj.optString("data", "")
-                if (seq > 0L && data.isNotBlank()) seq to data else null
-            }
+            if (Firebase.auth.currentUser == null) return null
+            val db = databaseOrNull() ?: return null
+            val snap = Tasks.await(
+                db.getReference("voip_video").child(callId).child(peerUid).get(),
+                3,
+                TimeUnit.SECONDS
+            )
+            if (!snap.exists()) return null
+            val seq = snap.child("seq").getValue(Long::class.java)
+                ?: snap.child("seq").getValue(Double::class.java)?.toLong()
+                ?: 0L
+            val data = snap.child("data").getValue(String::class.java).orEmpty()
+            if (seq > 0L && data.isNotBlank()) seq to data else null
         }.getOrNull()
     }
 
@@ -2198,8 +2281,440 @@ class TellmeRepository(
             }
 
             Result.success(
-                "Restore berhasil ($restoredPublic pesan umum & $restoredPrivateRooms ruang chat pribadi)"
+                "Restore berhasil ($restoredPublic data & $restoredPrivateRooms ruang chat pribadi)"
             )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // =====================================================================
+    // GROUPS (INVITE FROM FRIENDLIST, ACCEPTANCE GATE, ENCRYPTED GROUP CHAT)
+    // =====================================================================
+
+    fun observeUserGroupsSignal(myUid: String): Flow<Long> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || myUid.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference("users/$myUid/groups")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                trySend(System.currentTimeMillis())
+            }
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
+
+    fun observeGroupInvitesSignal(myUid: String): Flow<Long> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || myUid.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference("users/$myUid/group_invites")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                trySend(System.currentTimeMillis())
+            }
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
+
+    fun observeGroupChatSignal(groupId: String): Flow<Long> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || groupId.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val query = db.getReference("group_chat/$groupId").limitToLast(1)
+        val listener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                trySend(System.currentTimeMillis())
+            }
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
+                trySend(System.currentTimeMillis())
+            }
+            override fun onChildRemoved(snapshot: DataSnapshot) = Unit
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        query.addChildEventListener(listener)
+        awaitClose { runCatching { query.removeEventListener(listener) } }
+    }
+
+    suspend fun createGroup(
+        creator: TellmeUser,
+        groupName: String,
+        invitedFriendUids: List<String>
+    ): Result<TellmeGroup> = withContext(Dispatchers.IO) {
+        try {
+            val cleanName = groupName.trim()
+            require(cleanName.isNotEmpty()) { "Nama grup wajib diisi" }
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+
+            val groupId = "grp_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+            val createdAt = System.currentTimeMillis()
+            val creatorName = creator.username.ifBlank { creator.nama }
+
+            val infoMap = hashMapOf<String, Any>(
+                "groupId" to groupId,
+                "name" to cleanName,
+                "creatorUid" to creator.uid,
+                "creatorName" to creatorName,
+                "createdAt" to createdAt
+            )
+            db.getReference("groups/$groupId/info").setValue(infoMap).awaitResult()
+            db.getReference("groups/$groupId/members/${creator.uid}").setValue(true).awaitResult()
+            db.getReference("users/${creator.uid}/groups/$groupId").setValue(true).awaitResult()
+
+            val distinctInvites = invitedFriendUids.distinct().filter { it.isNotBlank() && it != creator.uid }
+            distinctInvites.forEach { targetUid ->
+                val invitePlain = JSONObject().apply {
+                    put("groupId", groupId)
+                    put("groupName", cleanName)
+                    put("inviterUid", creator.uid)
+                    put("inviterName", creatorName)
+                    put("createdAt", createdAt)
+                    put("memberCount", 1)
+                }.toString()
+                val enc = TellmeCrypto.encryptText(invitePlain, TellmeCrypto.userProfileScope(targetUid))
+                db.getReference("groups/$groupId/pending_invites/$targetUid").setValue(true).awaitResult()
+                db.getReference("users/$targetUid/group_invites/$groupId")
+                    .setValue(mapOf("enc" to enc))
+                    .awaitResult()
+            }
+
+            Result.success(
+                TellmeGroup(
+                    groupId = groupId,
+                    name = cleanName,
+                    creatorUid = creator.uid,
+                    creatorName = creatorName,
+                    createdAt = createdAt,
+                    memberUids = listOf(creator.uid),
+                    pendingInviteUids = distinctInvites,
+                    memberProfiles = listOf(creator)
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun inviteFriendsToGroup(
+        inviter: TellmeUser,
+        group: TellmeGroup,
+        friendUids: List<String>
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        try {
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val inviterName = inviter.username.ifBlank { inviter.nama }
+            val candidates = friendUids.distinct().filter {
+                it.isNotBlank() && it !in group.memberUids && it !in group.pendingInviteUids
+            }
+            val now = System.currentTimeMillis()
+            candidates.forEach { targetUid ->
+                val invitePlain = JSONObject().apply {
+                    put("groupId", group.groupId)
+                    put("groupName", group.name)
+                    put("inviterUid", inviter.uid)
+                    put("inviterName", inviterName)
+                    put("createdAt", now)
+                    put("memberCount", group.memberUids.size.coerceAtLeast(1))
+                }.toString()
+                val enc = TellmeCrypto.encryptText(invitePlain, TellmeCrypto.userProfileScope(targetUid))
+                db.getReference("groups/${group.groupId}/pending_invites/$targetUid").setValue(true).awaitResult()
+                db.getReference("users/$targetUid/group_invites/${group.groupId}")
+                    .setValue(mapOf("enc" to enc))
+                    .awaitResult()
+            }
+            Result.success(candidates.size)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchIncomingGroupInvites(myUid: String): Result<List<GroupInvite>> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (myUid.isBlank()) return@withContext Result.success(emptyList())
+                val db = databaseOrNull() ?: return@withContext Result.success(emptyList())
+                val snap = db.getReference("users/$myUid/group_invites").get().awaitResult()
+                if (!snap.exists()) return@withContext Result.success(emptyList())
+                val invites = snap.children.mapNotNull { child ->
+                    val groupId = child.key.orEmpty()
+                    if (groupId.isBlank()) return@mapNotNull null
+                    val enc = child.child("enc").getValue(String::class.java).orEmpty()
+                    val obj = if (TellmeCrypto.isEncrypted(enc)) {
+                        val plain = TellmeCrypto.decryptText(enc, TellmeCrypto.userProfileScope(myUid))
+                        runCatching { JSONObject(plain) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    if (obj != null) {
+                        GroupInvite(
+                            groupId = obj.optString("groupId", groupId),
+                            groupName = obj.optString("groupName", "Grup Tellme"),
+                            inviterUid = obj.optString("inviterUid", ""),
+                            inviterName = obj.optString("inviterName", "Teman"),
+                            createdAt = obj.optLong("createdAt", 0L),
+                            memberCount = obj.optInt("memberCount", 1)
+                        )
+                    } else {
+                        null
+                    }
+                }.sortedByDescending { it.createdAt }
+                Result.success(invites)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun acceptGroupInvite(myUid: String, groupId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                val db = databaseOrNull()
+                    ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+                db.getReference("groups/$groupId/members/$myUid").setValue(true).awaitResult()
+                db.getReference("users/$myUid/groups/$groupId").setValue(true).awaitResult()
+                runCatching {
+                    db.getReference("groups/$groupId/pending_invites/$myUid").removeValue().awaitResult()
+                }
+                runCatching {
+                    db.getReference("users/$myUid/group_invites/$groupId").removeValue().awaitResult()
+                }
+                Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun declineGroupInvite(myUid: String, groupId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                val db = databaseOrNull() ?: return@withContext Result.success(Unit)
+                runCatching {
+                    db.getReference("groups/$groupId/pending_invites/$myUid").removeValue().awaitResult()
+                }
+                runCatching {
+                    db.getReference("users/$myUid/group_invites/$groupId").removeValue().awaitResult()
+                }
+                Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun fetchUserGroups(myUid: String): Result<List<TellmeGroup>> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (myUid.isBlank()) return@withContext Result.success(emptyList())
+                val db = databaseOrNull() ?: return@withContext Result.success(emptyList())
+                val userGroupsSnap = db.getReference("users/$myUid/groups").get().awaitResult()
+                if (!userGroupsSnap.exists()) return@withContext Result.success(emptyList())
+
+                val groupIds = userGroupsSnap.children.mapNotNull { child ->
+                    val gid = child.key.orEmpty()
+                    val isMember = child.getValue(Boolean::class.java) == true
+                    if (gid.isNotBlank() && isMember) gid else null
+                }
+                if (groupIds.isEmpty()) return@withContext Result.success(emptyList())
+
+                val groups = coroutineScope {
+                    groupIds.map { gid ->
+                        async {
+                            runCatching {
+                                val gSnap = db.getReference("groups/$gid").get().awaitResult()
+                                val membersNode = gSnap.child("members")
+                                // Strict check: user can only load group if officially in members map
+                                val officiallyMember = membersNode.child(myUid).getValue(Boolean::class.java) == true
+                                if (!officiallyMember) return@runCatching null
+
+                                val info = gSnap.child("info")
+                                val name = info.child("name").getValue(String::class.java).orEmpty()
+                                if (name.isBlank()) return@runCatching null
+
+                                val memberUids = membersNode.children.mapNotNull { m ->
+                                    val uid = m.key.orEmpty()
+                                    if (uid.isNotBlank() && m.getValue(Boolean::class.java) == true) uid else null
+                                }
+                                val pendingUids = gSnap.child("pending_invites").children.mapNotNull { p ->
+                                    val uid = p.key.orEmpty()
+                                    if (uid.isNotBlank() && p.getValue(Boolean::class.java) == true) uid else null
+                                }
+                                val memberProfiles = memberUids.map { uid ->
+                                    async { fetchUserProfile(uid, useCache = true).getOrNull() }
+                                }.awaitAll().filterNotNull()
+
+                                TellmeGroup(
+                                    groupId = gid,
+                                    name = name,
+                                    creatorUid = info.child("creatorUid").getValue(String::class.java).orEmpty(),
+                                    creatorName = info.child("creatorName").getValue(String::class.java).orEmpty(),
+                                    createdAt = info.child("createdAt").getValue(Long::class.java)
+                                        ?: info.child("createdAt").getValue(Double::class.java)?.toLong()
+                                        ?: 0L,
+                                    memberUids = memberUids,
+                                    pendingInviteUids = pendingUids,
+                                    memberProfiles = memberProfiles
+                                )
+                            }.getOrNull()
+                        }
+                    }.awaitAll()
+                }.filterNotNull().sortedByDescending { it.createdAt }
+
+                Result.success(groups)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun leaveGroup(myUid: String, groupId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                val db = databaseOrNull()
+                    ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+                db.getReference("groups/$groupId/members/$myUid").removeValue().awaitResult()
+                db.getReference("users/$myUid/groups/$groupId").removeValue().awaitResult()
+                Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun fetchGroupMessages(
+        myUid: String,
+        groupId: String
+    ): Result<List<PrivateMessage>> = withContext(Dispatchers.IO) {
+        try {
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val memberSnap = db.getReference("groups/$groupId/members/$myUid").get().awaitResult()
+            if (memberSnap.getValue(Boolean::class.java) != true) {
+                return@withContext Result.failure(
+                    IllegalStateException("Anda belum bergabung atau belum menerima undangan grup ini")
+                )
+            }
+
+            val deletedSnap = runCatching {
+                db.getReference("group_chat_meta/$groupId/deletedForEveryone").get().awaitResult()
+            }.getOrNull()
+            val deletedIds = buildSet {
+                deletedSnap?.children?.forEach { c ->
+                    if (c.getValue(Boolean::class.java) == true) {
+                        c.key?.let(::add)
+                    }
+                }
+            }
+
+            val msgsSnap = db.getReference("group_chat/$groupId").get().awaitResult()
+            if (!msgsSnap.exists()) return@withContext Result.success(emptyList())
+
+            val scope = TellmeCrypto.groupScope(groupId)
+            val parsed = msgsSnap.children.mapNotNull { child ->
+                val key = child.key.orEmpty()
+                if (key.isBlank() || key in deletedIds) return@mapNotNull null
+                val enc = child.child("enc").getValue(String::class.java).orEmpty()
+                if (!TellmeCrypto.isEncrypted(enc)) return@mapNotNull null
+                val plain = TellmeCrypto.decryptText(enc, scope)
+                val obj = runCatching { JSONObject(plain) }.getOrNull() ?: return@mapNotNull null
+                val attachment = extractAttachment(obj)
+                val text = obj.optString("text").ifBlank { obj.optString("pesan") }
+                if (text.isBlank() && attachment == null) return@mapNotNull null
+                val ts = obj.optLong("timestamp", 0L).takeIf { it > 0L }
+                    ?: (FirebasePushIdDecoder.decodeTimestamp(key) ?: 0L)
+                val timeLabel = if (ts > 0L) FirebasePushIdDecoder.formatHourMinute(ts) else "--:--"
+                PrivateMessage(
+                    id = key,
+                    senderUid = obj.optString("senderUid", ""),
+                    senderName = obj.optString("senderName", "Anggota").ifBlank { "Anggota" },
+                    text = text,
+                    timestampMillis = ts,
+                    formattedTime = timeLabel,
+                    deliveryState = MessageDeliveryState.DELIVERED_DOUBLE_GRAY,
+                    attachment = attachment
+                )
+            }.sortedBy { it.id }
+
+            Result.success(parsed)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendGroupMessage(
+        groupId: String,
+        sender: TellmeUser,
+        text: String,
+        attachment: ChatAttachment? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val memberSnap = db.getReference("groups/$groupId/members/${sender.uid}").get().awaitResult()
+            if (memberSnap.getValue(Boolean::class.java) != true) {
+                return@withContext Result.failure(
+                    IllegalStateException("Anda tidak memiliki akses ke grup ini")
+                )
+            }
+            val now = System.currentTimeMillis()
+            val cleanText = text.trim()
+            val senderName = sender.username.ifBlank { sender.nama }
+            val innerPayload = JSONObject().apply {
+                put("senderUid", sender.uid)
+                put("senderName", senderName)
+                put(
+                    "text",
+                    cleanText.ifBlank { attachment?.let { defaultAttachmentSummary(it) }.orEmpty() }
+                )
+                put("timestamp", now)
+                if (attachment != null && attachment.type != AttachmentType.NONE) {
+                    put("attachmentType", attachment.type.name)
+                    put("attachmentName", attachment.fileName)
+                    put("attachmentMime", attachment.mimeType)
+                    put("attachmentData", attachment.dataBase64)
+                    put("attachmentSize", attachment.sizeBytes)
+                    put("durationSec", attachment.durationSec)
+                }
+            }.toString()
+
+            val enc = TellmeCrypto.encryptText(innerPayload, TellmeCrypto.groupScope(groupId))
+            val msgRef = db.getReference("group_chat/$groupId").push()
+            val key = msgRef.key.orEmpty()
+            msgRef.setValue(mapOf("enc" to enc, "v" to 2)).awaitResult()
+            Result.success(key)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteGroupMessageForEveryone(
+        myUid: String,
+        groupId: String,
+        messageId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            if (messageId.isBlank() || messageId.startsWith("pending_")) {
+                return@withContext Result.success(Unit)
+            }
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            runCatching {
+                db.getReference("group_chat/$groupId/$messageId").removeValue().awaitResult()
+            }
+            db.getReference("group_chat_meta/$groupId/deletedForEveryone/$messageId")
+                .setValue(true)
+                .awaitResult()
+            runCatching { hideMessageForUser(myUid, messageId) }
+            Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
         }

@@ -41,6 +41,25 @@ object MediaAttachmentHelper {
         return runCatching { Base64.decode(clean, Base64.DEFAULT) }.getOrNull()
     }
 
+    fun isGifPhoto(photoOrDataUri: String?): Boolean {
+        if (photoOrDataUri.isNullOrBlank()) return false
+        if (photoOrDataUri.contains("image/gif", ignoreCase = true)) return true
+        val cleanUrl = photoOrDataUri.substringBefore('?').substringBefore('#')
+        if (cleanUrl.endsWith(".gif", ignoreCase = true)) return true
+        if (photoOrDataUri.startsWith("data:image", ignoreCase = true)) {
+            val b64 = photoOrDataUri.substringAfter(',', "")
+            val prefixBytes = runCatching {
+                val sample = b64.take(16)
+                Base64.decode(sample, Base64.DEFAULT)
+            }.getOrNull()
+            if (prefixBytes != null && prefixBytes.size >= 6) {
+                val sig = String(prefixBytes, 0, 6, Charsets.US_ASCII)
+                if (sig == "GIF87a" || sig == "GIF89a") return true
+            }
+        }
+        return false
+    }
+
     private const val MAX_GIF_PROFILE_BYTES = 1_600_000L
 
     fun isGifUri(context: Context, uri: Uri): Boolean {

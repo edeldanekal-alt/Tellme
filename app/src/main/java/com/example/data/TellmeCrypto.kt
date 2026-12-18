@@ -65,6 +65,8 @@ object TellmeCrypto {
 
     fun privateRoomScope(roomId: String): String = "private_chat:$roomId"
 
+    fun groupScope(groupId: String): String = "group_chat:$groupId"
+
     fun publicChatScope(): String = "public_chat:chat-umum"
 
     fun userProfileScope(uid: String): String = "user_profile:$uid"

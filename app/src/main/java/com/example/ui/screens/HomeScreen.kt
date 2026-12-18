@@ -2,13 +2,8 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.net.Uri
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,10 +23,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -41,6 +35,7 @@ import androidx.compose.material.icons.automirrored.rounded.CallMade
 import androidx.compose.material.icons.automirrored.rounded.CallMissed
 import androidx.compose.material.icons.automirrored.rounded.CallReceived
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
@@ -49,15 +44,20 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -74,10 +74,8 @@ import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -86,10 +84,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -98,24 +96,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.aistudio.tellme.kqmtxz.R
-import com.example.data.AttachmentType
 import com.example.data.CallLogDirection
 import com.example.data.CallLogEntry
-import com.example.data.ChatAttachment
-import com.example.data.ForwardPayload
 import com.example.data.FriendRequest
+import com.example.data.GroupInvite
+import com.example.data.TellmeGroup
 import com.example.data.TellmeUser
 import com.example.data.VoipCallType
 import com.example.data.resolveEnglishGreeting
 import com.example.ui.MainTab
 import com.example.ui.TellmeUiState
-import com.example.ui.components.AttachmentPickerSheet
-import com.example.ui.components.EmojiPickerPanel
-import com.example.ui.components.TellmeRichInputBar
 import com.example.ui.components.TellmeUserAvatar
-import com.example.ui.components.VoiceNoteRecorderState
-import com.example.ui.components.WhatsAppBubbleItem
-import com.example.ui.components.WhatsAppWallpaperCanvas
 import com.example.ui.components.copyPinToClipboard
 import com.example.ui.components.sharePinIntent
 import com.example.ui.theme.TellmeDarkGreen
@@ -127,17 +118,6 @@ import com.example.ui.theme.TellmeSoftMintBg
 import com.example.ui.theme.TellmeTealGreen
 import com.example.ui.theme.TellmeThemeColors
 import kotlinx.coroutines.delay
-import java.io.File
-
-private val HOME_OFFICE_MIME_TYPES = arrayOf(
-    "application/msword",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/vnd.ms-excel",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.ms-powerpoint",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    "application/pdf"
-)
 
 @Composable
 fun HomeScreen(
@@ -146,25 +126,17 @@ fun HomeScreen(
     onOpenMyProfile: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenPrivateChat: (TellmeUser) -> Unit,
+    onOpenGroupChat: (TellmeGroup) -> Unit,
     onInspectFriendProfile: (TellmeUser) -> Unit,
     onAddFriendInputChanged: (String) -> Unit,
     onAddFriendClick: () -> Unit,
     onAcceptFriendRequest: (FriendRequest) -> Unit,
     onDeclineFriendRequest: (FriendRequest) -> Unit,
     onBlockFriend: (TellmeUser) -> Unit,
-    onBlockSenderByUsername: (String) -> Unit,
     onUnblockUser: (TellmeUser) -> Unit,
-    onPublicMessageInputChanged: (String) -> Unit,
-    onAppendPublicEmoji: (String) -> Unit,
-    onBackspacePublicEmoji: () -> Unit,
-    onSendPublicClick: () -> Unit,
-    onSendPublicMediaAttachment: (Uri, AttachmentType) -> Unit,
-    onSendPublicVoiceNote: (File, Int) -> Unit,
-    onSaveAttachment: (String, ChatAttachment) -> Unit,
-    onForwardMessage: (ForwardPayload) -> Unit,
-    onDeletePublicMessageForMe: (String) -> Unit,
-    onDeletePublicMessageForEveryone: (String) -> Unit,
-    onDismissPublicError: () -> Unit,
+    onCreateGroup: (String, List<String>) -> Unit,
+    onAcceptGroupInvite: (GroupInvite) -> Unit,
+    onDeclineGroupInvite: (GroupInvite) -> Unit,
     onStartVoiceCallFromLog: (TellmeUser) -> Unit = {},
     onStartVideoCallFromLog: (TellmeUser) -> Unit = {},
     onDeleteCallLog: (String) -> Unit = {},
@@ -246,7 +218,23 @@ fun HomeScreen(
                             )
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (currentUser.stealthMode) {
+                            if (!uiState.isOnline) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WifiOff,
+                                    contentDescription = stringResource(id = R.string.no_connection_label),
+                                    tint = Color(0xFFFCA5A5),
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "${stringResource(id = R.string.no_connection_label)} • Mode Baca",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
+                                    color = Color(0xFFFECACA),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("home_no_connection_label")
+                                )
+                            } else if (currentUser.stealthMode) {
                                 Icon(
                                     imageVector = Icons.Rounded.VisibilityOff,
                                     contentDescription = null,
@@ -266,19 +254,11 @@ fun HomeScreen(
                                     modifier = Modifier
                                         .size(8.dp)
                                         .clip(CircleShape)
-                                        .background(
-                                            if (uiState.isOnline) TellmeMintOnline else Color(0xFFFBBF24)
-                                        )
+                                        .background(TellmeMintOnline)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = stringResource(
-                                        id = if (uiState.isOnline) {
-                                            R.string.status_online
-                                        } else {
-                                            R.string.status_connecting
-                                        }
-                                    ),
+                                    text = stringResource(id = R.string.status_online),
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
                                     color = Color.White.copy(alpha = 0.92f)
                                 )
@@ -346,23 +326,29 @@ fun HomeScreen(
                                 )
                             }
                         )
+                        val inviteCount = uiState.incomingGroupInvites.size
+                        val groupsLabel = if (inviteCount > 0) {
+                            "${stringResource(id = R.string.tab_groups)} ($inviteCount)"
+                        } else {
+                            stringResource(id = R.string.tab_groups)
+                        }
                         Tab(
-                            selected = uiState.selectedTab == MainTab.PUBLIC_CHAT,
-                            onClick = { onSelectTab(MainTab.PUBLIC_CHAT) },
-                            modifier = Modifier.testTag("tab_public_chat"),
+                            selected = uiState.selectedTab == MainTab.GROUPS,
+                            onClick = { onSelectTab(MainTab.GROUPS) },
+                            modifier = Modifier.testTag("tab_groups"),
                             text = {
                                 Text(
-                                    text = stringResource(id = R.string.tab_public_chat),
+                                    text = groupsLabel,
                                     style = MaterialTheme.typography.titleMedium.copy(
                                         fontSize = 12.5.sp,
-                                        fontWeight = if (uiState.selectedTab == MainTab.PUBLIC_CHAT) {
+                                        fontWeight = if (uiState.selectedTab == MainTab.GROUPS) {
                                             FontWeight.Bold
                                         } else {
                                             FontWeight.Medium
                                         }
                                     ),
                                     color = Color.White.copy(
-                                        alpha = if (uiState.selectedTab == MainTab.PUBLIC_CHAT) 1f else 0.75f
+                                        alpha = if (uiState.selectedTab == MainTab.GROUPS) 1f else 0.75f
                                     ),
                                     maxLines = 1,
                                     softWrap = false,
@@ -450,10 +436,13 @@ fun HomeScreen(
         ) {
             when (uiState.selectedTab) {
                 MainTab.CHATS -> ChatsTabContent(
+                    currentUser = currentUser,
                     friends = uiState.friends,
+                    incomingGroupInvitesCount = uiState.incomingGroupInvites.size,
                     callLogs = uiState.callLogs,
                     isLoadingFriends = uiState.isLoadingFriends,
-                    onOpenPublicChat = { onSelectTab(MainTab.PUBLIC_CHAT) },
+                    onOpenMyProfile = onOpenMyProfile,
+                    onOpenGroupsTab = { onSelectTab(MainTab.GROUPS) },
                     onOpenFriendsTab = { onSelectTab(MainTab.FRIENDS) },
                     onFriendClick = onOpenPrivateChat,
                     onInspectFriendProfile = onInspectFriendProfile,
@@ -462,21 +451,15 @@ fun HomeScreen(
                     onDeleteCallLog = onDeleteCallLog
                 )
 
-                MainTab.PUBLIC_CHAT -> PublicChatTabContent(
-                    currentUsername = currentUser.username,
-                    uiState = uiState,
-                    onMessageInputChanged = onPublicMessageInputChanged,
-                    onAppendEmoji = onAppendPublicEmoji,
-                    onBackspaceEmoji = onBackspacePublicEmoji,
-                    onSendClick = onSendPublicClick,
-                    onSendMediaAttachment = onSendPublicMediaAttachment,
-                    onSendVoiceNote = onSendPublicVoiceNote,
-                    onSaveAttachment = onSaveAttachment,
-                    onForwardMessage = onForwardMessage,
-                    onDeleteForMe = onDeletePublicMessageForMe,
-                    onDeleteForEveryone = onDeletePublicMessageForEveryone,
-                    onBlockSenderByUsername = onBlockSenderByUsername,
-                    onDismissError = onDismissPublicError
+                MainTab.GROUPS -> GroupsTabContent(
+                    groups = uiState.groups,
+                    incomingInvites = uiState.incomingGroupInvites,
+                    friends = uiState.friends,
+                    isCreatingGroup = uiState.isCreatingGroup,
+                    onCreateGroup = onCreateGroup,
+                    onAcceptInvite = onAcceptGroupInvite,
+                    onDeclineInvite = onDeclineGroupInvite,
+                    onOpenGroupChat = onOpenGroupChat
                 )
 
                 MainTab.FRIENDS -> FriendsTabContent(
@@ -504,10 +487,13 @@ fun HomeScreen(
 
 @Composable
 private fun ChatsTabContent(
+    currentUser: TellmeUser,
     friends: List<TellmeUser>,
+    incomingGroupInvitesCount: Int,
     callLogs: List<CallLogEntry>,
     isLoadingFriends: Boolean,
-    onOpenPublicChat: () -> Unit,
+    onOpenMyProfile: () -> Unit,
+    onOpenGroupsTab: () -> Unit,
     onOpenFriendsTab: () -> Unit,
     onFriendClick: (TellmeUser) -> Unit,
     onInspectFriendProfile: (TellmeUser) -> Unit,
@@ -734,72 +720,143 @@ private fun ChatsTabContent(
             return@LazyColumn
         }
 
-        item(key = "pinned_public_chat") {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = TellmeThemeColors.glassCard,
-                shadowElevation = 2.dp,
+        // WhatsApp-style Status Teman horizontal strip
+        item(key = "status_strip") {
+            val statusFriends = remember(friends) {
+                friends.filter { it.statusText.isNotBlank() }
+            }
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                    .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(18.dp))
-                    .clip(RoundedCornerShape(18.dp))
-                    .clickable(onClick = onOpenPublicChat)
+                    .padding(top = 6.dp, bottom = 2.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Text(
+                    text = stringResource(id = R.string.status_info_title),
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.5.sp
+                    ),
+                    color = TellmeTealGreen,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                )
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.testTag("friends_status_strip")
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(50.dp)
-                            .clip(CircleShape)
-                            .background(TellmeThemeColors.actionBrush)
-                            .border(1.dp, TellmeThemeColors.glassHighlight, CircleShape)
-                    ) {
-                        Icon(
-                            painter = painterResource(id = R.drawable.ic_dove_logo),
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(28.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                    item(key = "own_status_chip") {
+                        Surface(
+                            onClick = onOpenMyProfile,
+                            shape = RoundedCornerShape(16.dp),
+                            color = TellmeThemeColors.softMint,
+                            modifier = Modifier
+                                .heightIn(min = 58.dp)
+                                .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(16.dp))
+                                .testTag("own_status_chip")
                         ) {
-                            Text(
-                                text = stringResource(id = R.string.public_room_title),
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                color = TellmeThemeColors.textPrimary
-                            )
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = TellmeThemeColors.softMint
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                             ) {
-                                Text(
-                                    text = "Grup Umum",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontWeight = FontWeight.SemiBold
-                                    ),
-                                    color = TellmeThemeColors.accentDarkOrMint,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                TellmeUserAvatar(
+                                    photoUrl = currentUser.foto,
+                                    displayName = currentUser.username.ifBlank { currentUser.nama },
+                                    size = 38.dp
                                 )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = "Status Saya",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = TellmeThemeColors.textPrimary,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = currentUser.statusText.ifBlank { "Ketuk untuk buat status" },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TellmeThemeColors.accentDarkOrMint,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
-                        Spacer(modifier = Modifier.height(3.dp))
+                    }
+
+                    items(items = statusFriends, key = { "st_${it.uid}" }) { sf ->
+                        Surface(
+                            onClick = { onInspectFriendProfile(sf) },
+                            shape = RoundedCornerShape(16.dp),
+                            color = TellmeThemeColors.glassCard,
+                            modifier = Modifier
+                                .heightIn(min = 58.dp)
+                                .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(16.dp))
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                TellmeUserAvatar(
+                                    photoUrl = sf.foto,
+                                    displayName = sf.username.ifBlank { sf.nama },
+                                    size = 38.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = sf.username.ifBlank { sf.nama },
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = TellmeThemeColors.textPrimary,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = sf.statusText,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontStyle = FontStyle.Italic),
+                                        color = TellmeThemeColors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (incomingGroupInvitesCount > 0) {
+            item(key = "group_invites_hint") {
+                Surface(
+                    onClick = onOpenGroupsTab,
+                    shape = RoundedCornerShape(16.dp),
+                    color = TellmeThemeColors.softMint,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .border(1.dp, TellmeSendGreen.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                        .testTag("pending_group_invites_hint")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.GroupAdd,
+                            contentDescription = null,
+                            tint = TellmeSendGreen,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = stringResource(id = R.string.public_room_subtitle),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = TellmeThemeColors.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            text = "$incomingGroupInvitesCount undangan grup menunggu persetujuan Anda",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = TellmeThemeColors.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "Lihat",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = TellmeSendGreen
                         )
                     }
                 }
@@ -1088,6 +1145,16 @@ private fun FriendChatListRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (friend.statusText.isNotBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = friend.statusText,
+                    style = MaterialTheme.typography.labelSmall.copy(fontStyle = FontStyle.Italic),
+                    color = TellmeThemeColors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
         Icon(
             imageVector = Icons.AutoMirrored.Rounded.Chat,
@@ -1099,344 +1166,469 @@ private fun FriendChatListRow(
 }
 
 @Composable
-private fun PublicChatTabContent(
-    currentUsername: String,
-    uiState: TellmeUiState,
-    onMessageInputChanged: (String) -> Unit,
-    onAppendEmoji: (String) -> Unit,
-    onBackspaceEmoji: () -> Unit,
-    onSendClick: () -> Unit,
-    onSendMediaAttachment: (Uri, AttachmentType) -> Unit,
-    onSendVoiceNote: (File, Int) -> Unit,
-    onSaveAttachment: (String, ChatAttachment) -> Unit,
-    onForwardMessage: (ForwardPayload) -> Unit,
-    onDeleteForMe: (String) -> Unit,
-    onDeleteForEveryone: (String) -> Unit,
-    onBlockSenderByUsername: (String) -> Unit,
-    onDismissError: () -> Unit
+private fun GroupsTabContent(
+    groups: List<TellmeGroup>,
+    incomingInvites: List<GroupInvite>,
+    friends: List<TellmeUser>,
+    isCreatingGroup: Boolean,
+    onCreateGroup: (String, List<String>) -> Unit,
+    onAcceptInvite: (GroupInvite) -> Unit,
+    onDeclineInvite: (GroupInvite) -> Unit,
+    onOpenGroupChat: (TellmeGroup) -> Unit
 ) {
-    val context = LocalContext.current
-    val keyboardController = LocalSoftwareKeyboardController.current
-    val listState = rememberLazyListState()
+    var showCreateGroupDialog by remember { mutableStateOf(false) }
 
-    val blockedUsernames = remember(uiState.blockedUsers) {
-        uiState.blockedUsers.map { it.username.lowercase() }.toSet()
-    }
-    val visibleMessages = remember(uiState.publicMessages, blockedUsernames, uiState.hiddenMessageIds) {
-        uiState.publicMessages.filter { msg ->
-            msg.sender.lowercase() !in blockedUsernames && msg.id !in uiState.hiddenMessageIds
-        }
-    }
-
-    val lastId = visibleMessages.lastOrNull()?.id
-    val count = visibleMessages.size
-
-    var isEmojiOpen by remember { mutableStateOf(false) }
-    var showAttachSheet by remember { mutableStateOf(false) }
-    var isRecordingVoice by remember { mutableStateOf(false) }
-    var recordingSeconds by remember { mutableIntStateOf(0) }
-    var blockSenderPendingConfirm by remember { mutableStateOf<String?>(null) }
-    val recorder = remember { VoiceNoteRecorderState(context) }
-
-    val imagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri -> if (uri != null) onSendMediaAttachment(uri, AttachmentType.IMAGE) }
-
-    val videoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri -> if (uri != null) onSendMediaAttachment(uri, AttachmentType.VIDEO) }
-
-    val officeDocPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri -> if (uri != null) onSendMediaAttachment(uri, AttachmentType.OFFICE) }
-
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted && recorder.startRecording()) {
-            recordingSeconds = 0
-            isRecordingVoice = true
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { recorder.stopAndDiscard() }
-    }
-
-    LaunchedEffect(isRecordingVoice) {
-        while (isRecordingVoice) {
-            delay(1000L)
-            recordingSeconds++
-        }
-    }
-
-    BackHandler(enabled = isEmojiOpen) {
-        isEmojiOpen = false
-    }
-
-    LaunchedEffect(count, lastId) {
-        if (count > 0) {
-            listState.animateScrollToItem(count - 1)
-        }
-    }
-
-    Column(
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(TellmeThemeColors.canvasBg)
+            .background(TellmeThemeColors.listBgBrush)
+            .navigationBarsPadding()
+            .testTag("groups_list"),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-        ) {
-            WhatsAppWallpaperCanvas(
-                chatBackground = uiState.chatBackground,
-                modifier = Modifier.fillMaxSize()
-            )
-
-            Box(
+        item(key = "create_group_action") {
+            Surface(
+                onClick = { if (!isCreatingGroup) showCreateGroupDialog = true },
+                shape = RoundedCornerShape(22.dp),
+                color = Color.Transparent,
+                shadowElevation = 4.dp,
                 modifier = Modifier
-                    .fillMaxSize()
-                    .widthIn(max = 600.dp)
-                    .align(Alignment.Center)
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(TellmeThemeColors.actionBrush)
+                    .border(1.dp, TellmeThemeColors.glassHighlight, RoundedCornerShape(22.dp))
+                    .testTag("create_group_open_button")
             ) {
-                when {
-                    uiState.isInitialPublicLoading && visibleMessages.isEmpty() -> {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator(color = TellmeThemeColors.accentDarkOrMint)
-                        }
-                    }
-
-                    visibleMessages.isEmpty() -> {
-                        Surface(
-                            shape = RoundedCornerShape(22.dp),
-                            color = TellmeThemeColors.glassCard,
-                            shadowElevation = 3.dp,
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(horizontal = 32.dp)
-                                .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(22.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Text(
-                                    text = stringResource(id = R.string.chat_empty_title),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = TellmeThemeColors.textPrimary
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = stringResource(id = R.string.chat_empty_subtitle),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = TellmeThemeColors.textSecondary,
-                                    textAlign = TextAlign.Center
-                                )
-                            }
-                        }
-                    }
-
-                    else -> {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .testTag("chat_message_list"),
-                            contentPadding = PaddingValues(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            item(key = "today_header") {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 4.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = TellmeThemeColors.glassCard,
-                                        shadowElevation = 1.dp,
-                                        modifier = Modifier.border(
-                                            1.dp,
-                                            TellmeThemeColors.borderGreen,
-                                            RoundedCornerShape(12.dp)
-                                        )
-                                    ) {
-                                        Text(
-                                            text = stringResource(id = R.string.chat_today_badge),
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontWeight = FontWeight.SemiBold,
-                                                letterSpacing = 0.4.sp
-                                            ),
-                                            color = TellmeThemeColors.textSecondary,
-                                            modifier = Modifier.padding(
-                                                horizontal = 12.dp,
-                                                vertical = 5.dp
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-
-                            items(
-                                items = visibleMessages,
-                                key = { it.id }
-                            ) { msg ->
-                                val isMine = msg.sender.equals(currentUsername, ignoreCase = true)
-                                WhatsAppBubbleItem(
-                                    messageId = msg.id,
-                                    sender = msg.sender,
-                                    text = msg.text,
-                                    formattedTime = msg.formattedTime,
-                                    isMine = isMine,
-                                    isPending = msg.isPending,
-                                    showSenderName = true,
-                                    attachment = msg.attachment,
-                                    deliveryState = msg.deliveryState,
-                                    canDeleteForEveryone = isMine,
-                                    onSaveAttachment = onSaveAttachment,
-                                    onForwardMessage = onForwardMessage,
-                                    onDeleteForMe = onDeleteForMe,
-                                    onDeleteForEveryone = onDeleteForEveryone,
-                                    onBlockSender = { targetName ->
-                                        blockSenderPendingConfirm = targetName
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = uiState.publicChatError != null,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                Row(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = TellmeErrorRed,
-                        shadowElevation = 4.dp,
-                        modifier = Modifier.clickable(onClick = onDismissError)
-                    ) {
-                        Text(
-                            text = uiState.publicChatError.orEmpty(),
-                            style = MaterialTheme.typography.labelMedium,
+                    if (isCreatingGroup) {
+                        CircularProgressIndicator(
                             color = Color.White,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Membuat Grup…",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(id = R.string.create_group_button),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White
                         )
                     }
                 }
             }
         }
 
-        TellmeRichInputBar(
-            value = uiState.publicMessageInput,
-            isSending = uiState.isSendingPublic,
-            isEmojiOpen = isEmojiOpen,
-            isRecordingVoice = isRecordingVoice,
-            recordingSeconds = recordingSeconds,
-            onValueChange = onMessageInputChanged,
-            onToggleEmoji = {
-                isEmojiOpen = !isEmojiOpen
-                if (isEmojiOpen) keyboardController?.hide()
-            },
-            onAttachClick = {
-                isEmojiOpen = false
-                showAttachSheet = true
-            },
-            onStartVoiceRecord = {
-                isEmojiOpen = false
-                val granted = ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.RECORD_AUDIO
-                ) == PackageManager.PERMISSION_GRANTED
-                if (granted) {
-                    if (recorder.startRecording()) {
-                        recordingSeconds = 0
-                        isRecordingVoice = true
-                    }
-                } else {
-                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            },
-            onCancelVoiceRecord = {
-                recorder.stopAndDiscard()
-                isRecordingVoice = false
-                recordingSeconds = 0
-            },
-            onSendVoiceRecord = {
-                val result = recorder.stopAndGetFile()
-                isRecordingVoice = false
-                recordingSeconds = 0
-                if (result != null) {
-                    onSendVoiceNote(result.first, result.second)
-                }
-            },
-            onSendTextClick = onSendClick
-        )
+        if (incomingInvites.isNotEmpty()) {
+            item(key = "group_invites_header") {
+                Text(
+                    text = "${stringResource(id = R.string.group_invites_title)} (${incomingInvites.size})",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.5.sp
+                    ),
+                    color = TellmeSendGreen,
+                    modifier = Modifier.padding(top = 4.dp, start = 4.dp)
+                )
+            }
 
-        if (isEmojiOpen) {
-            EmojiPickerPanel(
-                onEmojiSelected = onAppendEmoji,
-                onBackspace = onBackspaceEmoji,
-                modifier = Modifier.navigationBarsPadding()
+            items(items = incomingInvites, key = { "ginv_${it.groupId}" }) { invite ->
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = TellmeThemeColors.glassCard,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, TellmeSendGreen.copy(alpha = 0.5f), RoundedCornerShape(18.dp))
+                        .testTag("group_invite_card_${invite.groupId}")
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                shape = CircleShape,
+                                color = TellmeThemeColors.softMint,
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.GroupAdd,
+                                        contentDescription = null,
+                                        tint = TellmeSendGreen,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = invite.groupName,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = TellmeThemeColors.textPrimary
+                                )
+                                Text(
+                                    text = "Diundang oleh ${invite.inviterName} • ${invite.memberCount} anggota",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TellmeThemeColors.textSecondary
+                                )
+                                Text(
+                                    text = "Anda hanya dapat masuk ke grup setelah menekan Terima.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TellmeTealGreen
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { onDeclineInvite(invite) },
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("decline_group_invite_${invite.groupId}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = null,
+                                    tint = TellmeErrorRed,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = stringResource(id = R.string.friend_request_decline),
+                                    color = TellmeErrorRed,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Button(
+                                onClick = { onAcceptInvite(invite) },
+                                shape = RoundedCornerShape(20.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = TellmeSendGreen,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("accept_group_invite_${invite.groupId}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = stringResource(id = R.string.friend_request_accept),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "my_groups_header") {
+            Text(
+                text = "${stringResource(id = R.string.groups_section_title)} (${groups.size})",
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.5.sp
+                ),
+                color = TellmeTealGreen,
+                modifier = Modifier.padding(top = 4.dp, start = 4.dp)
             )
+        }
+
+        if (groups.isEmpty()) {
+            item(key = "groups_empty") {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = TellmeThemeColors.glassCard,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(20.dp))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = TellmeThemeColors.softMint,
+                            modifier = Modifier.size(58.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Group,
+                                    contentDescription = null,
+                                    tint = TellmeThemeColors.accentDarkOrMint,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text(
+                            text = "Belum ada grup aktif",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = TellmeThemeColors.textPrimary
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Buat grup baru dan undang teman dari friendlist. Teman harus menerima undangan sebelum masuk.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TellmeThemeColors.textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+        } else {
+            items(items = groups, key = { "grp_${it.groupId}" }) { group ->
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = TellmeThemeColors.glassCard,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(18.dp))
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable { onOpenGroupChat(group) }
+                        .testTag("group_card_${group.groupId}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = TellmeThemeColors.softMint,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Group,
+                                    contentDescription = group.name,
+                                    tint = TellmeSendGreen,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = group.name,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = TellmeThemeColors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val detail = buildString {
+                                append("${group.memberUids.size} anggota")
+                                if (group.pendingInviteUids.isNotEmpty()) {
+                                    append(" • ${group.pendingInviteUids.size} diundang")
+                                }
+                            }
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TellmeThemeColors.textSecondary
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Chat,
+                            contentDescription = "Buka grup",
+                            tint = TellmeTealGreen,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 
-    if (showAttachSheet) {
-        AttachmentPickerSheet(
-            onDismiss = { showAttachSheet = false },
-            onPickImage = {
-                imagePicker.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                )
-            },
-            onPickVideo = {
-                videoPicker.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                )
-            },
-            onPickOfficeDocument = {
-                officeDocPicker.launch(HOME_OFFICE_MIME_TYPES)
+    if (showCreateGroupDialog) {
+        CreateGroupDialog(
+            friends = friends,
+            onDismiss = { showCreateGroupDialog = false },
+            onConfirmCreate = { groupName, selectedFriendUids ->
+                showCreateGroupDialog = false
+                onCreateGroup(groupName, selectedFriendUids)
             }
         )
     }
+}
 
-    val pendingBlockName = blockSenderPendingConfirm
-    if (pendingBlockName != null) {
-        AlertDialog(
-            onDismissRequest = { blockSenderPendingConfirm = null },
-            title = { Text("Blokir $pendingBlockName?") },
-            text = {
-                Text("Pengguna ini akan diblokir sehingga pesan dan panggilannya tidak lagi muncul di aplikasi Anda.")
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        blockSenderPendingConfirm = null
-                        onBlockSenderByUsername(pendingBlockName)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = TellmeErrorRed)
-                ) {
-                    Text(stringResource(id = R.string.block_user_action), color = Color.White)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { blockSenderPendingConfirm = null }) {
-                    Text(stringResource(id = R.string.confirm_cancel))
+@Composable
+private fun CreateGroupDialog(
+    friends: List<TellmeUser>,
+    onDismiss: () -> Unit,
+    onConfirmCreate: (String, List<String>) -> Unit
+) {
+    var groupName by remember { mutableStateOf("") }
+    var selectedUids by remember { mutableStateOf(setOf<String>()) }
+    val allSelected = friends.isNotEmpty() && selectedUids.size == friends.size
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = stringResource(id = R.string.create_group_title),
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = groupName,
+                    onValueChange = { groupName = it.take(40) },
+                    label = { Text("Nama Grup") },
+                    placeholder = { Text("Misal: Keluarga Besar") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("create_group_name_input")
+                )
+
+                Text(
+                    text = "Undang Teman dari Friendlist (${friends.size})",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = TellmeTealGreen
+                )
+
+                if (friends.isEmpty()) {
+                    Text(
+                        text = "Friendlist masih kosong. Anda tetap bisa membuat grup dan mengundang teman nanti.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TellmeThemeColors.textSecondary
+                    )
+                } else {
+                    Surface(
+                        onClick = {
+                            selectedUids = if (allSelected) emptySet()
+                            else friends.map { it.uid }.toSet()
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = TellmeThemeColors.softMint,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(12.dp))
+                            .testTag("select_all_friends_checkbox")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Checkbox(
+                                checked = allSelected,
+                                onCheckedChange = { checked ->
+                                    selectedUids = if (checked) friends.map { it.uid }.toSet() else emptySet()
+                                },
+                                colors = CheckboxDefaults.colors(checkedColor = TellmeSendGreen)
+                            )
+                            Text(
+                                text = "Pilih Semua Teman (${friends.size})",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = TellmeThemeColors.textPrimary
+                            )
+                        }
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(items = friends, key = { it.uid }) { friend ->
+                            val isChecked = friend.uid in selectedUids
+                            Surface(
+                                onClick = {
+                                    selectedUids = if (isChecked) selectedUids - friend.uid else selectedUids + friend.uid
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = TellmeThemeColors.glassCard,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(12.dp))
+                                    .testTag("invite_friend_checkbox_${friend.username}")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = { checked ->
+                                            selectedUids = if (checked) selectedUids + friend.uid else selectedUids - friend.uid
+                                        },
+                                        colors = CheckboxDefaults.colors(checkedColor = TellmeSendGreen)
+                                    )
+                                    TellmeUserAvatar(
+                                        photoUrl = friend.foto,
+                                        displayName = friend.username.ifBlank { friend.nama },
+                                        size = 32.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = friend.username.ifBlank { friend.nama },
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = TellmeThemeColors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        )
-    }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirmCreate(groupName.trim(), selectedUids.toList()) },
+                enabled = groupName.trim().isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = TellmeSendGreen),
+                modifier = Modifier.testTag("confirm_create_group_button")
+            ) {
+                Text(
+                    text = if (selectedUids.isEmpty()) "Buat Grup" else "Buat & Undang (${selectedUids.size})",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(id = R.string.confirm_cancel))
+            }
+        }
+    )
 }
 
 @Composable
@@ -1839,6 +2031,15 @@ private fun FriendsTabContent(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if (friendOnline) TellmeTealGreen else TellmeThemeColors.textSecondary
                             )
+                            if (friend.statusText.isNotBlank()) {
+                                Text(
+                                    text = friend.statusText,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontStyle = FontStyle.Italic),
+                                    color = TellmeThemeColors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                         Surface(
                             shape = RoundedCornerShape(12.dp),

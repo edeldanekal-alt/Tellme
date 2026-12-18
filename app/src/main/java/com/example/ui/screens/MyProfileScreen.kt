@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -88,9 +89,11 @@ fun MyProfileScreen(
     isUpdatingName: Boolean,
     isUpdatingPhoto: Boolean,
     isUpdatingStealth: Boolean,
+    isUpdatingStatus: Boolean = false,
     actionMessage: String?,
     onBackClick: () -> Unit,
     onUpdateName: (String) -> Unit,
+    onUpdateStatus: (String) -> Unit = {},
     onChangePhoto: (Uri, Boolean, Float, Float, Float) -> Unit,
     onToggleStealth: (Boolean) -> Unit,
     onLogoutClick: () -> Unit,
@@ -99,10 +102,12 @@ fun MyProfileScreen(
     val context = LocalContext.current
     var localCopied by remember { mutableStateOf(false) }
     var showEditNameDialog by remember { mutableStateOf(false) }
+    var showEditStatusDialog by remember { mutableStateOf(false) }
     var showLogoutConfirmDialog by remember { mutableStateOf(false) }
     var showOwnPhotoPreview by remember { mutableStateOf(false) }
     var pendingCropUri by remember { mutableStateOf<Uri?>(null) }
     var editedName by remember(user.nama) { mutableStateOf(user.nama) }
+    var editedStatus by remember(user.statusText) { mutableStateOf(user.statusText) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -273,7 +278,68 @@ fun MyProfileScreen(
                     fontWeight = FontWeight.SemiBold
                 )
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(16.dp))
+
+                // WhatsApp-style Status / Info Glass Card
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = TellmeThemeColors.glassCard,
+                    shadowElevation = 3.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
+                        .testTag("my_profile_status_card")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = TellmeThemeColors.softMint,
+                            modifier = Modifier.size(42.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Info,
+                                    contentDescription = null,
+                                    tint = TellmeThemeColors.accentDarkOrMint,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(id = R.string.status_info_title),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = TellmeTealGreen
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = user.statusText.ifBlank { stringResource(id = R.string.status_info_default) },
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = TellmeThemeColors.textPrimary
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                editedStatus = user.statusText
+                                showEditStatusDialog = true
+                            },
+                            enabled = !isUpdatingStatus,
+                            modifier = Modifier.testTag("edit_profile_status_button")
+                        ) {
+                            Text(
+                                text = if (isUpdatingStatus) "…" else "Ubah",
+                                color = TellmeSendGreen,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
 
                 // Stealth Mode Glass Card
                 Surface(
@@ -592,6 +658,98 @@ fun MyProfileScreen(
             dismissButton = {
                 TextButton(onClick = { showEditNameDialog = false }) {
                     Text(stringResource(id = R.string.confirm_cancel))
+                }
+            }
+        )
+    }
+
+    if (showEditStatusDialog) {
+        val statusPresets = listOf(
+            "Ada di Tellme 💬",
+            "Lagi sibuk 💼",
+            "Santai ☕",
+            "Di jalan 🚗",
+            "Meeting 📊",
+            "Jangan ganggu 🌙"
+        )
+        AlertDialog(
+            onDismissRequest = { showEditStatusDialog = false },
+            title = { Text(stringResource(id = R.string.status_info_edit_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = editedStatus,
+                        onValueChange = { editedStatus = it.take(140) },
+                        label = { Text(stringResource(id = R.string.status_info_title)) },
+                        placeholder = { Text(stringResource(id = R.string.status_info_placeholder)) },
+                        maxLines = 3,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("edit_status_input")
+                    )
+                    Text(
+                        text = "Pilihan cepat:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TellmeThemeColors.textSecondary
+                    )
+                    statusPresets.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            pair.forEach { preset ->
+                                Surface(
+                                    onClick = { editedStatus = preset },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = TellmeThemeColors.softMint,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(12.dp))
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = preset,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TellmeThemeColors.textPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showEditStatusDialog = false
+                        onUpdateStatus(editedStatus.trim())
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TellmeSendGreen),
+                    modifier = Modifier.testTag("save_status_button")
+                ) {
+                    Text("Simpan", color = Color.White)
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (user.statusText.isNotBlank()) {
+                        TextButton(
+                            onClick = {
+                                showEditStatusDialog = false
+                                onUpdateStatus("")
+                            }
+                        ) {
+                            Text("Kosongkan", color = TellmeErrorRed)
+                        }
+                    }
+                    TextButton(onClick = { showEditStatusDialog = false }) {
+                        Text(stringResource(id = R.string.confirm_cancel))
+                    }
                 }
             }
         )

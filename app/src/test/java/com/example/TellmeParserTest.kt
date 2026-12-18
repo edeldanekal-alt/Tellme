@@ -12,10 +12,14 @@ import com.example.data.TellmeRepository
 import com.example.data.TellmeRingtone
 import com.example.data.TellmeUser
 import com.example.data.ChatBackgroundStyle
+import com.example.data.GroupInvite
+import com.example.data.TellmeGroup
 import com.example.data.VoipCallStatus
 import com.example.data.VoipCallType
 import com.example.data.resolveEnglishGreeting
 import com.example.data.resolveMessageDeliveryState
+import java.net.ConnectException
+import java.net.UnknownHostException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -289,5 +293,47 @@ class TellmeParserTest {
         assertEquals(ChatBackgroundStyle.DEFAULT, ChatBackgroundStyle.fromId("unknown_bg"))
         assertEquals(ChatBackgroundStyle.DEFAULT, ChatBackgroundStyle.fromId(null))
         assertEquals("Dark Crystal Glossy Modern", AppThemeMode.DARK.label)
+    }
+
+    @Test
+    fun `friendlyNetworkMessage maps raw connection errors to No connection`() {
+        val connectEx = ConnectException("Failed to connect to tellme-a51e3-default-rtdb.asia-southeast1.firebasedatabase.app/35.186.236.207:443")
+        val dnsEx = UnknownHostException("Unable to resolve host")
+        val wrapped = IllegalStateException("wrapper", connectEx)
+
+        assertTrue(TellmeRepository.isConnectionError(connectEx))
+        assertTrue(TellmeRepository.isConnectionError(dnsEx))
+        assertTrue(TellmeRepository.isConnectionError(wrapped))
+        assertEquals("No connection", TellmeRepository.friendlyNetworkMessage(connectEx, "Fallback"))
+        assertEquals("No connection", TellmeRepository.friendlyNetworkMessage(dnsEx, "Fallback"))
+        assertEquals("No connection", TellmeRepository.friendlyNetworkMessage(wrapped, "Fallback"))
+
+        val nonNetErr = IllegalArgumentException("Username sudah digunakan")
+        assertFalse(TellmeRepository.isConnectionError(nonNetErr))
+        assertEquals("Username sudah digunakan", TellmeRepository.friendlyNetworkMessage(nonNetErr, "Fallback"))
+    }
+
+    @Test
+    fun `groupScope encrypts and isolates group chat payloads`() {
+        val scopeG1 = TellmeCrypto.groupScope("grp_alpha")
+        val scopeG2 = TellmeCrypto.groupScope("grp_beta")
+        val payload = "Halo anggota grup Tellme!"
+
+        val enc = TellmeCrypto.encryptText(payload, scopeG1)
+        assertTrue(TellmeCrypto.isEncrypted(enc))
+        assertEquals(payload, TellmeCrypto.decryptText(enc, scopeG1))
+        assertNotEquals(payload, TellmeCrypto.decryptText(enc, scopeG2))
+
+        val group = TellmeGroup(groupId = "grp_alpha", name = "Tim Tellme", memberUids = listOf("u1", "u2"))
+        val invite = GroupInvite(groupId = "grp_alpha", groupName = "Tim Tellme", inviterUid = "u1", inviterName = "Budi")
+        assertEquals(2, group.memberUids.size)
+        assertEquals("Tim Tellme", invite.groupName)
+    }
+
+    @Test
+    fun `user statusText defaults empty and stores WhatsApp-style status`() {
+        val user = TellmeUser(uid = "u1", username = "Budi", statusText = "Lagi santai ☕", statusUpdatedAt = 123456L)
+        assertEquals("Lagi santai ☕", user.statusText)
+        assertEquals(123456L, user.statusUpdatedAt)
     }
 }
