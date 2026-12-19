@@ -13,7 +13,8 @@ data class OfflineSnapshot(
     val groups: List<TellmeGroup> = emptyList(),
     val callLogs: List<CallLogEntry> = emptyList(),
     val privateChats: Map<String, List<PrivateMessage>> = emptyMap(),
-    val groupChats: Map<String, List<PrivateMessage>> = emptyMap()
+    val groupChats: Map<String, List<PrivateMessage>> = emptyMap(),
+    val privateChatTimestamps: Map<String, Long> = emptyMap()
 )
 
 class TellmeOfflineCache(private val context: Context) {
@@ -83,13 +84,23 @@ class TellmeOfflineCache(private val context: Context) {
                     put(gid, list)
                 }
             }
+            val privateChatTimestamps = buildMap {
+                val obj = root.optJSONObject("privateChatTimestamps") ?: JSONObject()
+                val iter = obj.keys()
+                while (iter.hasNext()) {
+                    val k = iter.next()
+                    val v = obj.optLong(k, 0L)
+                    if (v > 0L) put(k, v)
+                }
+            }
             OfflineSnapshot(
                 user = user,
                 friends = friends,
                 groups = groups,
                 callLogs = callLogs,
                 privateChats = privateChats,
-                groupChats = groupChats
+                groupChats = groupChats,
+                privateChatTimestamps = privateChatTimestamps
             )
         }.getOrNull()
     }
@@ -111,11 +122,24 @@ class TellmeOfflineCache(private val context: Context) {
     }
 
     suspend fun savePrivateChat(uid: String, roomId: String, messages: List<PrivateMessage>) {
-        val cleanMsgs = messages.filterNot { it.isPending }.takeLast(200)
+        // Keep pending offline messages on disk so they never disappear after closing the app.
+        val cleanMsgs = messages.filterNot { it.isFailed }.takeLast(200)
         updateSnapshot(uid) { current ->
             val updated = current.privateChats.toMutableMap()
             updated[roomId] = cleanMsgs
             current.copy(privateChats = updated)
+        }
+    }
+
+    suspend fun savePrivateChatTimestamps(uid: String, timestamps: Map<String, Long>) {
+        if (timestamps.isEmpty()) return
+        updateSnapshot(uid) { current ->
+            val merged = current.privateChatTimestamps.toMutableMap()
+            timestamps.forEach { (friendUid, ts) ->
+                val prev = merged[friendUid] ?: 0L
+                if (ts > prev) merged[friendUid] = ts
+            }
+            current.copy(privateChatTimestamps = merged)
         }
     }
 
@@ -155,6 +179,14 @@ class TellmeOfflineCache(private val context: Context) {
                         JSONObject().apply {
                             next.groupChats.forEach { (groupId, msgs) ->
                                 put(groupId, JSONArray().apply { msgs.forEach { put(messageToJson(it)) } })
+                            }
+                        }
+                    )
+                    put(
+                        "privateChatTimestamps",
+                        JSONObject().apply {
+                            next.privateChatTimestamps.forEach { (friendUid, ts) ->
+                                if (ts > 0L) put(friendUid, ts)
                             }
                         }
                     )
@@ -211,6 +243,15 @@ class TellmeOfflineCache(private val context: Context) {
                         put(k, buildList {
                             for (i in 0 until arr.length()) arr.optJSONObject(i)?.let(::messageFromJson)?.let(::add)
                         })
+                    }
+                },
+                privateChatTimestamps = buildMap {
+                    val obj = root.optJSONObject("privateChatTimestamps") ?: JSONObject()
+                    val iter = obj.keys()
+                    while (iter.hasNext()) {
+                        val k = iter.next()
+                        val v = obj.optLong(k, 0L)
+                        if (v > 0L) put(k, v)
                     }
                 }
             )

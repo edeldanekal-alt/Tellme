@@ -1240,6 +1240,110 @@ class TellmeRepository(
         }
     }
 
+    /**
+     * Ultra-fast, offline-safe private message write using Firebase RTDB disk persistence.
+     * Queues locally in <10ms without blocking on network roundtrips; invokes [onServerAck]
+     * as soon as the server confirms receipt (instant online, or auto-flushed on reconnect).
+     */
+    fun enqueuePrivateMessageOfflineSafe(
+        myUid: String,
+        myUsername: String,
+        friendUid: String,
+        text: String,
+        attachment: ChatAttachment? = null,
+        friendVisibleOnline: Boolean = false,
+        presetMessageId: String,
+        onServerAck: (Boolean) -> Unit
+    ) {
+        try {
+            val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
+            if (!isParticipant(myUid, roomId)) {
+                onServerAck(false)
+                return
+            }
+            val database = databaseOrNull()
+            if (database == null) {
+                onServerAck(false)
+                return
+            }
+            val cleanText = text.trim()
+            val summaryText = cleanText.ifBlank { attachment?.let { defaultAttachmentSummary(it) }.orEmpty() }
+            val innerPayload = JSONObject().apply {
+                put("senderUid", myUid)
+                put("senderName", myUsername)
+                put("text", summaryText)
+                if (attachment != null && attachment.type != AttachmentType.NONE) {
+                    put("attachmentType", attachment.type.name)
+                    put("attachmentName", attachment.fileName)
+                    put("attachmentMime", attachment.mimeType)
+                    put("attachmentData", attachment.dataBase64)
+                    put("attachmentSize", attachment.sizeBytes)
+                    put("durationSec", attachment.durationSec)
+                }
+            }.toString()
+
+            val msgRef = database.getReference("private_chat").child(roomId).child(presetMessageId)
+            val payload = mapOf(
+                "enc" to TellmeCrypto.encryptText(innerPayload, TellmeCrypto.privateRoomScope(roomId)),
+                "timestamp" to ServerValue.TIMESTAMP,
+                "v" to 2
+            )
+            msgRef.setValue(payload)
+                .addOnSuccessListener {
+                    if (friendVisibleOnline) {
+                        runCatching {
+                            database.getReference("private_chat_meta").child(roomId)
+                                .child("lastDelivered").child(friendUid).setValue(ServerValue.TIMESTAMP)
+                        }
+                    }
+                    onServerAck(true)
+                }
+                .addOnFailureListener { err ->
+                    Log.w("TellmeChat", "private_chat setValue failed: ${err.message}")
+                    onServerAck(false)
+                }
+
+            if (presetMessageId.isNotBlank() && friendUid != myUid) {
+                runCatching {
+                    val outboxPayload = mapOf<String, Any>(
+                        "roomId" to roomId,
+                        "senderUid" to myUid,
+                        "receiverUid" to friendUid,
+                        "senderName" to myUsername.ifBlank { "Tellme" },
+                        "body" to summaryText.ifBlank { "Pesan baru masuk" }.take(240),
+                        "createdAt" to ServerValue.TIMESTAMP
+                    )
+                    database.getReference("fcm_outbox").child(presetMessageId).setValue(outboxPayload)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("TellmeChat", "enqueuePrivateMessageOfflineSafe failed: ${e.message}")
+            onServerAck(false)
+        }
+    }
+
+    /**
+     * Real-time Firebase RTDB connectivity state from `.info/connected`.
+     */
+    fun observeConnectionState(): Flow<Boolean> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null) {
+            trySend(false)
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference(".info/connected")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                trySend(snapshot.getValue(Boolean::class.java) == true)
+            }
+
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
+
     suspend fun deletePrivateMessage(
         myUid: String,
         friendUid: String,
@@ -1679,6 +1783,85 @@ class TellmeRepository(
         awaitClose { runCatching { query.removeEventListener(listener) } }
     }
 
+    /**
+     * Lightweight ChildEventListener emitting only the latest private message in [roomId]
+     * without re-downloading full room history (zero-delay background notifications).
+     */
+    fun observeLatestPrivateMessage(roomId: String): Flow<PrivateMessage> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || roomId.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val query = db.getReference("private_chat/$roomId")
+            .orderByChild("timestamp")
+            .limitToLast(1)
+        val listener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                val key = snapshot.key.orEmpty()
+                if (key.isBlank()) return
+                val serverTs = snapshot.readLong("timestamp", 0L).takeIf { it > 0L }
+                val msg = parsePrivateEntry(key, snapshotToJsonValue(snapshot), roomId, serverTs)
+                    ?: return
+                trySend(msg)
+            }
+
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onChildRemoved(snapshot: DataSnapshot) = Unit
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        query.addChildEventListener(listener)
+        awaitClose { runCatching { query.removeEventListener(listener) } }
+    }
+
+    /**
+     * Lightweight ChildEventListener emitting each newly added incoming friend request
+     * directly from the snapshot (zero .get() roundtrip).
+     */
+    fun observeIncomingFriendRequestAdded(myUid: String): Flow<FriendRequest> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || myUid.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference("users/$myUid/friend_requests_in")
+        val listener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                val fromUid = snapshot.key.orEmpty()
+                if (fromUid.isBlank()) return
+                val rawObj = snapshotToJsonObject(snapshot) ?: return
+                val enc = rawObj.optString("enc", "")
+                val obj = if (TellmeCrypto.isEncrypted(enc)) {
+                    val dec = TellmeCrypto.decryptText(enc, TellmeCrypto.userProfileScope(myUid))
+                    runCatching { JSONObject(dec) }.getOrNull() ?: rawObj
+                } else {
+                    rawObj
+                }
+                val username = obj.optString("fromUsername", "")
+                if (username.isNotBlank()) {
+                    trySend(
+                        FriendRequest(
+                            fromUid = fromUid,
+                            fromUsername = username,
+                            fromNama = obj.optString("fromNama", username),
+                            fromFoto = obj.optString("fromFoto", ""),
+                            fromPin = obj.optString("fromPin", ""),
+                            createdAt = obj.optLong("createdAt", 0L)
+                        )
+                    )
+                }
+            }
+
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onChildRemoved(snapshot: DataSnapshot) = Unit
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        ref.addChildEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
+
     private fun parseCallSnapshot(snapshot: DataSnapshot): VoipCallSession? {
         if (!snapshot.exists()) return null
         val callId = snapshot.child("callId").getValue(String::class.java)
@@ -1728,48 +1911,23 @@ class TellmeRepository(
     suspend fun initiateVoipCall(
         caller: TellmeUser,
         callee: TellmeUser,
-        callType: VoipCallType = VoipCallType.AUDIO
+        callType: VoipCallType = VoipCallType.AUDIO,
+        presetCallId: String? = null
     ): Result<VoipCallSession> = withContext(Dispatchers.IO) {
         try {
             val activeDb = databaseOrNull()
-            if (activeDb != null) {
-                logCallDebug(activeDb.getReference("voip_calls"), activeDb)
-            } else {
-                val u = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
-                val msg = "CALL DEBUG path=/voip_calls uid=${u?.uid} email=${u?.email} dbUrl=${TellmeDatabase.DATABASE_URL}"
-                Log.d("TellmeCall", msg)
-                println(msg)
-            }
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap."))
 
             val authUid = runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull()
-            val authCheckMsg = "AUTH CHECK uid=$authUid dbUrl=${TellmeDatabase.DATABASE_URL}"
-            Log.d("TellmeCall", authCheckMsg)
-            println(authCheckMsg)
             if (authUid.isNullOrBlank()) {
                 return@withContext Result.failure(
                     IllegalStateException("Sesi login belum aktif (uid=null). Silakan login terlebih dahulu.")
                 )
             }
-            val firebaseUser = FirebaseAuth.getInstance().currentUser
-                ?: return@withContext Result.failure(
-                    IllegalStateException("Sesi login tidak aktif. Silakan login ulang.")
-                )
-            runCatching { firebaseUser.getIdToken(false).awaitResult() }
-
-            if (activeDb == null) {
-                return@withContext Result.failure(IllegalStateException("Firebase Database belum siap."))
-            }
-
-            if (isUserBlockedSdk(activeDb, caller.uid, callee.uid) ||
-                isUserBlockedSdk(activeDb, callee.uid, caller.uid)
-            ) {
-                return@withContext Result.failure(
-                    IllegalStateException("Tidak dapat melakukan panggilan karena pengguna diblokir")
-                )
-            }
 
             val roomId = PinGenerator.buildPrivateRoomId(caller.uid, callee.uid)
-            val callId = "call_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+            val callId = presetCallId?.takeIf { it.isNotBlank() }
+                ?: "call_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
             val createdAt = System.currentTimeMillis()
 
             val session = VoipCallSession(

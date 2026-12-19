@@ -206,35 +206,28 @@ class TellmeBackgroundSyncService : Service() {
                 }
             }
 
-            // 2. Incoming friend requests while idle / screen off
+            // 2. Incoming friend requests while idle / screen off (ChildEventListener, zero .get() delay)
             launch {
-                repository.observeIncomingFriendRequestsSignal(uid).collect {
-                    val reqs = repository.fetchIncomingFriendRequests(uid).getOrNull().orEmpty()
-                    if (!initializedRequests) {
-                        initializedRequests = true
-                        seenRequestIds.addAll(reqs.map { it.fromUid })
-                    } else {
-                        val fresh = reqs.filter { it.fromUid !in seenRequestIds }
-                        seenRequestIds.clear()
-                        seenRequestIds.addAll(reqs.map { it.fromUid })
-                        if (fresh.isNotEmpty()) {
-                            val msgTone = runCatching { preferences.selectedRingtoneFlow.first() }
-                                .getOrDefault(TellmeRingtone.DEFAULT_MESSAGE)
-                            fresh.forEach { req ->
-                                TellmeNotificationHelper.showIncomingFriendRequestNotification(
-                                    context = applicationContext,
-                                    fromUsername = req.fromUsername,
-                                    notificationId = 3000 + req.fromUid.hashCode(),
-                                    ringtone = msgTone
-                                )
-                            }
-                        }
+                val startedAt = System.currentTimeMillis()
+                repository.observeIncomingFriendRequestAdded(uid).collect { req ->
+                    val isNew = req.fromUid !in seenRequestIds && (req.createdAt <= 0L || req.createdAt >= startedAt - 5_000L)
+                    if (seenRequestIds.add(req.fromUid) && isNew && initializedRequests) {
+                        val msgTone = runCatching { preferences.selectedRingtoneFlow.first() }
+                            .getOrDefault(TellmeRingtone.DEFAULT_MESSAGE)
+                        TellmeNotificationHelper.showIncomingFriendRequestNotification(
+                            context = applicationContext,
+                            fromUsername = req.fromUsername,
+                            notificationId = 3000 + req.fromUid.hashCode(),
+                            ringtone = msgTone
+                        )
                     }
+                    initializedRequests = true
                 }
             }
 
-            // 3. Incoming private messages across all friends while idle / screen off
+            // 3. Incoming private messages across all friends (ChildEventListener limitToLast(1), zero .get() delay)
             launch {
+                val startedAt = System.currentTimeMillis()
                 var activeRoomJobs = mapOf<String, Job>()
                 repository.observeFriendsSignal(uid).collect {
                     val friends = repository.fetchFriends(uid).getOrNull().orEmpty()
@@ -249,28 +242,24 @@ class TellmeBackgroundSyncService : Service() {
                     desiredRooms.forEach { (roomId, friend) ->
                         if (roomId !in updatedJobs) {
                             updatedJobs[roomId] = launch {
-                                repository.observePrivateRoomSignal(roomId).collect {
-                                    val msgs = repository.fetchPrivateMessages(uid, friend.uid).getOrNull().orEmpty()
+                                repository.observeLatestPrivateMessage(roomId).collect { latest ->
                                     val seen = seenMessageIdsByRoom.getOrPut(roomId) { mutableSetOf() }
-                                    if (roomId !in initializedRooms) {
-                                        initializedRooms.add(roomId)
-                                        seen.addAll(msgs.map { it.id })
-                                    } else {
-                                        val incoming = msgs.filter { it.id !in seen && it.senderUid != uid }
-                                        seen.addAll(msgs.map { it.id })
-                                        val latest = incoming.lastOrNull()
-                                        if (latest != null) {
-                                            val msgTone = runCatching { preferences.selectedRingtoneFlow.first() }
-                                                .getOrDefault(TellmeRingtone.DEFAULT_MESSAGE)
-                                            val body = latest.text.ifBlank { "Pesan baru masuk" }
-                                            TellmeNotificationHelper.showIncomingMessageNotification(
-                                                context = applicationContext,
-                                                title = "Pesan dari ${friend.username.ifBlank { friend.nama }}",
-                                                body = body,
-                                                notificationId = 2000 + friend.uid.hashCode(),
-                                                ringtone = msgTone
-                                            )
-                                        }
+                                    val added = seen.add(latest.id)
+                                    val isFresh = latest.timestampMillis >= startedAt - 8_000L
+                                    if (added && isFresh && latest.senderUid != uid) {
+                                        val msgTone = runCatching { preferences.selectedRingtoneFlow.first() }
+                                            .getOrDefault(TellmeRingtone.DEFAULT_MESSAGE)
+                                        val body = latest.text.ifBlank { "Pesan baru masuk" }
+                                        TellmeNotificationHelper.showIncomingMessageNotification(
+                                            context = applicationContext,
+                                            title = "Pesan dari ${friend.username.ifBlank { friend.nama }}",
+                                            body = body,
+                                            notificationId = 2000 + friend.uid.hashCode(),
+                                            ringtone = msgTone,
+                                            chatId = roomId,
+                                            senderUid = friend.uid,
+                                            useTellmeChatChannel = true
+                                        )
                                     }
                                 }
                             }

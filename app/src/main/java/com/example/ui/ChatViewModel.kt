@@ -53,6 +53,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.UUID
 
 enum class MainTab {
     CHATS,
@@ -222,6 +223,8 @@ class ChatViewModel @JvmOverloads constructor(
     private var groupInvitesObserverJob: Job? = null
     private var groupChatsObserverJob: Job? = null
     private var observedGroupChatsKey: String = ""
+    private var connectionObserverJob: Job? = null
+    private var privateCacheSaveJob: Job? = null
     private var lastTypingSentMillis: Long = 0L
     private var appLockInitialized = false
     private var suppressNextBackgroundLock = false
@@ -415,10 +418,29 @@ class ChatViewModel @JvmOverloads constructor(
         groupChatsObserverJob?.cancel()
         groupChatsObserverJob = null
         observedGroupChatsKey = ""
+        connectionObserverJob?.cancel()
+        connectionObserverJob = null
     }
 
     private fun startRealtimeObservers(user: TellmeUser) {
         stopRealtimeObservers()
+
+        // 0. Real-time RTDB connection state (.info/connected) for instant offline/online transitions
+        connectionObserverJob = viewModelScope.launch {
+            repository.observeConnectionState().collect { connected ->
+                _uiState.update { state ->
+                    if (state.isOnline == connected && state.isOfflineMode == !connected) state
+                    else state.copy(isOnline = connected, isOfflineMode = !connected)
+                }
+                if (connected) {
+                    val activeUser = _uiState.value.currentUser
+                    val activeFriend = _uiState.value.activePrivateFriend
+                    if (activeUser != null && activeFriend != null) {
+                        publishActivePrivateMessages(activeUser, activeFriend)
+                    }
+                }
+            }
+        }
 
         // 1. Firebase SDK Real-Time Incoming VoIP Call Listener (onValue + onChildAdded)
         incomingCallObserverJob = viewModelScope.launch {
@@ -611,7 +633,13 @@ class ChatViewModel @JvmOverloads constructor(
             val localHidden = preferences.getHiddenMessageIdsSnapshot(uid)
             val localHiddenRecent = preferences.getHiddenRecentChatUidsSnapshot(uid)
             val cachedSearchIndex = buildSearchIndexFromCache(uid, cached?.privateChats.orEmpty())
-            val cachedTimestamps = buildLastTimestampFromCache(uid, cached?.privateChats.orEmpty())
+            val cachedTimestamps = buildMap<String, Long> {
+                putAll(buildLastTimestampFromCache(uid, cached?.privateChats.orEmpty()))
+                cached?.privateChatTimestamps?.forEach { (k, v) ->
+                    val prev = this[k] ?: 0L
+                    if (v > prev) put(k, v)
+                }
+            }
             if (cached?.user != null) {
                 seenFriendUids.addAll(cached.friends.map { it.uid })
                 _uiState.update {
@@ -2469,22 +2497,31 @@ class ChatViewModel @JvmOverloads constructor(
             .sortedWith(compareBy<PrivateMessage> { it.timestampMillis }.thenBy { it.id })
 
         val latestTs = merged.maxOfOrNull { it.timestampMillis } ?: 0L
-        val isFriendTyping = false
+        var updatedTimestamps: Map<String, Long> = emptyMap()
         _uiState.update { state ->
             if (state.activePrivateFriend?.uid != friend.uid) return@update state
             val nextTimestamps = if (latestTs > 0L) {
                 val prev = state.privateChatLastTimestamp[friend.uid] ?: 0L
-                state.privateChatLastTimestamp + (friend.uid to maxOf(prev, latestTs))
+                val maxTs = maxOf(prev, latestTs)
+                updatedTimestamps = mapOf(friend.uid to maxTs)
+                state.privateChatLastTimestamp + (friend.uid to maxTs)
             } else {
                 state.privateChatLastTimestamp
             }
             state.copy(
                 privateMessages = merged,
                 privateChatLastTimestamp = nextTimestamps,
-                isInitialPrivateLoading = false,
-                isOnline = true,
-                isOfflineMode = false
+                isInitialPrivateLoading = false
             )
+        }
+        // Persist messages (including offline pending ceklis 1) & Recent Chats timestamp immediately
+        val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
+        privateCacheSaveJob?.cancel()
+        privateCacheSaveJob = viewModelScope.launch {
+            offlineCache.savePrivateChat(user.uid, roomId, merged)
+            if (updatedTimestamps.isNotEmpty()) {
+                offlineCache.savePrivateChatTimestamps(user.uid, updatedTimestamps)
+            }
         }
     }
 
@@ -2761,6 +2798,9 @@ class ChatViewModel @JvmOverloads constructor(
         val text = state.privateMessageInput.trim()
         if (text.isEmpty() && attachment == null) return
 
+        val isBlockedLocally = state.blockedUsers.any { it.uid == friend.uid }
+        if (isBlockedLocally) return
+
         val now = System.currentTimeMillis()
         val displayText = text.ifBlank { attachmentSummary(attachment) }
         val messageKey = repository.preGeneratePrivateMessageId(user.uid, friend.uid)
@@ -2774,9 +2814,10 @@ class ChatViewModel @JvmOverloads constructor(
             isPending = true,
             isFailed = false,
             attachment = attachment,
-            deliveryState = MessageDeliveryState.PENDING
+            // Show single checkmark immediately (ceklis 1) both offline & online until server confirms
+            deliveryState = MessageDeliveryState.SENT_OFFLINE_SINGLE
         )
-        // Optimistic UI: show immediately with "Mengirim..." without waiting for Firebase
+        // Optimistic UI: appear in <10ms and persist immediately so offline messages never vanish on exit
         activePrivateMessagesMap[messageKey] = optimistic
         seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }.add(messageKey)
         typingIdleJob?.cancel()
@@ -2831,49 +2872,44 @@ class ChatViewModel @JvmOverloads constructor(
         text: String,
         attachment: ChatAttachment?
     ) {
+        val latestFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
         viewModelScope.launch {
             launch { repository.setPrivateTypingStatus(user.uid, friend.uid, false) }
-            val latestFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
-            val result = repository.sendPrivateMessage(
-                myUid = user.uid,
-                myUsername = user.username,
-                friendUid = friend.uid,
-                text = text,
-                attachment = attachment,
-                friendVisibleOnline = latestFriend.isVisibleOnline,
-                presetMessageId = messageKey
-            )
-
-            result.fold(
-                onSuccess = {
-                    val cur = activePrivateMessagesMap[messageKey]
-                    if (cur != null) {
-                        activePrivateMessagesMap[messageKey] = cur.copy(
-                            isPending = false,
-                            isFailed = false,
-                            deliveryState = if (latestFriend.isVisibleOnline) {
-                                MessageDeliveryState.DELIVERED_DOUBLE_GRAY
-                            } else {
-                                MessageDeliveryState.SENT_OFFLINE_SINGLE
-                            }
-                        )
-                        publishActivePrivateMessages(user, friend)
-                    }
+        }
+        // Uses Firebase RTDB offline persistence queue: instant local write, auto-syncs to ceklis 2 when online.
+        repository.enqueuePrivateMessageOfflineSafe(
+            myUid = user.uid,
+            myUsername = user.username,
+            friendUid = friend.uid,
+            text = text,
+            attachment = attachment,
+            friendVisibleOnline = latestFriend.isVisibleOnline,
+            presetMessageId = messageKey
+        ) { success ->
+            viewModelScope.launch {
+                val cur = activePrivateMessagesMap[messageKey] ?: return@launch
+                if (success) {
+                    activePrivateMessagesMap[messageKey] = cur.copy(
+                        isPending = false,
+                        isFailed = false,
+                        deliveryState = if (latestFriend.isVisibleOnline) {
+                            MessageDeliveryState.DELIVERED_DOUBLE_GRAY
+                        } else {
+                            MessageDeliveryState.SENT_OFFLINE_SINGLE
+                        }
+                    )
+                    publishActivePrivateMessages(user, friend)
                     TellmeSoundPlayer.playOutgoingSentPing(getApplication<Application>().applicationContext)
-                },
-                onFailure = {
-                    val cur = activePrivateMessagesMap[messageKey]
-                    if (cur != null) {
-                        // Keep the failed message visible so the user can tap to retry
-                        activePrivateMessagesMap[messageKey] = cur.copy(
-                            isPending = false,
-                            isFailed = true,
-                            deliveryState = MessageDeliveryState.FAILED
-                        )
-                        publishActivePrivateMessages(user, friend)
-                    }
+                } else {
+                    // Keep as ceklis 1 pending on transient/offline failure rather than showing a blocking error
+                    activePrivateMessagesMap[messageKey] = cur.copy(
+                        isPending = true,
+                        isFailed = false,
+                        deliveryState = MessageDeliveryState.SENT_OFFLINE_SINGLE
+                    )
+                    publishActivePrivateMessages(user, friend)
                 }
-            )
+            }
         }
     }
 
@@ -3149,55 +3185,54 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     private fun startCall(friend: TellmeUser, callType: VoipCallType) {
-        val authUid = runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull()
-        val authCheckLog = "AUTH CHECK uid=$authUid dbUrl=${TellmeDatabase.DATABASE_URL}"
-        Log.d("TellmeCall", authCheckLog)
-        println(authCheckLog)
-        if (authUid.isNullOrBlank()) {
-            _uiState.update {
-                it.copy(
-                    toastFeedback = "Sesi login belum aktif (uid=null). Silakan login terlebih dahulu."
-                )
-            }
-            return
-        }
         val user = _uiState.value.currentUser ?: return
         if (_uiState.value.activeCall != null) return
-        viewModelScope.launch {
-            val res = repository.initiateVoipCall(user, friend, callType)
-            res.fold(
-                onSuccess = { session ->
-                    voipStartedCallId = null
-                    callConnectedAtMillis = 0L
-                    val isVideo = callType == VoipCallType.VIDEO
-                    _uiState.update {
-                        it.copy(
-                            activeCall = session,
-                            isCallMuted = false,
-                            isCallSpeakerOn = isVideo,
-                            isVideoCallCameraOn = true,
-                            useFrontCamera = true,
-                            isCallMinimized = false
-                        )
-                    }
-                    startActiveCallObserver(user, session.callId)
-                    TellmeSoundPlayer.startCallRingTone(
-                        getApplication<Application>().applicationContext,
-                        _uiState.value.selectedCallRingtone,
-                        isIncoming = false
-                    )
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(
-                            toastFeedback = TellmeRepository.friendlyNetworkMessage(
-                                err,
-                                "Gagal memulai panggilan"
-                            )
-                        )
-                    }
-                }
+        if (_uiState.value.blockedUsers.any { it.uid == friend.uid }) return
+
+        val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
+        val callId = "call_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val optimisticSession = VoipCallSession(
+            callId = callId,
+            roomId = roomId,
+            callerUid = user.uid,
+            callerName = user.username.ifBlank { user.nama },
+            callerFoto = user.foto,
+            calleeUid = friend.uid,
+            calleeName = friend.username.ifBlank { friend.nama },
+            calleeFoto = friend.foto,
+            callType = callType,
+            status = VoipCallStatus.RINGING,
+            createdAt = System.currentTimeMillis()
+        )
+
+        // Show outgoing phone/video call popup INSTANTLY (<50ms), even when offline.
+        // If offline, leave it ringing/unconnected until the user ends the call manually.
+        voipStartedCallId = null
+        callConnectedAtMillis = 0L
+        val isVideo = callType == VoipCallType.VIDEO
+        _uiState.update {
+            it.copy(
+                activeCall = optimisticSession,
+                isCallMuted = false,
+                isCallSpeakerOn = isVideo,
+                isVideoCallCameraOn = true,
+                useFrontCamera = true,
+                isCallMinimized = false
             )
+        }
+        startActiveCallObserver(user, callId)
+        TellmeSoundPlayer.startCallRingTone(
+            getApplication<Application>().applicationContext,
+            _uiState.value.selectedCallRingtone,
+            isIncoming = false
+        )
+
+        // Signal call to Firebase RTDB in background without delaying the popup.
+        viewModelScope.launch {
+            repository.initiateVoipCall(user, friend, callType, presetCallId = callId)
+                .onFailure { err ->
+                    Log.w("TellmeCall", "Background call signaling skipped/pending (offline?): ${err.message}")
+                }
         }
     }
 

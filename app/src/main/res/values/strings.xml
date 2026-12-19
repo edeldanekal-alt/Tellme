@@ -190,7 +190,7 @@
     <string name="sync_service_channel_name">Background Sync</string>
     <string name="sync_service_channel_desc">Keeps messages, friend requests, and calls arriving immediately</string>
     <string name="sync_service_notif_title">Tellme is active</string>
-    <string name="sync_service_notif_body">Listening for incoming messages &amp; requests</string>
+    <string name="sync_service_notif_body">Realtime</string>
     <string name="call_logs_tab_chats">Chats</string>
     <string name="call_logs_tab_history">Call Logs</string>
     <string name="call_logs_empty_title">No call history yet</string>

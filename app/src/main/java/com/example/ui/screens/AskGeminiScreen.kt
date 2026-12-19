@@ -184,7 +184,9 @@ fun AskGeminiScreen(
                     Text(
                         text = stringResource(id = R.string.ask_gemini_label),
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = Color.White
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                     )
                     Text(
                         text = stringResource(id = R.string.ask_gemini_subtitle),

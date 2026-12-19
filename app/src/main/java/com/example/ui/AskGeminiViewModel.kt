@@ -86,9 +86,9 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .callTimeout(30, TimeUnit.SECONDS)
             .build()
     }
@@ -625,6 +625,12 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                     } catch (e: Throwable) {
                         lastError = e
                         Log.e(TAG, "askGemini attempt $attempt/$MAX_ATTEMPTS failed", e)
+                        val msg = e.message.orEmpty()
+                        val nonRetryable = msg.contains("HTTP 404") ||
+                            msg.contains("HTTP 401") ||
+                            msg.contains("HTTP 403") ||
+                            msg.contains("HTTP 503")
+                        if (nonRetryable) break
                     }
                 }
 

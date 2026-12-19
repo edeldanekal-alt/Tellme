@@ -613,7 +613,7 @@ fun WhatsAppBubbleItem(
                             Spacer(modifier = Modifier.width(4.dp))
                             val effectiveState = when {
                                 isFailed -> MessageDeliveryState.FAILED
-                                isPending -> MessageDeliveryState.PENDING
+                                isPending && deliveryState != MessageDeliveryState.SENT_OFFLINE_SINGLE -> MessageDeliveryState.PENDING
                                 else -> deliveryState
                             }
                             when (effectiveState) {

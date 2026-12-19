@@ -190,7 +190,7 @@
     <string name="sync_service_channel_name">Sinkronisasi Latar Belakang</string>
     <string name="sync_service_channel_desc">Menjaga pesan, permintaan pertemanan, dan panggilan langsung masuk</string>
     <string name="sync_service_notif_title">Tellme aktif</string>
-    <string name="sync_service_notif_body">Menunggu pesan &amp; permintaan pertemanan masuk</string>
+    <string name="sync_service_notif_body">Realtime</string>
     <string name="call_logs_tab_chats">Percakapan</string>
     <string name="call_logs_tab_history">Log Panggilan</string>
     <string name="call_logs_empty_title">Belum ada riwayat panggilan</string>
