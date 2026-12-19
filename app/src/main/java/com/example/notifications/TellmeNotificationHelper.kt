@@ -167,7 +167,9 @@ object TellmeNotificationHelper {
 
         runCatching {
             val intent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_NEW_TASK
                 if (!chatId.isNullOrBlank()) putExtra("chatId", chatId)
                 if (!senderUid.isNullOrBlank()) putExtra("senderUid", senderUid)
             }
@@ -221,7 +223,11 @@ object TellmeNotificationHelper {
 
         runCatching {
             val intent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                putExtra("target_tab", "friends")
+                putExtra("open_requests", true)
             }
             val pendingIntent = PendingIntent.getActivity(
                 context,
@@ -269,7 +275,11 @@ object TellmeNotificationHelper {
 
         runCatching {
             val intent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                putExtra("target_tab", "friends")
+                putExtra("open_requests", true)
             }
             val pendingIntent = PendingIntent.getActivity(
                 context,
@@ -310,9 +320,11 @@ object TellmeNotificationHelper {
         callRingtone: TellmeRingtone = TellmeRingtone.DEFAULT_CALL,
         isVideoCall: Boolean = false,
         notificationId: Int = 9001,
-        silentInNotification: Boolean = false
+        silentInNotification: Boolean = false,
+        callId: String = ""
     ) {
         if (!canPostNotifications(context)) return
+        if (callId.isNotBlank() && CallNotificationDismissReceiver.isDismissed(callId)) return
 
         ensureChannels(context, callRingtone = callRingtone)
 
@@ -327,6 +339,16 @@ object TellmeNotificationHelper {
                 context,
                 notificationId,
                 intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val dismissIntent = Intent(context, CallNotificationDismissReceiver::class.java).apply {
+                action = CallNotificationDismissReceiver.ACTION_DISMISS_CALL_NOTIF
+                putExtra(CallNotificationDismissReceiver.EXTRA_CALL_ID, callId)
+            }
+            val dismissPendingIntent = PendingIntent.getBroadcast(
+                context,
+                notificationId + 1,
+                dismissIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
@@ -345,8 +367,9 @@ object TellmeNotificationHelper {
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setVibrate(longArrayOf(0L, 450L, 250L, 450L))
-                .setOngoing(true)
+                .setOngoing(false)
                 .setAutoCancel(true)
+                .setDeleteIntent(dismissPendingIntent)
                 .setContentIntent(pendingIntent)
                 .setFullScreenIntent(pendingIntent, true)
 

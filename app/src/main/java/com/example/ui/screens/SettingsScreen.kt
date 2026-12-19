@@ -144,6 +144,7 @@ fun SettingsScreen(
     var verifySecretInput by remember { mutableStateOf("") }
     var verifySecretError by remember { mutableStateOf<String?>(null) }
     var pendingDriveAction by remember { mutableStateOf<PendingDriveAction?>(null) }
+    var lastDriveAccessToken by remember { mutableStateOf<String?>(null) }
 
     val driveAuthLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
@@ -156,6 +157,7 @@ fun SettingsScreen(
         val tokenRes = GoogleDriveBackupHelper.extractAccessTokenFromIntent(activity, activityResult.data)
         tokenRes.fold(
             onSuccess = { token ->
+                lastDriveAccessToken = token
                 when (action) {
                     PendingDriveAction.BACKUP -> onRunDriveBackup(token)
                     PendingDriveAction.RESTORE -> onRunDriveRestore(token)
@@ -178,6 +180,7 @@ fun SettingsScreen(
                     onSuccess = { outcome ->
                         when (outcome) {
                             is DriveAuthOutcome.Authorized -> {
+                                lastDriveAccessToken = outcome.accessToken
                                 when (action) {
                                     PendingDriveAction.BACKUP -> onRunDriveBackup(outcome.accessToken)
                                     PendingDriveAction.RESTORE -> onRunDriveRestore(outcome.accessToken)
@@ -199,6 +202,15 @@ fun SettingsScreen(
                     }
                 )
             }
+        }
+    }
+
+    val reloginAndRetryDrive: (PendingDriveAction) -> Unit = { action ->
+        val oldToken = lastDriveAccessToken
+        lastDriveAccessToken = null
+        scope.launch {
+            GoogleDriveBackupHelper.clearAccessToken(context, oldToken)
+            startDriveFlow(action)
         }
     }
 
@@ -518,18 +530,68 @@ fun SettingsScreen(
                         }
 
                         if (!driveStatusMessage.isNullOrBlank()) {
+                            val isDriveError = driveStatusMessage.contains("403", ignoreCase = true) ||
+                                driveStatusMessage.contains("Gagal", ignoreCase = true) ||
+                                driveStatusMessage.contains("error", ignoreCase = true) ||
+                                driveStatusMessage.contains("ditolak", ignoreCase = true) ||
+                                driveStatusMessage.contains("kosong", ignoreCase = true)
+                            val is403 = driveStatusMessage.contains("403", ignoreCase = true)
                             Spacer(modifier = Modifier.height(8.dp))
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = TellmeThemeColors.softMint,
-                                modifier = Modifier.fillMaxWidth()
+                                color = if (isDriveError) {
+                                    TellmeErrorRed.copy(alpha = 0.12f)
+                                } else {
+                                    TellmeThemeColors.softMint
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (isDriveError) {
+                                            Modifier.border(
+                                                1.dp,
+                                                TellmeErrorRed.copy(alpha = 0.35f),
+                                                RoundedCornerShape(12.dp)
+                                            )
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
                             ) {
-                                Text(
-                                    text = driveStatusMessage,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = TellmeThemeColors.textPrimary,
-                                    modifier = Modifier.padding(10.dp)
-                                )
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = driveStatusMessage,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (isDriveError) TellmeErrorRed else TellmeThemeColors.textPrimary
+                                    )
+                                    if (is403) {
+                                        Text(
+                                            text = "Pastikan Google Drive API aktif & SHA-1 APK terdaftar di OAuth Client Android (project tellme-a51e3).",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TellmeThemeColors.textSecondary
+                                        )
+                                    }
+                                    if (isDriveError) {
+                                        OutlinedButton(
+                                            onClick = { reloginAndRetryDrive(PendingDriveAction.BACKUP) },
+                                            enabled = !isDriveBusy,
+                                            shape = RoundedCornerShape(14.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                                .testTag("settings_drive_relogin_button")
+                                        ) {
+                                            Text(
+                                                text = "Login ulang Google",
+                                                color = TellmeErrorRed,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
 

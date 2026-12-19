@@ -14,7 +14,8 @@ data class OfflineSnapshot(
     val callLogs: List<CallLogEntry> = emptyList(),
     val privateChats: Map<String, List<PrivateMessage>> = emptyMap(),
     val groupChats: Map<String, List<PrivateMessage>> = emptyMap(),
-    val privateChatTimestamps: Map<String, Long> = emptyMap()
+    val privateChatTimestamps: Map<String, Long> = emptyMap(),
+    val privateChatUnreadCounts: Map<String, Int> = emptyMap()
 )
 
 class TellmeOfflineCache(private val context: Context) {
@@ -93,6 +94,15 @@ class TellmeOfflineCache(private val context: Context) {
                     if (v > 0L) put(k, v)
                 }
             }
+            val privateChatUnreadCounts = buildMap {
+                val obj = root.optJSONObject("privateChatUnreadCounts") ?: JSONObject()
+                val iter = obj.keys()
+                while (iter.hasNext()) {
+                    val k = iter.next()
+                    val v = obj.optInt(k, 0)
+                    if (v > 0) put(k, v)
+                }
+            }
             OfflineSnapshot(
                 user = user,
                 friends = friends,
@@ -100,7 +110,8 @@ class TellmeOfflineCache(private val context: Context) {
                 callLogs = callLogs,
                 privateChats = privateChats,
                 groupChats = groupChats,
-                privateChatTimestamps = privateChatTimestamps
+                privateChatTimestamps = privateChatTimestamps,
+                privateChatUnreadCounts = privateChatUnreadCounts
             )
         }.getOrNull()
     }
@@ -140,6 +151,12 @@ class TellmeOfflineCache(private val context: Context) {
                 if (ts > prev) merged[friendUid] = ts
             }
             current.copy(privateChatTimestamps = merged)
+        }
+    }
+
+    suspend fun savePrivateChatUnreadCounts(uid: String, counts: Map<String, Int>) {
+        updateSnapshot(uid) { current ->
+            current.copy(privateChatUnreadCounts = counts.filterValues { it > 0 })
         }
     }
 
@@ -187,6 +204,14 @@ class TellmeOfflineCache(private val context: Context) {
                         JSONObject().apply {
                             next.privateChatTimestamps.forEach { (friendUid, ts) ->
                                 if (ts > 0L) put(friendUid, ts)
+                            }
+                        }
+                    )
+                    put(
+                        "privateChatUnreadCounts",
+                        JSONObject().apply {
+                            next.privateChatUnreadCounts.forEach { (friendUid, count) ->
+                                if (count > 0) put(friendUid, count)
                             }
                         }
                     )
@@ -252,6 +277,15 @@ class TellmeOfflineCache(private val context: Context) {
                         val k = iter.next()
                         val v = obj.optLong(k, 0L)
                         if (v > 0L) put(k, v)
+                    }
+                },
+                privateChatUnreadCounts = buildMap {
+                    val obj = root.optJSONObject("privateChatUnreadCounts") ?: JSONObject()
+                    val iter = obj.keys()
+                    while (iter.hasNext()) {
+                        val k = iter.next()
+                        val v = obj.optInt(k, 0)
+                        if (v > 0) put(k, v)
                     }
                 }
             )

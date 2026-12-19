@@ -37,6 +37,7 @@ import com.example.data.VoipCallSession
 import com.example.data.VoipCallStatus
 import com.example.data.VoipCallType
 import com.example.data.resolveMessageDeliveryState
+import com.example.notifications.CallNotificationDismissReceiver
 import com.example.notifications.TellmeNotificationHelper
 import com.example.notifications.TellmeSoundPlayer
 import com.example.voip.TellmeVoipEngine
@@ -110,6 +111,7 @@ data class TellmeUiState(
     val hiddenRecentChatUids: Set<String> = emptySet(),
     val privateChatSearchIndex: Map<String, String> = emptyMap(),
     val privateChatLastTimestamp: Map<String, Long> = emptyMap(),
+    val privateChatUnreadCounts: Map<String, Int> = emptyMap(),
 
     // Google Drive Cloud Backup & Restore
     val isDriveBusy: Boolean = false,
@@ -206,6 +208,8 @@ class ChatViewModel @JvmOverloads constructor(
     private var activePrivateInitialBatchDone = false
     private var pendingNotificationChatId: String? = null
     private var pendingNotificationSenderUid: String? = null
+    private var pendingNotificationTab: String? = null
+    private var pendingOpenRequests: Boolean = false
     private var activeAuthUid: String? = null
     private var hiddenMessagesJob: Job? = null
     private var hiddenRecentChatsJob: Job? = null
@@ -652,6 +656,7 @@ class ChatViewModel @JvmOverloads constructor(
                         hiddenRecentChatUids = it.hiddenRecentChatUids + localHiddenRecent,
                         privateChatSearchIndex = cachedSearchIndex,
                         privateChatLastTimestamp = cachedTimestamps,
+                        privateChatUnreadCounts = cached.privateChatUnreadCounts,
                         isOnline = false,
                         isOfflineMode = true,
                         showProfileCreatedBanner = false,
@@ -665,6 +670,7 @@ class ChatViewModel @JvmOverloads constructor(
                         hiddenRecentChatUids = it.hiddenRecentChatUids + localHiddenRecent,
                         privateChatSearchIndex = cachedSearchIndex,
                         privateChatLastTimestamp = cachedTimestamps,
+                        privateChatUnreadCounts = cached?.privateChatUnreadCounts.orEmpty(),
                         profileLoadError = null
                     )
                 }
@@ -1602,6 +1608,8 @@ class ChatViewModel @JvmOverloads constructor(
 
                 if (!pendingNotificationChatId.isNullOrBlank() || !pendingNotificationSenderUid.isNullOrBlank()) {
                     handleNotificationChatIntent(pendingNotificationChatId, pendingNotificationSenderUid)
+                } else if (!pendingNotificationTab.isNullOrBlank() || pendingOpenRequests) {
+                    handleNotificationTabIntent(pendingNotificationTab, pendingOpenRequests)
                 }
             },
             onFailure = {
@@ -2464,6 +2472,34 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    fun handleNotificationTabIntent(targetTab: String?, openRequests: Boolean) {
+        val cleanTab = targetTab?.trim()?.lowercase().orEmpty()
+        if (cleanTab.isBlank() && !openRequests) return
+        val user = _uiState.value.currentUser
+        if (user == null) {
+            pendingNotificationTab = cleanTab
+            pendingOpenRequests = openRequests
+            return
+        }
+        pendingNotificationTab = null
+        pendingOpenRequests = false
+        val destination = when {
+            openRequests || cleanTab == "friends" || cleanTab == "requests" -> MainTab.FRIENDS
+            cleanTab == "groups" -> MainTab.GROUPS
+            else -> MainTab.CHATS
+        }
+        detachActivePrivateChatListeners()
+        _uiState.update {
+            it.copy(
+                selectedTab = destination,
+                showSettings = false,
+                showMyProfile = false,
+                activePrivateFriend = null,
+                activeGroup = null
+            )
+        }
+    }
+
     private fun detachActivePrivateChatListeners() {
         activePrivateChatJob?.cancel()
         activePrivateChatJob = null
@@ -2632,6 +2668,7 @@ class ChatViewModel @JvmOverloads constructor(
                 showSettings = false,
                 showMyProfile = false,
                 hiddenRecentChatUids = it.hiddenRecentChatUids - friend.uid,
+                privateChatUnreadCounts = it.privateChatUnreadCounts - friend.uid,
                 privateMessages = emptyList(),
                 privateMessageInput = "",
                 isInitialPrivateLoading = true,
@@ -2645,6 +2682,7 @@ class ChatViewModel @JvmOverloads constructor(
         attachActivePrivateChatListeners(user, friend)
         viewModelScope.launch {
             preferences.unhideRecentChatForUser(user.uid, friend.uid)
+            offlineCache.savePrivateChatUnreadCounts(user.uid, _uiState.value.privateChatUnreadCounts)
             val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
             val cachedMsgs = offlineCache.loadSnapshot(user.uid)?.privateChats?.get(roomId)
             val hiddenSet = _uiState.value.hiddenMessageIds
@@ -2995,7 +3033,10 @@ class ChatViewModel @JvmOverloads constructor(
                                 body = notifBody,
                                 notificationId = 2000 + friend.uid.hashCode(),
                                 ringtone = _uiState.value.selectedRingtone,
-                                silentInNotification = false
+                                silentInNotification = false,
+                                chatId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid),
+                                senderUid = friend.uid,
+                                useTellmeChatChannel = true
                             )
                         }
                     }
@@ -3086,19 +3127,30 @@ class ChatViewModel @JvmOverloads constructor(
                         preferences.unhideRecentChatForUser(user.uid, friend.uid)
                         _uiState.update { it.copy(hiddenRecentChatUids = it.hiddenRecentChatUids - friend.uid) }
                     }
+                    var updatedUnreadCounts: Map<String, Int> = emptyMap()
+                    _uiState.update { state ->
+                        val nextCount = (state.privateChatUnreadCounts[friend.uid] ?: 0) + incoming.size
+                        updatedUnreadCounts = state.privateChatUnreadCounts + (friend.uid to nextCount)
+                        state.copy(privateChatUnreadCounts = updatedUnreadCounts)
+                    }
+                    offlineCache.savePrivateChatUnreadCounts(user.uid, updatedUnreadCounts)
                     if (!user.stealthMode) {
                         val maxTs = incoming.maxOfOrNull { it.timestampMillis } ?: System.currentTimeMillis()
                         repository.markPrivateChatDelivered(user.uid, friend.uid, maxTs)
                     }
                     val notifTitle = "Pesan dari ${friend.username}"
                     val notifBody = latest.text.ifBlank { attachmentSummary(latest.attachment) }
+                    val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
                     TellmeNotificationHelper.showIncomingMessageNotification(
                         context = appCtx,
                         title = notifTitle,
                         body = notifBody,
                         notificationId = 2000 + friend.uid.hashCode(),
                         ringtone = ringtone,
-                        silentInNotification = isAppInForeground
+                        silentInNotification = isAppInForeground,
+                        chatId = roomId,
+                        senderUid = friend.uid,
+                        useTellmeChatChannel = true
                     )
                     if (isAppInForeground) {
                         TellmeSoundPlayer.playIncomingMessageTone(appCtx, ringtone)
@@ -3398,12 +3450,14 @@ class ChatViewModel @JvmOverloads constructor(
         startActiveCallObserver(user, incoming.callId)
         val appCtx = getApplication<Application>().applicationContext
         val callRingtone = _uiState.value.selectedCallRingtone
+        if (CallNotificationDismissReceiver.isDismissed(incoming.callId)) return
         TellmeNotificationHelper.showIncomingCallNotification(
             context = appCtx,
             callerName = incoming.callerName,
             callRingtone = callRingtone,
             isVideoCall = isVideo,
-            silentInNotification = true
+            silentInNotification = true,
+            callId = incoming.callId
         )
         showTopBanner(
             InAppBannerAlert(
@@ -3437,6 +3491,7 @@ class ChatViewModel @JvmOverloads constructor(
                 getApplication<Application>().applicationContext,
                 9001
             )
+            CallNotificationDismissReceiver.clearDismissed(currentCall.callId)
             dismissTopBannerAlert()
             recordCallLogIfNeeded(currentCall, user.uid, remote?.status)
             voipEngine.stop()

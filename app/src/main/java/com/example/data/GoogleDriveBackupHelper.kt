@@ -1,7 +1,9 @@
 package com.example.data
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
@@ -69,6 +71,35 @@ object GoogleDriveBackupHelper {
         }
     }
 
+    suspend fun clearAccessToken(context: Context, accessToken: String?) = withContext(Dispatchers.IO) {
+        if (accessToken.isNullOrBlank()) return@withContext
+        runCatching { GoogleAuthUtil.clearToken(context, accessToken) }
+    }
+
+    private fun parseDriveErrorMessage(code: Int, rawBody: String, fallbackPrefix: String): String {
+        val detail = runCatching {
+            val errObj = JSONObject(rawBody).optJSONObject("error")
+            val msg = errObj?.optString("message").orEmpty().trim()
+            val reason = errObj?.optJSONArray("errors")
+                ?.optJSONObject(0)
+                ?.optString("reason")
+                .orEmpty()
+                .trim()
+            when {
+                msg.isNotBlank() && reason.isNotBlank() -> "$msg ($reason)"
+                msg.isNotBlank() -> msg
+                reason.isNotBlank() -> reason
+                else -> rawBody.trim().take(200)
+            }
+        }.getOrElse { rawBody.trim().take(200) }
+
+        return if (detail.isNotBlank()) {
+            "$fallbackPrefix (HTTP $code): $detail"
+        } else {
+            "$fallbackPrefix (HTTP $code)"
+        }
+    }
+
     suspend fun uploadEncryptedBackup(
         accessToken: String,
         encryptedPayloadJson: String
@@ -116,7 +147,7 @@ object GoogleDriveBackupHelper {
             client.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val errText = resp.body?.string().orEmpty()
-                    throw IOException("Google Drive HTTP ${resp.code}: $errText")
+                    throw IOException(parseDriveErrorMessage(resp.code, errText, "Gagal mengunggah backup Google Drive"))
                 }
             }
             Result.success(Unit)
@@ -141,7 +172,8 @@ object GoogleDriveBackupHelper {
 
                 client.newCall(request).execute().use { resp ->
                     if (!resp.isSuccessful) {
-                        throw IOException("Gagal mengunduh backup (HTTP ${resp.code})")
+                        val errText = resp.body?.string().orEmpty()
+                        throw IOException(parseDriveErrorMessage(resp.code, errText, "Gagal mengunduh backup Google Drive"))
                     }
                     val content = resp.body?.string().orEmpty()
                     if (content.isBlank()) {
@@ -164,7 +196,8 @@ object GoogleDriveBackupHelper {
             .build()
         client.newCall(request).execute().use { resp ->
             if (!resp.isSuccessful) {
-                throw IOException("Gagal memeriksa Google Drive (HTTP ${resp.code})")
+                val errText = resp.body?.string().orEmpty()
+                throw IOException(parseDriveErrorMessage(resp.code, errText, "Gagal memeriksa Google Drive"))
             }
             val body = resp.body?.string().orEmpty()
             val files = JSONObject(body).optJSONArray("files") ?: return null

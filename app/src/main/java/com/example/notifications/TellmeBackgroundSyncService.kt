@@ -189,19 +189,28 @@ class TellmeBackgroundSyncService : Service() {
             // 1. Incoming calls while idle / screen off
             launch {
                 repository.observeIncomingCall(uid).collect { call ->
-                    if (call != null &&
-                        call.status == VoipCallStatus.RINGING &&
-                        call.callId != lastNotifiedCallId
-                    ) {
-                        lastNotifiedCallId = call.callId
-                        val callTone = runCatching { preferences.selectedCallRingtoneFlow.first() }
-                            .getOrDefault(TellmeRingtone.DEFAULT_CALL)
-                        TellmeNotificationHelper.showIncomingCallNotification(
-                            context = applicationContext,
-                            callerName = call.callerName,
-                            callRingtone = callTone,
-                            isVideoCall = call.callType == VoipCallType.VIDEO
-                        )
+                    if (call != null && call.status == VoipCallStatus.RINGING) {
+                        if (call.callId != lastNotifiedCallId &&
+                            !CallNotificationDismissReceiver.isDismissed(call.callId)
+                        ) {
+                            lastNotifiedCallId = call.callId
+                            val callTone = runCatching { preferences.selectedCallRingtoneFlow.first() }
+                                .getOrDefault(TellmeRingtone.DEFAULT_CALL)
+                            TellmeNotificationHelper.showIncomingCallNotification(
+                                context = applicationContext,
+                                callerName = call.callerName,
+                                callRingtone = callTone,
+                                isVideoCall = call.callType == VoipCallType.VIDEO,
+                                callId = call.callId
+                            )
+                        }
+                    } else {
+                        TellmeSoundPlayer.stopCallRingTone()
+                        TellmeNotificationHelper.cancelNotification(applicationContext, 9001)
+                        if (lastNotifiedCallId.isNotBlank()) {
+                            CallNotificationDismissReceiver.clearDismissed(lastNotifiedCallId)
+                            lastNotifiedCallId = ""
+                        }
                     }
                 }
             }

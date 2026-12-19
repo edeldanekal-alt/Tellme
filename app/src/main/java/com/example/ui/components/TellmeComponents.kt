@@ -4,12 +4,16 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.view.WindowManager
+import android.widget.MediaController
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -109,6 +113,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -122,6 +127,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
@@ -142,6 +148,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
@@ -172,7 +179,9 @@ import com.example.ui.theme.TellmeThemeColors
 import com.example.ui.theme.TellmeWallpaperGlowBottom
 import com.example.ui.theme.TellmeWallpaperGlowTop
 import com.example.ui.theme.TellmeWallpaperPattern
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
 
@@ -303,6 +312,7 @@ fun WhatsAppBubbleItem(
 ) {
     val context = LocalContext.current
     var previewImageBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var previewImageIsGif by remember { mutableStateOf(false) }
     var showActionMenu by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
 
@@ -438,26 +448,66 @@ fun WhatsAppBubbleItem(
                                     MediaAttachmentHelper.decodeBase64Bytes(attachment.dataBase64)
                                 }
                                 if (bytes != null) {
-                                    val thumbReq = remember(bytes, context) {
+                                    val isGif = remember(attachment.mimeType, attachment.fileName, bytes) {
+                                        attachment.mimeType.equals("image/gif", ignoreCase = true) ||
+                                            attachment.fileName.endsWith(".gif", ignoreCase = true) ||
+                                            MediaAttachmentHelper.isGifBytes(bytes)
+                                    }
+                                    val thumbReq = remember(bytes, context, isGif) {
                                         ImageRequest.Builder(context)
                                             .data(bytes)
-                                            .size(CoilSize(720, 720))
+                                            .apply {
+                                                if (isGif) {
+                                                    allowHardware(false)
+                                                    repeatCount(-1)
+                                                } else {
+                                                    size(CoilSize(720, 720))
+                                                }
+                                            }
                                             .crossfade(false)
                                             .build()
                                     }
-                                    SubcomposeAsyncImage(
-                                        model = thumbReq,
-                                        contentDescription = attachment.fileName,
-                                        contentScale = ContentScale.Crop,
+                                    Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(min = 140.dp, max = 230.dp)
                                             .clip(RoundedCornerShape(12.dp))
                                             .combinedClickable(
-                                                onClick = { previewImageBytes = bytes },
+                                                onClick = {
+                                                    previewImageIsGif = isGif
+                                                    previewImageBytes = bytes
+                                                },
                                                 onLongClick = { if (hasActions) showActionMenu = true }
                                             )
-                                    )
+                                    ) {
+                                        SubcomposeAsyncImage(
+                                            model = thumbReq,
+                                            contentDescription = attachment.fileName,
+                                            contentScale = if (isGif) ContentScale.Fit else ContentScale.Crop,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 140.dp, max = 230.dp)
+                                        )
+                                        if (isGif) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = Color.Black.copy(alpha = 0.62f),
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomStart)
+                                                    .padding(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = "GIF",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontWeight = FontWeight.ExtraBold,
+                                                        fontSize = 10.sp
+                                                    ),
+                                                    color = Color.White,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
                                     Spacer(modifier = Modifier.height(6.dp))
                                 }
                             }
@@ -471,19 +521,10 @@ fun WhatsAppBubbleItem(
                             }
 
                             AttachmentType.VIDEO -> {
-                                AttachmentFileCard(
-                                    icon = Icons.Rounded.Videocam,
-                                    badgeText = "VIDEO",
-                                    badgeColor = TellmeDarkGreen,
-                                    fileName = attachment.fileName.ifBlank { "Video" },
-                                    sizeBytes = attachment.sizeBytes,
-                                    onClick = {
-                                        MediaAttachmentHelper.openAttachmentWithViewer(
-                                            context,
-                                            messageId,
-                                            attachment
-                                        )
-                                    }
+                                VideoBubblePlayer(
+                                    messageId = messageId,
+                                    attachment = attachment,
+                                    onLongClick = { if (hasActions) showActionMenu = true }
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                             }
@@ -909,8 +950,22 @@ fun WhatsAppBubbleItem(
                     .background(Color.Black.copy(alpha = 0.94f))
                     .clickable { previewImageBytes = null }
             ) {
+                val fullPreviewReq = remember(previewImageBytes, previewImageIsGif, context) {
+                    previewImageBytes?.let { raw ->
+                        ImageRequest.Builder(context)
+                            .data(raw)
+                            .apply {
+                                if (previewImageIsGif) {
+                                    allowHardware(false)
+                                    repeatCount(-1)
+                                }
+                            }
+                            .crossfade(false)
+                            .build()
+                    }
+                }
                 SubcomposeAsyncImage(
-                    model = previewImageBytes,
+                    model = fullPreviewReq ?: previewImageBytes,
                     contentDescription = "Pratinjau gambar",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
@@ -2237,6 +2292,285 @@ private fun AttachmentFileCard(
                         text = "$sizeLabel • Ketuk untuk buka",
                         style = MaterialTheme.typography.labelSmall,
                         color = TellmeThemeColors.textSecondary
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun VideoBubblePlayer(
+    messageId: String,
+    attachment: ChatAttachment,
+    onLongClick: () -> Unit = {}
+) {
+    val context = LocalContext.current
+    var cachedFile by remember(messageId, attachment.dataBase64) { mutableStateOf<File?>(null) }
+    var thumbBitmap by remember(messageId, attachment.dataBase64) { mutableStateOf<Bitmap?>(null) }
+    var durationSec by remember(messageId, attachment.dataBase64) { mutableIntStateOf(attachment.durationSec) }
+    var isPlayingInline by remember(messageId) { mutableStateOf(false) }
+    var showFullscreen by remember(messageId) { mutableStateOf(false) }
+    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+    var isInlinePaused by remember(messageId) { mutableStateOf(false) }
+
+    LaunchedEffect(messageId, attachment.dataBase64) {
+        withContext(Dispatchers.IO) {
+            val file = MediaAttachmentHelper.writeAttachmentToCache(context, messageId, attachment)
+            if (file != null && file.exists()) {
+                cachedFile = file
+                val retriever = MediaMetadataRetriever()
+                runCatching {
+                    retriever.setDataSource(file.absolutePath)
+                    val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    if (frame != null) thumbBitmap = frame
+                    if (durationSec <= 0) {
+                        val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                        if (durMs > 0L) durationSec = (durMs / 1000L).toInt().coerceAtLeast(1)
+                    }
+                }
+                runCatching { retriever.release() }
+            }
+        }
+    }
+
+    DisposableEffect(messageId) {
+        onDispose {
+            runCatching { videoViewRef?.stopPlayback() }
+            videoViewRef = null
+        }
+    }
+
+    val durationLabel = remember(durationSec) {
+        if (durationSec > 0) {
+            String.format(java.util.Locale.US, "%d:%02d", durationSec / 60, durationSec % 60)
+        } else {
+            "VIDEO"
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFF0A141D),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(210.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .combinedClickable(
+                onClick = {
+                    if (cachedFile != null) {
+                        if (!isPlayingInline) {
+                            isPlayingInline = true
+                            isInlinePaused = false
+                        } else {
+                            val vv = videoViewRef
+                            if (vv != null) {
+                                if (vv.isPlaying) {
+                                    vv.pause()
+                                    isInlinePaused = true
+                                } else {
+                                    vv.start()
+                                    isInlinePaused = false
+                                }
+                            }
+                        }
+                    }
+                },
+                onLongClick = onLongClick
+            )
+            .testTag("video_bubble_$messageId")
+    ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (isPlayingInline && cachedFile != null) {
+                AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            setVideoPath(cachedFile!!.absolutePath)
+                            setOnPreparedListener { mp ->
+                                mp.isLooping = false
+                                start()
+                            }
+                            setOnCompletionListener {
+                                isPlayingInline = false
+                                isInlinePaused = false
+                            }
+                            setOnErrorListener { _, _, _ ->
+                                isPlayingInline = false
+                                isInlinePaused = false
+                                true
+                            }
+                            videoViewRef = this
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (isInlinePaused) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.58f),
+                        modifier = Modifier.size(54.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "Lanjutkan video",
+                                tint = Color.White,
+                                modifier = Modifier.size(32.dp)
+                            )
+                        }
+                    }
+                }
+            } else {
+                val bmp = thumbBitmap
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = attachment.fileName.ifBlank { "Video" },
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF10202C)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Videocam,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.35f),
+                            modifier = Modifier.size(48.dp)
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.25f))
+                )
+
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.62f),
+                    modifier = Modifier.size(56.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (cachedFile == null) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "Putar video",
+                                tint = Color.White,
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Duration / Video badge
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = Color.Black.copy(alpha = 0.65f),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Videocam,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = durationLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp
+                        ),
+                        color = Color.White
+                    )
+                }
+            }
+
+            // Fullscreen toggle button (48dp touch target)
+            if (cachedFile != null) {
+                IconButton(
+                    onClick = {
+                        runCatching { videoViewRef?.pause() }
+                        isInlinePaused = true
+                        showFullscreen = true
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .testTag("video_fullscreen_$messageId")
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.58f),
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Fullscreen,
+                                contentDescription = "Layar penuh",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showFullscreen && cachedFile != null) {
+        Dialog(
+            onDismissRequest = { showFullscreen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            val mc = MediaController(ctx)
+                            mc.setAnchorView(this)
+                            setMediaController(mc)
+                            setVideoPath(cachedFile!!.absolutePath)
+                            setOnPreparedListener { start() }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .align(Alignment.Center)
+                )
+                IconButton(
+                    onClick = { showFullscreen = false },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(16.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Tutup",
+                        tint = Color.White
                     )
                 }
             }

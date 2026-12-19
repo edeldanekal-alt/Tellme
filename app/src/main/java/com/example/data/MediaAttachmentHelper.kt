@@ -60,7 +60,13 @@ object MediaAttachmentHelper {
         return false
     }
 
-    private const val MAX_GIF_PROFILE_BYTES = 1_600_000L
+    private const val MAX_GIF_PROFILE_BYTES = 5L * 1024L * 1024L // 5 MB max for animated GIF avatar
+
+    fun isGifBytes(bytes: ByteArray?): Boolean {
+        if (bytes == null || bytes.size < 6) return false
+        val sig = String(bytes, 0, 6, Charsets.US_ASCII)
+        return sig == "GIF87a" || sig == "GIF89a"
+    }
 
     fun isGifUri(context: Context, uri: Uri): Boolean {
         val mime = context.contentResolver.getType(uri).orEmpty()
@@ -109,7 +115,7 @@ object MediaAttachmentHelper {
                         total += read
                         if (total > MAX_GIF_PROFILE_BYTES) {
                             return@withContext Result.failure(
-                                IllegalArgumentException("Ukuran animasi GIF profil maksimal 1.6 MB")
+                                IllegalArgumentException("Ukuran GIF maksimal 5MB")
                             )
                         }
                         buffer.write(chunk, 0, read)
@@ -147,6 +153,37 @@ object MediaAttachmentHelper {
     suspend fun encodeImageAttachment(context: Context, uri: Uri): Result<ChatAttachment> =
         withContext(Dispatchers.IO) {
             try {
+                val isGif = isGifUri(context, uri)
+                if (isGif) {
+                    val rawName = queryDisplayName(context, uri) ?: "animasi_${System.currentTimeMillis()}.gif"
+                    val name = if (rawName.endsWith(".gif", ignoreCase = true)) rawName else "$rawName.gif"
+                    val gifBytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                        val buffer = ByteArrayOutputStream()
+                        val chunk = ByteArray(16 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val read = input.read(chunk)
+                            if (read <= 0) break
+                            total += read
+                            if (total > MAX_ATTACHMENT_BYTES) {
+                                return@withContext Result.failure(IllegalArgumentException("max 30mb"))
+                            }
+                            buffer.write(chunk, 0, read)
+                        }
+                        buffer.toByteArray()
+                    } ?: return@withContext Result.failure(IllegalStateException("Gagal membaca GIF"))
+                    val b64 = Base64.encodeToString(gifBytes, Base64.NO_WRAP)
+                    return@withContext Result.success(
+                        ChatAttachment(
+                            type = AttachmentType.IMAGE,
+                            fileName = name,
+                            mimeType = "image/gif",
+                            dataBase64 = b64,
+                            sizeBytes = gifBytes.size.toLong()
+                        )
+                    )
+                }
+
                 val name = queryDisplayName(context, uri) ?: "gambar_${System.currentTimeMillis()}.jpg"
                 val bytes = compressBitmapFromUri(context, uri, maxDim = 900, quality = 75)
                     ?: return@withContext Result.failure(IllegalStateException("Gagal memproses gambar"))

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -462,6 +463,7 @@ fun HomeScreen(
                     hiddenRecentChatUids = uiState.hiddenRecentChatUids,
                     chatSearchIndex = uiState.privateChatSearchIndex,
                     lastMessageTimestamps = uiState.privateChatLastTimestamp,
+                    unreadCounts = uiState.privateChatUnreadCounts,
                     incomingGroupInvitesCount = uiState.incomingGroupInvites.size,
                     callLogs = uiState.callLogs,
                     isLoadingFriends = uiState.isLoadingFriends,
@@ -530,6 +532,7 @@ private fun ChatsTabContent(
     hiddenRecentChatUids: Set<String>,
     chatSearchIndex: Map<String, String>,
     lastMessageTimestamps: Map<String, Long>,
+    unreadCounts: Map<String, Int> = emptyMap(),
     incomingGroupInvitesCount: Int,
     callLogs: List<CallLogEntry>,
     isLoadingFriends: Boolean,
@@ -1134,6 +1137,7 @@ private fun ChatsTabContent(
                     val isSelected = friend.uid in selectedRecentUids
                     FriendChatListRow(
                         friend = friend,
+                        unreadCount = unreadCounts[friend.uid] ?: 0,
                         isSelectionMode = isSelectionMode,
                         isSelected = isSelected,
                         onClick = {
@@ -1360,6 +1364,7 @@ private fun CallLogListRow(
 @Composable
 private fun FriendChatListRow(
     friend: TellmeUser,
+    unreadCount: Int = 0,
     isSelectionMode: Boolean = false,
     isSelected: Boolean = false,
     onClick: () -> Unit,
@@ -1422,15 +1427,45 @@ private fun FriendChatListRow(
         }
         Spacer(modifier = Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = friend.username,
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontWeight = FontWeight.Bold
-                ),
-                color = TellmeThemeColors.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = friend.username,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = TellmeThemeColors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (unreadCount > 0) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        shape = CircleShape,
+                        color = TellmeErrorRed,
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 22.dp, minHeight = 22.dp)
+                            .testTag("unread_badge_${friend.username}")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (unreadCount > 99) "99+" else unreadCount.toString(),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = Color.White,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = "${friend.nama.ifBlank { friend.username }} • ${if (friendOnline) "Online" else "Offline"}",
