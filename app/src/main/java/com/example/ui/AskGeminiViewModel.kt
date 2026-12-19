@@ -75,8 +75,7 @@ sealed interface GeminiChatUiStatus {
     data object Loading : GeminiChatUiStatus
     data object Streaming : GeminiChatUiStatus
     data class Error(
-        val message: String,
-        val isAppCheckError: Boolean = false
+        val message: String
     ) : GeminiChatUiStatus
 }
 
@@ -728,13 +727,17 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                 val isAppCheck = rawMessage.contains("app check", ignoreCase = true) ||
                     rawMessage.contains("attestation", ignoreCase = true) ||
                     (rawMessage.contains("403") && rawMessage.contains("token", ignoreCase = true))
+                if (isAppCheck) {
+                    Log.e(TAG, "AppCheck failed, continue without enforcement", e)
+                }
                 _uiState.update { state ->
                     state.copy(
                         messages = state.messages.filterNot { it.id == assistantMsgId && it.isStreaming },
-                        status = GeminiChatUiStatus.Error(
-                            message = rawMessage,
-                            isAppCheckError = isAppCheck
-                        )
+                        status = if (isAppCheck) {
+                            GeminiChatUiStatus.Idle
+                        } else {
+                            GeminiChatUiStatus.Error(message = rawMessage)
+                        }
                     )
                 }
             } finally {

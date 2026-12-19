@@ -125,6 +125,8 @@ fun PrivateChatScreen(
     messageInput: String,
     isSending: Boolean,
     isInitialLoading: Boolean,
+    isLoadingOlderMessages: Boolean = false,
+    hasMoreOlderMessages: Boolean = false,
     isFriendTyping: Boolean = false,
     isOnline: Boolean = true,
     chatBackground: ChatBackgroundStyle = ChatBackgroundStyle.DEFAULT,
@@ -134,6 +136,8 @@ fun PrivateChatScreen(
     onAppendEmoji: (String) -> Unit,
     onBackspaceEmoji: () -> Unit,
     onSendClick: () -> Unit,
+    onRetryMessage: (String) -> Unit = {},
+    onLoadOlderMessages: () -> Unit = {},
     onSendMediaAttachment: (Uri, AttachmentType) -> Unit,
     onSendVoiceNote: (File, Int) -> Unit,
     onSaveAttachment: (String, ChatAttachment) -> Unit,
@@ -617,6 +621,13 @@ fun PrivateChatScreen(
                     }
 
                     else -> {
+                        // Load previous 50 messages when scrolling up to the top
+                        LaunchedEffect(listState.firstVisibleItemIndex, hasMoreOlderMessages, isLoadingOlderMessages) {
+                            if (listState.firstVisibleItemIndex == 0 && hasMoreOlderMessages && !isLoadingOlderMessages) {
+                                onLoadOlderMessages()
+                            }
+                        }
+
                         LazyColumn(
                             state = listState,
                             modifier = Modifier
@@ -625,6 +636,22 @@ fun PrivateChatScreen(
                             contentPadding = PaddingValues(10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            if (isLoadingOlderMessages) {
+                                item(key = "loading_older_indicator") {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            strokeWidth = 2.dp,
+                                            color = TellmeThemeColors.accentDarkOrMint
+                                        )
+                                    }
+                                }
+                            }
                             items(
                                 items = visibleMessages,
                                 key = { it.id }
@@ -641,14 +668,20 @@ fun PrivateChatScreen(
                                     formattedTime = msg.formattedTime,
                                     isMine = isMine,
                                     isPending = msg.isPending,
+                                    isFailed = msg.isFailed,
                                     showSenderName = false,
                                     attachment = msg.attachment,
                                     deliveryState = msg.deliveryState,
                                     canDeleteForEveryone = isMine,
                                     isSelectionMode = isSelectionMode,
                                     isSelected = msg.id in selectedMessageIds,
+                                    onRetryClick = if (msg.isFailed) {
+                                        { onRetryMessage(msg.id) }
+                                    } else {
+                                        null
+                                    },
                                     onToggleSelect = {
-                                        if (!msg.isPending) {
+                                        if (!msg.isPending && !msg.isFailed) {
                                             selectedMessageIds = if (msg.id in selectedMessageIds) {
                                                 selectedMessageIds - msg.id
                                             } else {

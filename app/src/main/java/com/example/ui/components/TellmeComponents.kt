@@ -61,6 +61,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Group
@@ -277,16 +278,18 @@ fun WhatsAppBubbleItem(
     formattedTime: String,
     isMine: Boolean,
     isPending: Boolean,
+    isFailed: Boolean = false,
     showSenderName: Boolean,
     attachment: ChatAttachment? = null,
-    deliveryState: MessageDeliveryState = if (isPending) {
-        MessageDeliveryState.PENDING
-    } else {
-        MessageDeliveryState.DELIVERED_DOUBLE_GRAY
+    deliveryState: MessageDeliveryState = when {
+        isFailed -> MessageDeliveryState.FAILED
+        isPending -> MessageDeliveryState.PENDING
+        else -> MessageDeliveryState.DELIVERED_DOUBLE_GRAY
     },
     canDeleteForEveryone: Boolean = isMine,
     isSelectionMode: Boolean = false,
     isSelected: Boolean = false,
+    onRetryClick: (() -> Unit)? = null,
     onToggleSelect: (() -> Unit)? = null,
     onEnterSelectionMode: (() -> Unit)? = null,
     onSaveAttachment: ((String, ChatAttachment) -> Unit)? = null,
@@ -608,37 +611,86 @@ fun WhatsAppBubbleItem(
                         )
                         if (isMine) {
                             Spacer(modifier = Modifier.width(4.dp))
-                            val effectiveState = if (isPending) MessageDeliveryState.PENDING else deliveryState
-                            val (tickIcon, tickTint, tickDesc) = when (effectiveState) {
-                                MessageDeliveryState.PENDING -> Triple(
-                                    Icons.Rounded.Schedule,
-                                    TellmeThemeColors.textSecondary,
-                                    "Mengirim"
-                                )
-                                MessageDeliveryState.SENT_OFFLINE_SINGLE -> Triple(
-                                    Icons.Rounded.Done,
-                                    TellmeThemeColors.textSecondary,
-                                    "Terkirim (penerima offline atau mode stealth)"
-                                )
-                                MessageDeliveryState.DELIVERED_DOUBLE_GRAY -> Triple(
-                                    Icons.Rounded.DoneAll,
-                                    TellmeThemeColors.textSecondary,
-                                    "Terkirim, belum dibaca"
-                                )
-                                MessageDeliveryState.READ_DOUBLE_BLUE -> Triple(
-                                    Icons.Rounded.DoneAll,
-                                    TellmeReadTickBlue,
-                                    "Sudah dibaca"
-                                )
+                            val effectiveState = when {
+                                isFailed -> MessageDeliveryState.FAILED
+                                isPending -> MessageDeliveryState.PENDING
+                                else -> deliveryState
                             }
-                            Icon(
-                                imageVector = tickIcon,
-                                contentDescription = tickDesc,
-                                tint = tickTint,
-                                modifier = Modifier
-                                    .size(15.dp)
-                                    .testTag("msg_tick_${effectiveState.name}")
-                            )
+                            when (effectiveState) {
+                                MessageDeliveryState.PENDING -> {
+                                    Text(
+                                        text = "Mengirim…",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = TellmeThemeColors.textSecondary
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Icon(
+                                        imageVector = Icons.Rounded.Schedule,
+                                        contentDescription = "Mengirim",
+                                        tint = TellmeThemeColors.textSecondary,
+                                        modifier = Modifier
+                                            .size(14.dp)
+                                            .testTag("msg_tick_PENDING")
+                                    )
+                                }
+                                MessageDeliveryState.FAILED -> {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clickable(enabled = onRetryClick != null) {
+                                                onRetryClick?.invoke()
+                                            }
+                                            .testTag("msg_retry_failed")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ErrorOutline,
+                                            contentDescription = "Gagal - klik untuk kirim ulang",
+                                            tint = TellmeErrorRed,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = "Gagal - klik kirim ulang",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            ),
+                                            color = TellmeErrorRed
+                                        )
+                                    }
+                                }
+                                MessageDeliveryState.SENT_OFFLINE_SINGLE -> {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Done,
+                                        contentDescription = "Terkirim",
+                                        tint = TellmeThemeColors.textSecondary,
+                                        modifier = Modifier
+                                            .size(15.dp)
+                                            .testTag("msg_tick_SENT_OFFLINE_SINGLE")
+                                    )
+                                }
+                                MessageDeliveryState.DELIVERED_DOUBLE_GRAY -> {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DoneAll,
+                                        contentDescription = "Terkirim, belum dibaca",
+                                        tint = TellmeThemeColors.textSecondary,
+                                        modifier = Modifier
+                                            .size(15.dp)
+                                            .testTag("msg_tick_DELIVERED_DOUBLE_GRAY")
+                                    )
+                                }
+                                MessageDeliveryState.READ_DOUBLE_BLUE -> {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DoneAll,
+                                        contentDescription = "Sudah dibaca",
+                                        tint = TellmeReadTickBlue,
+                                        modifier = Modifier
+                                            .size(15.dp)
+                                            .testTag("msg_tick_READ_DOUBLE_BLUE")
+                                    )
+                                }
+                            }
                         }
                     }
                 }

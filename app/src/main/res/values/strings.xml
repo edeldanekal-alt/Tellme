@@ -115,9 +115,6 @@
     <string name="ask_gemini_empty_subtitle">Ask anything, translate text, draft replies, or brainstorm ideas right inside Tellme.</string>
     <string name="ask_gemini_thinking">Gemini is thinking…</string>
     <string name="ask_gemini_input_placeholder">Ask Gemini anything…</string>
-    <string name="ask_gemini_app_check_debug_hint">Firebase App Check token is not registered for this device yet. Copy this debug token and add it in Firebase Console → App Check → Apps → Manage debug tokens:</string>
-    <string name="ask_gemini_copy_debug_token">Copy Debug Token</string>
-    <string name="ask_gemini_debug_token_copied">Debug token copied</string>
     <string name="ask_gemini_new_chat">New Chat</string>
     <string name="ask_gemini_history">Chat History</string>
     <string name="ask_gemini_history_empty">No saved Gemini chats yet</string>

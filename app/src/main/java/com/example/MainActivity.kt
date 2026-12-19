@@ -180,12 +180,25 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingNotificationIntent(intent)
+    }
+
+    private fun handleIncomingNotificationIntent(intent: android.content.Intent?) {
+        val chatId = intent?.getStringExtra("chatId")
+        val senderUid = intent?.getStringExtra("senderUid")
+        if (!chatId.isNullOrBlank() || !senderUid.isNullOrBlank()) {
+            viewModel.handleNotificationChatIntent(chatId, senderUid)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         addOnPictureInPictureModeChangedListener(pipChangedListener)
-        // Configure Firebase App Check with launch intent before UI, ViewModels, or Firebase operations
-        configureAppCheck(this, intent)
         val initialFirebaseReady = TellmeFirebaseBootstrap.ensureInitialized(this)
+        handleIncomingNotificationIntent(intent)
         runCatching {
             enableEdgeToEdge(
                 statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -289,15 +302,18 @@ class MainActivity : ComponentActivity() {
                     askGeminiViewModel.bindUser(uiState.currentUser?.uid ?: firebaseUser?.uid)
                 }
 
-                // Request POST_NOTIFICATIONS on Android 13+ once user reaches authenticated home
+                // Request POST_NOTIFICATIONS on Android 13+ once authenticated
                 LaunchedEffect(uiState.currentUser?.uid) {
-                    if (uiState.currentUser != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        val granted = ContextCompat.checkSelfPermission(
-                            context,
-                            Manifest.permission.POST_NOTIFICATIONS
-                        ) == PackageManager.PERMISSION_GRANTED
-                        if (!granted) {
-                            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    val activeUid = uiState.currentUser?.uid
+                    if (activeUid != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
                         }
                     }
                 }
@@ -637,6 +653,8 @@ class MainActivity : ComponentActivity() {
                                         messageInput = uiState.privateMessageInput,
                                         isSending = uiState.isSendingPrivate,
                                         isInitialLoading = uiState.isInitialPrivateLoading,
+                                        isLoadingOlderMessages = uiState.isLoadingOlderPrivateMessages,
+                                        hasMoreOlderMessages = uiState.hasMoreOlderPrivateMessages,
                                         isFriendTyping = uiState.isPrivateFriendTyping,
                                         isOnline = uiState.isOnline,
                                         chatBackground = uiState.chatBackground,
@@ -646,6 +664,8 @@ class MainActivity : ComponentActivity() {
                                         onAppendEmoji = viewModel::appendEmojiToPrivateInput,
                                         onBackspaceEmoji = viewModel::backspacePrivateInput,
                                         onSendClick = { viewModel.sendPrivateMessage() },
+                                        onRetryMessage = viewModel::retryPrivateMessage,
+                                        onLoadOlderMessages = viewModel::loadOlderPrivateMessages,
                                         onSendMediaAttachment = viewModel::sendPrivateMediaAttachment,
                                         onSendVoiceNote = viewModel::sendPrivateVoiceNote,
                                         onSaveAttachment = viewModel::saveAttachmentToDevice,

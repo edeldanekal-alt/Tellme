@@ -36,6 +36,7 @@ import com.example.data.TellmeUser
 import com.example.data.VoipCallSession
 import com.example.data.VoipCallStatus
 import com.example.data.VoipCallType
+import com.example.data.resolveMessageDeliveryState
 import com.example.notifications.TellmeNotificationHelper
 import com.example.notifications.TellmeSoundPlayer
 import com.example.voip.TellmeVoipEngine
@@ -170,6 +171,8 @@ data class TellmeUiState(
     val privateMessageInput: String = "",
     val isSendingPrivate: Boolean = false,
     val isInitialPrivateLoading: Boolean = false,
+    val isLoadingOlderPrivateMessages: Boolean = false,
+    val hasMoreOlderPrivateMessages: Boolean = false,
     val isPrivateFriendTyping: Boolean = false,
     val privateChatError: String? = null
 )
@@ -193,6 +196,16 @@ class ChatViewModel @JvmOverloads constructor(
 
     private var pendingGroupMessages = listOf<PrivateMessage>()
     private var pendingPrivateMessages = listOf<PrivateMessage>()
+    private val activePrivateMessagesMap = LinkedHashMap<String, PrivateMessage>()
+    private var activePrivateChatJob: Job? = null
+    private var activePrivateMetaJob: Job? = null
+    private var activePrivateRoomId: String? = null
+    private var activePrivatePeerDeliveredTs: Long = 0L
+    private var activePrivatePeerReadTs: Long = 0L
+    private var activePrivateDeletedIds: Set<String> = emptySet()
+    private var activePrivateInitialBatchDone = false
+    private var pendingNotificationChatId: String? = null
+    private var pendingNotificationSenderUid: String? = null
     private var activeAuthUid: String? = null
     private var hiddenMessagesJob: Job? = null
     private var hiddenRecentChatsJob: Job? = null
@@ -316,10 +329,7 @@ class ChatViewModel @JvmOverloads constructor(
                 val user = state.currentUser
                 if (user != null && !state.showProfileCreatedBanner) {
                     pollTick++
-                    val privateFriend = state.activePrivateFriend
-                    if (privateFriend != null) {
-                        refreshPrivateMessages(user, privateFriend)
-                    }
+                    // Private chat uses dedicated real-time ChildEventListener (no polling!).
                     val activeGroup = state.activeGroup
                     if (activeGroup != null) {
                         refreshGroupMessages(user, activeGroup)
@@ -329,7 +339,7 @@ class ChatViewModel @JvmOverloads constructor(
                     }
                     pollVoipCallState(user)
                 }
-                val delayMs = if (_uiState.value.activePrivateFriend != null || _uiState.value.activeGroup != null) {
+                val delayMs = if (_uiState.value.activeGroup != null) {
                     1500L
                 } else {
                     2500L
@@ -341,10 +351,20 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun setAppForeground(inForeground: Boolean) {
         isAppInForeground = inForeground
+        val user = _uiState.value.currentUser
+        val friend = _uiState.value.activePrivateFriend
+        if (inForeground) {
+            if (user != null && friend != null && activePrivateChatJob == null) {
+                attachActivePrivateChatListeners(user, friend)
+            }
+        } else {
+            detachActivePrivateChatListeners()
+        }
     }
 
     override fun onCleared() {
         super.onCleared()
+        detachActivePrivateChatListeners()
         stopRealtimeObservers()
         voipEngine.stop()
         TellmeSoundPlayer.stopCallRingTone()
@@ -469,7 +489,8 @@ class ChatViewModel @JvmOverloads constructor(
                         if (openFriend != null &&
                             PinGenerator.buildPrivateRoomId(current.uid, openFriend.uid) == roomId
                         ) {
-                            refreshPrivateMessages(current, openFriend)
+                            // Open private chat is driven directly by ChildEventListener; never re-fetch!
+                            return@collect
                         } else {
                             val matchingFriend = _uiState.value.friends.firstOrNull {
                                 PinGenerator.buildPrivateRoomId(current.uid, it.uid) == roomId
@@ -655,7 +676,6 @@ class ChatViewModel @JvmOverloads constructor(
                             isOnline = true,
                             stealthMode = onlineProfile.stealthMode
                         )
-                        launch { repository.refreshAndSyncFcmToken(onlineProfile.uid) }
                         refreshCallLogs(onlineProfile.uid)
                         refreshFriendsAndRequests(onlineProfile.uid)
                         startRealtimeObservers(onlineProfile)
@@ -761,7 +781,6 @@ class ChatViewModel @JvmOverloads constructor(
         _uiState.update { it.copy(showProfileCreatedBanner = false) }
         if (user != null) {
             viewModelScope.launch {
-                launch { repository.refreshAndSyncFcmToken(user.uid) }
                 refreshFriendsAndRequests(user.uid)
                 startRealtimeObservers(user)
             }
@@ -1566,6 +1585,10 @@ class ChatViewModel @JvmOverloads constructor(
                         isOnline = true,
                         isOfflineMode = false
                     )
+                }
+
+                if (!pendingNotificationChatId.isNullOrBlank() || !pendingNotificationSenderUid.isNullOrBlank()) {
+                    handleNotificationChatIntent(pendingNotificationChatId, pendingNotificationSenderUid)
                 }
             },
             onFailure = {
@@ -2388,8 +2411,179 @@ class ChatViewModel @JvmOverloads constructor(
     // PRIVATE 1-ON-1 CHAT + ATTACHMENTS + VOICE NOTES
     // =====================================================================
 
+    fun handleNotificationChatIntent(chatId: String?, senderUid: String?) {
+        val cleanChatId = chatId?.trim().orEmpty()
+        val cleanSenderUid = senderUid?.trim().orEmpty()
+        if (cleanChatId.isBlank() && cleanSenderUid.isBlank()) return
+        val user = _uiState.value.currentUser
+        if (user == null) {
+            pendingNotificationChatId = cleanChatId
+            pendingNotificationSenderUid = cleanSenderUid
+            return
+        }
+        val targetFriend = _uiState.value.friends.firstOrNull { f ->
+            (cleanSenderUid.isNotBlank() && f.uid == cleanSenderUid) ||
+                (cleanChatId.isNotBlank() && PinGenerator.buildPrivateRoomId(user.uid, f.uid) == cleanChatId)
+        }
+        if (targetFriend != null) {
+            pendingNotificationChatId = null
+            pendingNotificationSenderUid = null
+            openPrivateChat(targetFriend)
+        } else {
+            pendingNotificationChatId = cleanChatId
+            pendingNotificationSenderUid = cleanSenderUid
+        }
+    }
+
+    private fun detachActivePrivateChatListeners() {
+        activePrivateChatJob?.cancel()
+        activePrivateChatJob = null
+        activePrivateMetaJob?.cancel()
+        activePrivateMetaJob = null
+        activePrivateRoomId?.let { oldRoom ->
+            repository.setPrivateChatKeepSynced(oldRoom, false)
+        }
+        activePrivateRoomId = null
+    }
+
+    private fun publishActivePrivateMessages(user: TellmeUser, friend: TellmeUser) {
+        val hiddenSet = _uiState.value.hiddenMessageIds
+        val latestFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
+        val merged = activePrivateMessagesMap.values
+            .filterNot { it.id in hiddenSet || it.id in activePrivateDeletedIds }
+            .map { msg ->
+                if (msg.isFailed || msg.isPending) {
+                    msg
+                } else {
+                    val state = resolveMessageDeliveryState(
+                        isPending = false,
+                        messageTs = msg.timestampMillis,
+                        recipientVisibleOnline = latestFriend.isVisibleOnline,
+                        recipientLastDeliveredTs = activePrivatePeerDeliveredTs,
+                        recipientLastReadTs = activePrivatePeerReadTs,
+                        isFailed = false
+                    )
+                    if (msg.deliveryState == state) msg else msg.copy(deliveryState = state)
+                }
+            }
+            .sortedWith(compareBy<PrivateMessage> { it.timestampMillis }.thenBy { it.id })
+
+        val latestTs = merged.maxOfOrNull { it.timestampMillis } ?: 0L
+        val isFriendTyping = false
+        _uiState.update { state ->
+            if (state.activePrivateFriend?.uid != friend.uid) return@update state
+            val nextTimestamps = if (latestTs > 0L) {
+                val prev = state.privateChatLastTimestamp[friend.uid] ?: 0L
+                state.privateChatLastTimestamp + (friend.uid to maxOf(prev, latestTs))
+            } else {
+                state.privateChatLastTimestamp
+            }
+            state.copy(
+                privateMessages = merged,
+                privateChatLastTimestamp = nextTimestamps,
+                isInitialPrivateLoading = false,
+                isOnline = true,
+                isOfflineMode = false
+            )
+        }
+    }
+
+    private fun attachActivePrivateChatListeners(user: TellmeUser, friend: TellmeUser) {
+        val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
+        if (activePrivateRoomId == roomId && activePrivateChatJob != null) return
+        detachActivePrivateChatListeners()
+        activePrivateRoomId = roomId
+        activePrivateInitialBatchDone = false
+        repository.setPrivateChatKeepSynced(roomId, true)
+
+        // 1. Real-time ChildEventListener on private_chat/{roomId} orderByChild("timestamp").limitToLast(50)
+        val listenerAttachedAt = System.currentTimeMillis()
+        activePrivateChatJob = viewModelScope.launch {
+            var initialAddedCount = 0
+            repository.observePrivateChatMessages(roomId = roomId, limit = 50).collect { event ->
+                if (_uiState.value.activePrivateFriend?.uid != friend.uid) return@collect
+                when (event) {
+                    is TellmeRepository.PrivateChatChildEvent.Added -> {
+                        val msg = event.message
+                        initialAddedCount++
+                        val seenSet = seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }
+                        val alreadySeen = !seenSet.add(msg.id)
+                        val existing = activePrivateMessagesMap[msg.id]
+                        if (existing == null || existing.isPending || existing.isFailed || existing.timestampMillis != msg.timestampMillis || existing.text != msg.text) {
+                            activePrivateMessagesMap[msg.id] = msg.copy(isPending = false, isFailed = false)
+                        }
+                        val isFreshIncoming = msg.timestampMillis >= listenerAttachedAt - 5_000L
+                        if (isFreshIncoming && !alreadySeen && msg.senderUid != user.uid) {
+                            val appCtx = getApplication<Application>().applicationContext
+                            if (isAppInForeground) {
+                                TellmeSoundPlayer.playIncomingMessageTone(
+                                    context = appCtx,
+                                    ringtone = _uiState.value.selectedRingtone,
+                                    volume = 0.58f
+                                )
+                            } else {
+                                TellmeNotificationHelper.showIncomingMessageNotification(
+                                    context = appCtx,
+                                    title = "Pesan dari ${friend.username}",
+                                    body = msg.text.ifBlank { attachmentSummary(msg.attachment) },
+                                    notificationId = 2000 + friend.uid.hashCode(),
+                                    ringtone = _uiState.value.selectedRingtone,
+                                    chatId = roomId,
+                                    senderUid = friend.uid,
+                                    useTellmeChatChannel = true
+                                )
+                            }
+                            if (!user.stealthMode && msg.timestampMillis > 0L) {
+                                launch { repository.markPrivateChatRead(user.uid, friend.uid, msg.timestampMillis) }
+                            }
+                        }
+                        if (initialAddedCount >= 50) {
+                            _uiState.update { it.copy(hasMoreOlderPrivateMessages = true) }
+                        }
+                        publishActivePrivateMessages(user, friend)
+                        activePrivateInitialBatchDone = true
+                    }
+
+                    is TellmeRepository.PrivateChatChildEvent.Changed -> {
+                        val msg = event.message
+                        activePrivateMessagesMap[msg.id] = msg.copy(isPending = false, isFailed = false)
+                        publishActivePrivateMessages(user, friend)
+                    }
+
+                    is TellmeRepository.PrivateChatChildEvent.Removed -> {
+                        if (activePrivateMessagesMap.remove(event.messageId) != null) {
+                            publishActivePrivateMessages(user, friend)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Real-time ChildEventListener on private_chat_meta/{roomId} (typing, delivered, read, deletes)
+        activePrivateMetaJob = viewModelScope.launch {
+            repository.observePrivateChatMeta(roomId = roomId, friendUid = friend.uid).collect { meta ->
+                if (_uiState.value.activePrivateFriend?.uid != friend.uid) return@collect
+                val now = System.currentTimeMillis()
+                val isTyping = meta.friendTypingTs > 0L && (now - meta.friendTypingTs) in 0L..6_000L
+                activePrivatePeerDeliveredTs = meta.peerLastDeliveredTs
+                activePrivatePeerReadTs = meta.peerLastReadTs
+                activePrivateDeletedIds = meta.deletedForEveryoneIds
+                _uiState.update { state ->
+                    if (state.activePrivateFriend?.uid != friend.uid) state
+                    else state.copy(isPrivateFriendTyping = isTyping)
+                }
+                publishActivePrivateMessages(user, friend)
+            }
+        }
+    }
+
     fun openPrivateChat(friend: TellmeUser) {
         val user = _uiState.value.currentUser ?: return
+        detachActivePrivateChatListeners()
+        activePrivateMessagesMap.clear()
+        activePrivatePeerDeliveredTs = 0L
+        activePrivatePeerReadTs = 0L
+        activePrivateDeletedIds = emptySet()
         pendingPrivateMessages = emptyList()
         typingIdleJob?.cancel()
         lastTypingSentMillis = 0L
@@ -2403,35 +2597,85 @@ class ChatViewModel @JvmOverloads constructor(
                 privateMessages = emptyList(),
                 privateMessageInput = "",
                 isInitialPrivateLoading = true,
+                isLoadingOlderPrivateMessages = false,
+                hasMoreOlderPrivateMessages = false,
                 isPrivateFriendTyping = false,
                 privateChatError = null
             )
         }
+        // Attach ChildEventListener immediately (1x per open) so messages stream instantly!
+        attachActivePrivateChatListeners(user, friend)
         viewModelScope.launch {
             preferences.unhideRecentChatForUser(user.uid, friend.uid)
             val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
             val cachedMsgs = offlineCache.loadSnapshot(user.uid)?.privateChats?.get(roomId)
             val hiddenSet = _uiState.value.hiddenMessageIds
-            if (!cachedMsgs.isNullOrEmpty()) {
-                val filteredCached = cachedMsgs.filterNot { it.id in hiddenSet }
+            if (!cachedMsgs.isNullOrEmpty() && _uiState.value.activePrivateFriend?.uid == friend.uid) {
+                val filteredCached = cachedMsgs.filterNot { it.id in hiddenSet }.takeLast(50)
+                filteredCached.forEach { msg ->
+                    if (!activePrivateMessagesMap.containsKey(msg.id)) {
+                        activePrivateMessagesMap[msg.id] = msg
+                    }
+                }
                 seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }
                     .addAll(filteredCached.map { it.id })
                 initializedPrivateRooms.add(friend.uid)
+                publishActivePrivateMessages(user, friend)
+            } else {
                 _uiState.update { state ->
-                    if (state.activePrivateFriend?.uid != friend.uid) return@update state
-                    state.copy(
-                        privateMessages = filteredCached,
-                        isInitialPrivateLoading = false
-                    )
+                    if (state.activePrivateFriend?.uid != friend.uid) state
+                    else state.copy(isInitialPrivateLoading = false)
                 }
             }
-            refreshPrivateMessages(user, friend)
+        }
+    }
+
+    fun loadOlderPrivateMessages() {
+        val state = _uiState.value
+        val user = state.currentUser ?: return
+        val friend = state.activePrivateFriend ?: return
+        if (state.isLoadingOlderPrivateMessages || !state.hasMoreOlderPrivateMessages) return
+        val oldestTs = activePrivateMessagesMap.values
+            .filter { !it.isPending && !it.isFailed && it.timestampMillis > 0L }
+            .minOfOrNull { it.timestampMillis } ?: return
+
+        _uiState.update { it.copy(isLoadingOlderPrivateMessages = true) }
+        viewModelScope.launch {
+            val result = repository.loadOlderPrivateMessages(
+                myUid = user.uid,
+                friendUid = friend.uid,
+                beforeTimestamp = oldestTs,
+                limit = 50
+            )
+            result.fold(
+                onSuccess = { older ->
+                    var addedAny = false
+                    older.forEach { msg ->
+                        if (!activePrivateMessagesMap.containsKey(msg.id)) {
+                            activePrivateMessagesMap[msg.id] = msg
+                            addedAny = true
+                        }
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isLoadingOlderPrivateMessages = false,
+                            hasMoreOlderPrivateMessages = older.size >= 50 && addedAny
+                        )
+                    }
+                    if (addedAny) publishActivePrivateMessages(user, friend)
+                },
+                onFailure = {
+                    _uiState.update { it.copy(isLoadingOlderPrivateMessages = false) }
+                }
+            )
         }
     }
 
     fun closePrivateChat() {
         val user = _uiState.value.currentUser
         val friend = _uiState.value.activePrivateFriend
+        detachActivePrivateChatListeners()
+        activePrivateMessagesMap.clear()
         typingIdleJob?.cancel()
         lastTypingSentMillis = 0L
         if (user != null && friend != null) {
@@ -2445,6 +2689,8 @@ class ChatViewModel @JvmOverloads constructor(
                 activePrivateFriend = null,
                 privateMessages = emptyList(),
                 privateMessageInput = "",
+                isLoadingOlderPrivateMessages = false,
+                hasMoreOlderPrivateMessages = false,
                 isPrivateFriendTyping = false,
                 privateChatError = null
             )
@@ -2514,34 +2760,77 @@ class ChatViewModel @JvmOverloads constructor(
         val friend = state.activePrivateFriend ?: return
         val text = state.privateMessageInput.trim()
         if (text.isEmpty() && attachment == null) return
-        if (state.isSendingPrivate) return
 
         val now = System.currentTimeMillis()
         val displayText = text.ifBlank { attachmentSummary(attachment) }
+        val messageKey = repository.preGeneratePrivateMessageId(user.uid, friend.uid)
         val optimistic = PrivateMessage(
-            id = "pending_priv_$now",
+            id = messageKey,
             senderUid = user.uid,
             senderName = user.username,
             text = displayText,
             timestampMillis = now,
             formattedTime = FirebasePushIdDecoder.formatHourMinute(now),
             isPending = true,
-            attachment = attachment
+            isFailed = false,
+            attachment = attachment,
+            deliveryState = MessageDeliveryState.PENDING
         )
-        pendingPrivateMessages = pendingPrivateMessages + optimistic
+        // Optimistic UI: show immediately with "Mengirim..." without waiting for Firebase
+        activePrivateMessagesMap[messageKey] = optimistic
+        seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }.add(messageKey)
         typingIdleJob?.cancel()
         lastTypingSentMillis = 0L
 
         _uiState.update {
             it.copy(
                 privateMessageInput = if (attachment == null) "" else it.privateMessageInput,
-                isSendingPrivate = true,
                 privateChatError = null,
-                privateMessages = it.privateMessages + optimistic,
                 privateChatLastTimestamp = it.privateChatLastTimestamp + (friend.uid to now)
             )
         }
+        publishActivePrivateMessages(user, friend)
 
+        dispatchPrivateMessageSend(
+            user = user,
+            friend = friend,
+            messageKey = messageKey,
+            text = text,
+            attachment = attachment
+        )
+    }
+
+    fun retryPrivateMessage(messageId: String) {
+        val state = _uiState.value
+        val user = state.currentUser ?: return
+        val friend = state.activePrivateFriend ?: return
+        val failed = activePrivateMessagesMap[messageId] ?: return
+        if (!failed.isFailed) return
+
+        val retried = failed.copy(
+            isPending = true,
+            isFailed = false,
+            deliveryState = MessageDeliveryState.PENDING
+        )
+        activePrivateMessagesMap[messageId] = retried
+        publishActivePrivateMessages(user, friend)
+
+        dispatchPrivateMessageSend(
+            user = user,
+            friend = friend,
+            messageKey = messageId,
+            text = failed.text,
+            attachment = failed.attachment
+        )
+    }
+
+    private fun dispatchPrivateMessageSend(
+        user: TellmeUser,
+        friend: TellmeUser,
+        messageKey: String,
+        text: String,
+        attachment: ChatAttachment?
+    ) {
         viewModelScope.launch {
             launch { repository.setPrivateTypingStatus(user.uid, friend.uid, false) }
             val latestFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
@@ -2551,35 +2840,37 @@ class ChatViewModel @JvmOverloads constructor(
                 friendUid = friend.uid,
                 text = text,
                 attachment = attachment,
-                friendVisibleOnline = latestFriend.isVisibleOnline
+                friendVisibleOnline = latestFriend.isVisibleOnline,
+                presetMessageId = messageKey
             )
-            pendingPrivateMessages = pendingPrivateMessages.filterNot { it.id == optimistic.id }
 
             result.fold(
-                onSuccess = { createdKey ->
-                    if (createdKey.isNotBlank()) {
-                        seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }.add(createdKey)
+                onSuccess = {
+                    val cur = activePrivateMessagesMap[messageKey]
+                    if (cur != null) {
+                        activePrivateMessagesMap[messageKey] = cur.copy(
+                            isPending = false,
+                            isFailed = false,
+                            deliveryState = if (latestFriend.isVisibleOnline) {
+                                MessageDeliveryState.DELIVERED_DOUBLE_GRAY
+                            } else {
+                                MessageDeliveryState.SENT_OFFLINE_SINGLE
+                            }
+                        )
+                        publishActivePrivateMessages(user, friend)
                     }
                     TellmeSoundPlayer.playOutgoingSentPing(getApplication<Application>().applicationContext)
-                    _uiState.update { it.copy(isSendingPrivate = false, isOnline = true) }
-                    refreshPrivateMessages(user, friend)
                 },
-                onFailure = { err ->
-                    _uiState.update { s ->
-                        s.copy(
-                            isSendingPrivate = false,
-                            isOnline = false,
-                            privateMessageInput = if (attachment == null) {
-                                s.privateMessageInput.ifBlank { text }
-                            } else {
-                                s.privateMessageInput
-                            },
-                            privateMessages = s.privateMessages.filterNot { it.id == optimistic.id },
-                            privateChatError = TellmeRepository.friendlyNetworkMessage(
-                                err,
-                                TellmeRepository.NO_CONNECTION_TEXT
-                            )
+                onFailure = {
+                    val cur = activePrivateMessagesMap[messageKey]
+                    if (cur != null) {
+                        // Keep the failed message visible so the user can tap to retry
+                        activePrivateMessagesMap[messageKey] = cur.copy(
+                            isPending = false,
+                            isFailed = true,
+                            deliveryState = MessageDeliveryState.FAILED
                         )
+                        publishActivePrivateMessages(user, friend)
                     }
                 }
             )

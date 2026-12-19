@@ -8,8 +8,8 @@ import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.FirebaseDatabase
+import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
-import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -18,7 +18,10 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -1150,13 +1153,21 @@ class TellmeRepository(
         return fetchPrivateChatSnapshot(myUid, friendUid, friendVisibleOnline).map { it.messages }
     }
 
+    fun preGeneratePrivateMessageId(myUid: String, friendUid: String): String {
+        val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
+        return databaseOrNull()?.getReference("private_chat")?.child(roomId)?.push()?.key
+            ?.takeIf { it.isNotBlank() }
+            ?: "msg_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+    }
+
     suspend fun sendPrivateMessage(
         myUid: String,
         myUsername: String,
         friendUid: String,
         text: String,
         attachment: ChatAttachment? = null,
-        friendVisibleOnline: Boolean = false
+        friendVisibleOnline: Boolean = false,
+        presetMessageId: String? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
@@ -1168,16 +1179,12 @@ class TellmeRepository(
             }
             val database = requireDatabase()
 
-            val now = System.currentTimeMillis()
             val cleanText = text.trim()
+            val summaryText = cleanText.ifBlank { attachment?.let { defaultAttachmentSummary(it) }.orEmpty() }
             val innerPayload = JSONObject().apply {
                 put("senderUid", myUid)
                 put("senderName", myUsername)
-                put(
-                    "text",
-                    cleanText.ifBlank { attachment?.let { defaultAttachmentSummary(it) }.orEmpty() }
-                )
-                put("timestamp", now)
+                put("text", summaryText)
                 if (attachment != null && attachment.type != AttachmentType.NONE) {
                     put("attachmentType", attachment.type.name)
                     put("attachmentName", attachment.fileName)
@@ -1188,11 +1195,17 @@ class TellmeRepository(
                 }
             }.toString()
 
-            val msgRef = database.getReference("private_chat").child(roomId).push()
+            val roomRef = database.getReference("private_chat").child(roomId)
+            val msgRef = if (!presetMessageId.isNullOrBlank()) {
+                roomRef.child(presetMessageId)
+            } else {
+                roomRef.push()
+            }
             val key = msgRef.key.orEmpty()
             msgRef.setValue(
                 mapOf(
                     "enc" to TellmeCrypto.encryptText(innerPayload, TellmeCrypto.privateRoomScope(roomId)),
+                    "timestamp" to ServerValue.TIMESTAMP,
                     "v" to 2
                 )
             ).awaitResult()
@@ -1200,9 +1213,10 @@ class TellmeRepository(
             if (friendVisibleOnline) {
                 runCatching {
                     database.getReference("private_chat_meta").child(roomId)
-                        .child("lastDelivered").child(friendUid).setValue(now)
+                        .child("lastDelivered").child(friendUid).setValue(ServerValue.TIMESTAMP)
                 }
             }
+
             Result.success(key)
         } catch (e: Exception) {
             Result.failure(e)
@@ -1242,36 +1256,8 @@ class TellmeRepository(
     }
 
     // =====================================================================
-    // FCM TOKEN SYNC & REAL-TIME FIREBASE SDK OBSERVERS
+    // REAL-TIME FIREBASE SDK OBSERVERS
     // =====================================================================
-
-    suspend fun refreshAndSyncFcmToken(uid: String): String? = withContext(Dispatchers.IO) {
-        if (uid.isBlank()) return@withContext null
-        val fcmToken = runCatching {
-            FirebaseMessaging.getInstance().token.awaitResult()
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return@withContext null
-        runCatching {
-            databaseOrNull()?.getReference("users")?.child(uid)?.child("fcmToken")
-                ?.setValue(fcmToken)?.awaitResult()
-        }
-        fcmToken
-    }
-
-    suspend fun syncProvidedFcmToken(uid: String, fcmToken: String) = withContext(Dispatchers.IO) {
-        if (uid.isBlank() || fcmToken.isBlank()) return@withContext
-        runCatching {
-            databaseOrNull()?.getReference("users")?.child(uid)?.child("fcmToken")
-                ?.setValue(fcmToken)?.awaitResult()
-        }
-    }
-
-    suspend fun fetchUserFcmToken(uid: String): String? = withContext(Dispatchers.IO) {
-        if (uid.isBlank()) return@withContext null
-        runCatching {
-            databaseOrNull()?.getReference("users")?.child(uid)?.child("fcmToken")
-                ?.get()?.awaitResult()?.getValue(String::class.java)?.takeIf { it.isNotBlank() }
-        }.getOrNull()
-    }
 
     private fun logCallDebug(ref: DatabaseReference, database: FirebaseDatabase? = databaseOrNull()) {
         val currentUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
@@ -1479,15 +1465,169 @@ class TellmeRepository(
         awaitClose { runCatching { query.removeEventListener(listener) } }
     }
 
+    sealed interface PrivateChatChildEvent {
+        data class Added(val message: PrivateMessage) : PrivateChatChildEvent
+        data class Changed(val message: PrivateMessage) : PrivateChatChildEvent
+        data class Removed(val messageId: String) : PrivateChatChildEvent
+    }
+
+    data class PrivateChatMetaUpdate(
+        val friendTypingTs: Long = 0L,
+        val peerLastDeliveredTs: Long = 0L,
+        val peerLastReadTs: Long = 0L,
+        val deletedForEveryoneIds: Set<String> = emptySet()
+    )
+
+    fun setPrivateChatKeepSynced(roomId: String, enabled: Boolean) {
+        val db = databaseOrNull() ?: return
+        if (roomId.isBlank()) return
+        runCatching { db.getReference("private_chat").child(roomId).keepSynced(enabled) }
+        runCatching { db.getReference("private_chat_meta").child(roomId).keepSynced(enabled) }
+    }
+
+    /**
+     * Real-time ChildEventListener stream for the currently open private chat.
+     * Queries only the last [limit] messages ordered by server timestamp so initial
+     * load and each incoming message stay instant with zero full-list reloads.
+     */
+    fun observePrivateChatMessages(
+        roomId: String,
+        limit: Int = 50
+    ): Flow<PrivateChatChildEvent> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || roomId.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val query = db.getReference("private_chat").child(roomId)
+            .orderByChild("timestamp")
+            .limitToLast(limit)
+
+        val listener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                val key = snapshot.key.orEmpty()
+                if (key.isBlank()) return
+                val serverTs = snapshot.readLong("timestamp", 0L).takeIf { it > 0L }
+                val msg = parsePrivateEntry(key, snapshotToJsonValue(snapshot), roomId, serverTs)
+                    ?: return
+                trySend(PrivateChatChildEvent.Added(msg))
+            }
+
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
+                val key = snapshot.key.orEmpty()
+                if (key.isBlank()) return
+                val serverTs = snapshot.readLong("timestamp", 0L).takeIf { it > 0L }
+                val msg = parsePrivateEntry(key, snapshotToJsonValue(snapshot), roomId, serverTs)
+                    ?: return
+                trySend(PrivateChatChildEvent.Changed(msg))
+            }
+
+            override fun onChildRemoved(snapshot: DataSnapshot) {
+                val key = snapshot.key.orEmpty()
+                if (key.isNotBlank()) {
+                    trySend(PrivateChatChildEvent.Removed(key))
+                }
+            }
+
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onCancelled(error: DatabaseError) {
+                Log.w("TellmeChat", "private_chat listener cancelled: ${error.message}")
+            }
+        }
+        query.addChildEventListener(listener)
+        awaitClose { runCatching { query.removeEventListener(listener) } }
+    }
+
+    /**
+     * Real-time ChildEventListener on private_chat_meta/{roomId} for typing indicator,
+     * delivered/read receipts, and deletedForEveryone tombstones.
+     */
+    fun observePrivateChatMeta(
+        roomId: String,
+        friendUid: String
+    ): Flow<PrivateChatMetaUpdate> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || roomId.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val metaRef = db.getReference("private_chat_meta").child(roomId)
+        var typingTs = 0L
+        var deliveredTs = 0L
+        var readTs = 0L
+        var deletedIds = emptySet<String>()
+
+        fun applyMetaChild(snapshot: DataSnapshot) {
+            when (snapshot.key) {
+                "typing" -> typingTs = snapshot.readLong(friendUid, 0L)
+                "lastDelivered" -> deliveredTs = snapshot.readLong(friendUid, 0L)
+                "lastRead" -> readTs = snapshot.readLong(friendUid, 0L)
+                "deletedForEveryone" -> {
+                    deletedIds = snapshot.children.mapNotNull { c ->
+                        val v = c.value
+                        if (v == true || v?.toString() == "true") c.key else null
+                    }.toSet()
+                }
+            }
+            trySend(
+                PrivateChatMetaUpdate(
+                    friendTypingTs = typingTs,
+                    peerLastDeliveredTs = deliveredTs,
+                    peerLastReadTs = readTs,
+                    deletedForEveryoneIds = deletedIds
+                )
+            )
+        }
+
+        val listener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) = applyMetaChild(snapshot)
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) = applyMetaChild(snapshot)
+            override fun onChildRemoved(snapshot: DataSnapshot) = applyMetaChild(snapshot)
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        metaRef.addChildEventListener(listener)
+        awaitClose { runCatching { metaRef.removeEventListener(listener) } }
+    }
+
+    /**
+     * Loads the previous [limit] messages strictly older than [beforeTimestamp] for scroll-up pagination.
+     */
+    suspend fun loadOlderPrivateMessages(
+        myUid: String,
+        friendUid: String,
+        beforeTimestamp: Long,
+        limit: Int = 50
+    ): Result<List<PrivateMessage>> = withContext(Dispatchers.IO) {
+        try {
+            val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
+            require(isParticipant(myUid, roomId)) { "Akses chat pribadi ditolak" }
+            val database = requireDatabase()
+            val snap = database.getReference("private_chat").child(roomId)
+                .orderByChild("timestamp")
+                .endAt((beforeTimestamp - 1L).coerceAtLeast(0L).toDouble())
+                .limitToLast(limit)
+                .get()
+                .awaitResult()
+            val msgs = snap.children.mapNotNull { child ->
+                val key = child.key.orEmpty()
+                if (key.isBlank()) return@mapNotNull null
+                val serverTs = child.readLong("timestamp", 0L).takeIf { it > 0L }
+                parsePrivateEntry(key, snapshotToJsonValue(child), roomId, serverTs)
+            }.sortedWith(compareBy<PrivateMessage> { it.timestampMillis }.thenBy { it.id })
+            Result.success(msgs)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     fun observePrivateRoomSignal(roomId: String): Flow<Long> = callbackFlow {
         val db = databaseOrNull()
         if (db == null || roomId.isBlank()) {
             close()
             return@callbackFlow
         }
-        val ref = db.getReference("private_chat/$roomId")
-        runCatching { ref.keepSynced(true) }
-        val query = ref.limitToLast(1)
+        val query = db.getReference("private_chat/$roomId").limitToLast(1)
         val listener = object : ChildEventListener {
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
                 trySend(System.currentTimeMillis())
@@ -1598,19 +1738,6 @@ class TellmeRepository(
             val callId = "call_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
             val createdAt = System.currentTimeMillis()
 
-            val callerFcm = runCatching {
-                FirebaseMessaging.getInstance().token.awaitResult()
-            }.getOrNull()?.takeIf { it.isNotBlank() }.orEmpty()
-            if (callerFcm.isNotBlank()) {
-                runCatching {
-                    activeDb.getReference("users").child(caller.uid).child("fcmToken").setValue(callerFcm)
-                }
-            }
-            val calleeFcm = runCatching {
-                activeDb.getReference("users").child(callee.uid).child("fcmToken").get().awaitResult()
-                    .getValue(String::class.java)
-            }.getOrNull().orEmpty()
-
             val session = VoipCallSession(
                 callId = callId,
                 roomId = roomId,
@@ -1639,8 +1766,6 @@ class TellmeRepository(
                 "status" to session.status.name,
                 "createdAt" to session.createdAt
             )
-            if (callerFcm.isNotBlank()) payload["callerFcmToken"] = callerFcm
-            if (calleeFcm.isNotBlank()) payload["calleeFcmToken"] = calleeFcm
 
             val callRef = activeDb.getReference("voip_calls").child(callId)
             logCallDebug(callRef, activeDb)
@@ -1974,7 +2099,8 @@ class TellmeRepository(
     private fun parsePrivateEntry(
         key: String,
         rawValue: Any?,
-        roomId: String
+        roomId: String,
+        overrideTimestamp: Long? = null
     ): PrivateMessage? {
         if (rawValue == null || rawValue == JSONObject.NULL) return null
         val pushTs = FirebasePushIdDecoder.decodeTimestamp(key)
@@ -1997,7 +2123,7 @@ class TellmeRepository(
                 }
                 val (sender, content) = splitSenderAndMessage(decrypted)
                 if (content.isBlank()) return null
-                val ts = pushTs ?: 0L
+                val ts = overrideTimestamp ?: pushTs ?: 0L
                 val timeLabel = if (ts > 0L) FirebasePushIdDecoder.formatHourMinute(ts) else "--:--"
                 return PrivateMessage(
                     id = key,
@@ -2021,7 +2147,9 @@ class TellmeRepository(
         val senderName = obj.optString("senderName")
             .ifBlank { obj.optString("sender") }
             .ifBlank { "Teman" }
-        val ts = obj.optLong("timestamp", 0L).takeIf { it > 0L } ?: (pushTs ?: 0L)
+        val ts = (overrideTimestamp?.takeIf { it > 0L })
+            ?: obj.optLong("timestamp", 0L).takeIf { it > 0L }
+            ?: (pushTs ?: 0L)
         val timeLabel = if (ts > 0L) FirebasePushIdDecoder.formatHourMinute(ts) else "--:--"
         return PrivateMessage(
             id = key,

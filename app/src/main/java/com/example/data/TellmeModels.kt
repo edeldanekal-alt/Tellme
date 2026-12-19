@@ -130,6 +130,7 @@ data class CallLogEntry(
 
 enum class MessageDeliveryState {
     PENDING,
+    FAILED,
     SENT_OFFLINE_SINGLE,
     DELIVERED_DOUBLE_GRAY,
     READ_DOUBLE_BLUE
@@ -140,8 +141,10 @@ fun resolveMessageDeliveryState(
     messageTs: Long,
     recipientVisibleOnline: Boolean,
     recipientLastDeliveredTs: Long,
-    recipientLastReadTs: Long
+    recipientLastReadTs: Long,
+    isFailed: Boolean = false
 ): MessageDeliveryState {
+    if (isFailed) return MessageDeliveryState.FAILED
     if (isPending) return MessageDeliveryState.PENDING
     val effectiveTs = if (messageTs > 0L) messageTs else 1L
     if (recipientLastReadTs > 0L && effectiveTs <= recipientLastReadTs) {
@@ -161,11 +164,12 @@ data class PrivateMessage(
     val timestampMillis: Long,
     val formattedTime: String,
     val isPending: Boolean = false,
+    val isFailed: Boolean = false,
     val attachment: ChatAttachment? = null,
-    val deliveryState: MessageDeliveryState = if (isPending) {
-        MessageDeliveryState.PENDING
-    } else {
-        MessageDeliveryState.SENT_OFFLINE_SINGLE
+    val deliveryState: MessageDeliveryState = when {
+        isFailed -> MessageDeliveryState.FAILED
+        isPending -> MessageDeliveryState.PENDING
+        else -> MessageDeliveryState.SENT_OFFLINE_SINGLE
     }
 )
 

@@ -15,6 +15,7 @@ class TellmeApplication : Application(), ImageLoaderFactory {
             runCatching {
                 db.setPersistenceEnabled(true)
             }
+            configureAppCheck(this)
         }
     }
 

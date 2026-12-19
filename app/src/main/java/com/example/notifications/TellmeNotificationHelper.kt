@@ -19,6 +19,8 @@ import com.example.data.TellmeRingtone
 
 object TellmeNotificationHelper {
 
+    const val CHAT_CHANNEL_ID = "tellme_chat"
+
     private fun messageChannelIdFor(ringtone: TellmeRingtone): String =
         "tellme_messages_${ringtone.id}_v5"
 
@@ -43,6 +45,23 @@ object TellmeNotificationHelper {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
             val msgSoundUri = TellmeSoundPlayer.ringtoneUri(context, messageRingtone)
+
+            if (manager.getNotificationChannel(CHAT_CHANNEL_ID) == null) {
+                val chatChannel = NotificationChannel(
+                    CHAT_CHANNEL_ID,
+                    context.getString(R.string.notif_channel_name),
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = context.getString(R.string.notif_channel_desc)
+                    enableVibration(true)
+                    enableLights(true)
+                    vibrationPattern = longArrayOf(0L, 180L, 90L, 180L)
+                    setSound(msgSoundUri, audioAttrs)
+                    lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+                    setShowBadge(true)
+                }
+                manager.createNotificationChannel(chatChannel)
+            }
 
             val msgChannelId = messageChannelIdFor(messageRingtone)
             if (manager.getNotificationChannel(msgChannelId) == null) {
@@ -132,7 +151,10 @@ object TellmeNotificationHelper {
         body: String,
         notificationId: Int,
         ringtone: TellmeRingtone = TellmeRingtone.DEFAULT_MESSAGE,
-        silentInNotification: Boolean = false
+        silentInNotification: Boolean = false,
+        chatId: String? = null,
+        senderUid: String? = null,
+        useTellmeChatChannel: Boolean = false
     ) {
         if (!canPostNotifications(context)) return
 
@@ -141,6 +163,8 @@ object TellmeNotificationHelper {
         runCatching {
             val intent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                if (!chatId.isNullOrBlank()) putExtra("chatId", chatId)
+                if (!senderUid.isNullOrBlank()) putExtra("senderUid", senderUid)
             }
             val pendingIntent = PendingIntent.getActivity(
                 context,
@@ -149,7 +173,12 @@ object TellmeNotificationHelper {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val builder = NotificationCompat.Builder(context, messageChannelIdFor(ringtone))
+            val targetChannelId = if (useTellmeChatChannel) {
+                CHAT_CHANNEL_ID
+            } else {
+                messageChannelIdFor(ringtone)
+            }
+            val builder = NotificationCompat.Builder(context, targetChannelId)
                 .setSmallIcon(R.drawable.ic_dove_logo)
                 .setContentTitle(title)
                 .setContentText(body)
