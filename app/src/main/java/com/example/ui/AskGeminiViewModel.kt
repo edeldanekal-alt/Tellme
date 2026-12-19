@@ -6,58 +6,43 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.TellmeDatabase
 import com.example.data.awaitResult
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.Content
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 private const val TAG = "AskGeminiViewModel"
-private const val TOTAL_GEMINI_TIMEOUT_MS = 30_000L
-private const val PRIMARY_TIMEOUT_MS = 18_000L
-private const val FALLBACK_TIMEOUT_MS = 12_000L
+private const val ASK_GEMINI_ENDPOINT = "https://asia-southeast1-tellme-a51e3.cloudfunctions.net/askGemini"
+private const val REQUEST_TIMEOUT_MS = 30_000L
+private const val MAX_ATTEMPTS = 2 // 1 initial attempt + 1 retry
 private const val RTDB_READ_TIMEOUT_MS = 10_000L
 private const val RTDB_WRITE_TIMEOUT_MS = 8_000L
 private const val MAX_TITLE_LENGTH = 44
 private const val MAX_PREVIEW_LENGTH = 72
-
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-    "unavailable",
-    "overloaded",
-    "high demand",
-    "resource exhausted",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "too many requests",
-    "deadline exceeded",
-)
+private const val FRIENDLY_AI_ERROR_MESSAGE = "Maaf, AI lagi gangguan, coba lagi sebentar ya."
 
 data class GeminiChatMessage(
     val id: String = UUID.randomUUID().toString(),
@@ -93,38 +78,23 @@ data class AskGeminiUiState(
     val status: GeminiChatUiStatus = GeminiChatUiStatus.Idle
 )
 
+/**
+ * Sends Gemini prompts through the backend `askGemini` HTTPS endpoint using the user's
+ * Firebase Auth ID token. Holds zero client-side API keys and zero hardcoded model names.
+ */
 class AskGeminiViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val sharedSystemInstruction = content {
-        text(
-            "You are a helpful, concise, and friendly AI assistant integrated inside the Tellme messaging app. " +
-                "Always reply in the same language the user writes in (Indonesian if they write in Indonesian, English if in English, etc.)."
-        )
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
+            .build()
     }
 
-    private fun createModel(modelName: String, level: ThinkingLevel): GenerativeModel =
-        Firebase.ai.generativeModel(
-            modelName = modelName,
-            generationConfig = generationConfig {
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = level
-                }
-            },
-            systemInstruction = sharedSystemInstruction
-        )
-
-    private val primaryModel by lazy {
-        // gemini-4-hydrogen defaults to HIGH and rejects MINIMAL with HTTP 400; LOW minimizes latency safely.
-        createModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
-    }
-
-    private val fallbackModel by lazy {
-        createModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.MINIMAL)
-    }
-
-    private val history = mutableListOf<Content>()
     private val cachedMessagesByChat = mutableMapOf<String, List<GeminiChatMessage>>()
-    private var activeStreamJob: Job? = null
+    private var activeRequestJob: Job? = null
     private var activeUserId: String? = null
     private var chatsListenerRef: DatabaseReference? = null
     private var chatsValueListener: ValueEventListener? = null
@@ -184,19 +154,6 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
         else -> 0L
     }
 
-    private fun rebuildGeminiHistory(messages: List<GeminiChatMessage>) {
-        history.clear()
-        messages.forEach { msg ->
-            if (!msg.isStreaming && msg.text.isNotBlank()) {
-                history.add(
-                    content(if (msg.isFromUser) "user" else "model") {
-                        text(msg.text)
-                    }
-                )
-            }
-        }
-    }
-
     private fun detachChatsListener() {
         historyLoadTimeoutJob?.cancel()
         historyLoadTimeoutJob = null
@@ -215,12 +172,11 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         detachChatsListener()
-        activeStreamJob?.cancel()
-        activeStreamJob = null
+        activeRequestJob?.cancel()
+        activeRequestJob = null
         activeUserId = normalizedUid
         hasSelectedInitialChat = false
         cachedMessagesByChat.clear()
-        history.clear()
 
         if (normalizedUid.isBlank()) {
             _uiState.value = AskGeminiUiState()
@@ -229,10 +185,7 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
 
         val ref = chatsRefFor(normalizedUid)
         if (ref == null) {
-            _uiState.value = AskGeminiUiState(
-                isLoadingHistory = false,
-                status = GeminiChatUiStatus.Error("Firebase Database belum siap.")
-            )
+            _uiState.value = AskGeminiUiState(isLoadingHistory = false)
             return
         }
 
@@ -279,7 +232,7 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                 cachedMessagesByChat.putAll(newCache)
 
                 val currentState = _uiState.value
-                val isBusy = activeStreamJob != null ||
+                val isBusy = activeRequestJob != null ||
                     currentState.status is GeminiChatUiStatus.Loading ||
                     currentState.status is GeminiChatUiStatus.Streaming
 
@@ -288,7 +241,6 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                     val latestChat = summaries.firstOrNull()
                     if (latestChat != null) {
                         val latestMessages = newCache[latestChat.chatId].orEmpty()
-                        rebuildGeminiHistory(latestMessages)
                         _uiState.update { state ->
                             state.copy(
                                 activeChatId = latestChat.chatId,
@@ -312,10 +264,8 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
 
                 val activeId = currentState.activeChatId
                 if (activeId != null && !newCache.containsKey(activeId) && !isBusy) {
-                    // Active chat was deleted from another device or session
                     val fallback = summaries.firstOrNull()
                     val fallbackMessages = if (fallback != null) newCache[fallback.chatId].orEmpty() else emptyList()
-                    rebuildGeminiHistory(fallbackMessages)
                     _uiState.update { state ->
                         state.copy(
                             activeChatId = fallback?.chatId,
@@ -329,10 +279,10 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
 
                 if (activeId != null && !isBusy) {
                     val syncedMessages = newCache[activeId].orEmpty()
-                    rebuildGeminiHistory(syncedMessages)
+                    val localErrorBubbles = currentState.messages.filter { it.id.startsWith("local_err_") }
                     _uiState.update { state ->
                         state.copy(
-                            messages = syncedMessages,
+                            messages = syncedMessages + localErrorBubbles,
                             chatSummaries = summaries,
                             isLoadingHistory = false
                         )
@@ -349,14 +299,9 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
 
             override fun onCancelled(error: DatabaseError) {
                 if (activeUserId != normalizedUid) return
-                Log.w(TAG, "Failed to listen to Gemini chats: ${error.message}", error.toException())
+                Log.e(TAG, "Failed to listen to Gemini chats: ${error.message}", error.toException())
                 _uiState.update { state ->
-                    state.copy(
-                        isLoadingHistory = false,
-                        status = GeminiChatUiStatus.Error(
-                            message = error.message.ifBlank { "Gagal memuat riwayat Gemini dari Firebase." }
-                        )
-                    )
+                    state.copy(isLoadingHistory = false)
                 }
             }
         }
@@ -370,11 +315,7 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
             if (activeUserId == normalizedUid && _uiState.value.isLoadingHistory) {
                 Log.w(TAG, "Gemini chat history load timed out after ${RTDB_READ_TIMEOUT_MS}ms")
                 _uiState.update { state ->
-                    if (state.isLoadingHistory) {
-                        state.copy(isLoadingHistory = false)
-                    } else {
-                        state
-                    }
+                    if (state.isLoadingHistory) state.copy(isLoadingHistory = false) else state
                 }
             }
         }
@@ -382,6 +323,7 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         detachChatsListener()
+        activeRequestJob?.cancel()
         super.onCleared()
     }
 
@@ -404,10 +346,9 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun startNewChat() {
-        activeStreamJob?.cancel()
-        activeStreamJob = null
+        activeRequestJob?.cancel()
+        activeRequestJob = null
         hasSelectedInitialChat = true
-        history.clear()
         _uiState.update { state ->
             state.copy(
                 activeChatId = null,
@@ -423,13 +364,12 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
     fun openChat(chatId: String) {
         val uid = activeUserId.orEmpty()
         if (uid.isBlank() || chatId.isBlank()) return
-        activeStreamJob?.cancel()
-        activeStreamJob = null
+        activeRequestJob?.cancel()
+        activeRequestJob = null
         hasSelectedInitialChat = true
 
         val cached = cachedMessagesByChat[chatId]
         if (cached != null) {
-            rebuildGeminiHistory(cached)
             _uiState.update { state ->
                 state.copy(
                     activeChatId = chatId,
@@ -445,12 +385,7 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
 
         val chatMessagesRef = chatsRefFor(uid)?.child(chatId)?.child("messages")
         if (chatMessagesRef == null) {
-            _uiState.update {
-                it.copy(
-                    showHistorySheet = false,
-                    status = GeminiChatUiStatus.Error("Firebase Database belum siap.")
-                )
-            }
+            _uiState.update { it.copy(showHistorySheet = false, isLoadingHistory = false) }
             return
         }
 
@@ -473,7 +408,6 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
             }.onSuccess { loaded ->
                 if (activeUserId != uid || _uiState.value.activeChatId != chatId) return@onSuccess
                 cachedMessagesByChat[chatId] = loaded
-                rebuildGeminiHistory(loaded)
                 _uiState.update { state ->
                     state.copy(
                         messages = loaded,
@@ -482,14 +416,9 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }.onFailure { err ->
                 if (activeUserId != uid || _uiState.value.activeChatId != chatId) return@onFailure
-                Log.w(TAG, "Failed to load chat $chatId", err)
+                Log.e(TAG, "Failed to load chat $chatId", err)
                 _uiState.update { state ->
-                    state.copy(
-                        isLoadingHistory = false,
-                        status = GeminiChatUiStatus.Error(
-                            err.localizedMessage ?: "Gagal membuka riwayat chat."
-                        )
-                    )
+                    state.copy(isLoadingHistory = false)
                 }
             }
         }
@@ -502,8 +431,8 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
 
         val deletingActive = _uiState.value.activeChatId == chatId
         if (deletingActive) {
-            activeStreamJob?.cancel()
-            activeStreamJob = null
+            activeRequestJob?.cancel()
+            activeRequestJob = null
         }
 
         viewModelScope.launch {
@@ -515,7 +444,6 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                 if (deletingActive) {
                     val nextChat = remainingSummaries.firstOrNull()
                     val nextMessages = if (nextChat != null) cachedMessagesByChat[nextChat.chatId].orEmpty() else emptyList()
-                    rebuildGeminiHistory(nextMessages)
                     _uiState.update { state ->
                         state.copy(
                             activeChatId = nextChat?.chatId,
@@ -531,14 +459,7 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
             }.onFailure { err ->
-                Log.w(TAG, "Failed to delete Gemini chat $chatId", err)
-                _uiState.update { state ->
-                    state.copy(
-                        status = GeminiChatUiStatus.Error(
-                            err.localizedMessage ?: "Gagal menghapus chat dari Firebase."
-                        )
-                    )
-                }
+                Log.e(TAG, "Failed to delete Gemini chat $chatId", err)
             }
         }
     }
@@ -552,38 +473,69 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
-            return true
-        }
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
+    private suspend fun callAskGeminiServer(
+        prompt: String,
+        historySnapshot: List<GeminiChatMessage>
+    ): String = withContext(Dispatchers.IO) {
+        val authUser = FirebaseAuth.getInstance().currentUser
+            ?: throw IllegalStateException("No authenticated user")
+        val idToken = authUser.getIdToken(false).awaitResult()?.token
+            ?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Missing Firebase Auth ID token")
+
+        val historyArray = JSONArray()
+        historySnapshot
+            .filter { !it.isStreaming && it.text.isNotBlank() && !it.id.startsWith("local_err_") }
+            .takeLast(20)
+            .forEach { msg ->
+                historyArray.put(
+                    JSONObject().apply {
+                        put("role", if (msg.isFromUser) "user" else "model")
+                        put("text", msg.text)
+                    }
+                )
             }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+
+        val bodyJson = JSONObject().apply {
+            put("prompt", prompt)
+            put("history", historyArray)
+        }.toString()
+
+        val request = Request.Builder()
+            .url(ASK_GEMINI_ENDPOINT)
+            .addHeader("Authorization", "Bearer $idToken")
+            .addHeader("Content-Type", "application/json")
+            .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            val responseText = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IOException("askGemini HTTP ${response.code}: ${responseText.take(300)}")
+            }
+            val parsed = JSONObject(responseText)
+            val reply = parsed.optString("text").trim()
+            if (reply.isBlank()) {
+                throw IOException("askGemini returned empty text")
+            }
+            reply
         }
-        return false
     }
 
-    private suspend fun <T> runWithFallback(
-        block: suspend (GenerativeModel) -> T
-    ): T = withTimeout(TOTAL_GEMINI_TIMEOUT_MS) {
-        try {
-            return@withTimeout withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
-                throw e
-            }
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
+    private fun appendLocalErrorBubble() {
+        val errBubble = GeminiChatMessage(
+            id = "local_err_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}",
+            isFromUser = false,
+            text = FRIENDLY_AI_ERROR_MESSAGE,
+            timestamp = System.currentTimeMillis(),
+            isStreaming = false
+        )
+        _uiState.update { state ->
+            state.copy(
+                messages = state.messages + errBubble,
+                status = GeminiChatUiStatus.Idle
+            )
         }
-        withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
     }
 
     fun sendMessage(rawPrompt: String? = null) {
@@ -598,11 +550,7 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
         val uid = activeUserId.orEmpty()
         val chatsRef = if (uid.isNotBlank()) chatsRefFor(uid) else null
         if (uid.isBlank() || chatsRef == null) {
-            _uiState.update { state ->
-                state.copy(
-                    status = GeminiChatUiStatus.Error("Silakan login terlebih dahulu untuk menyimpan chat Gemini.")
-                )
-            }
+            appendLocalErrorBubble()
             return
         }
 
@@ -621,8 +569,9 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
             timestamp = nowMs,
             isStreaming = false
         )
-        val historySnapshot = history.toList()
-        val shouldSetTitle = isNewChat || _uiState.value.messages.isEmpty()
+        val historySnapshot = _uiState.value.messages
+            .filterNot { it.id.startsWith("local_err_") || it.isStreaming }
+        val shouldSetTitle = isNewChat || historySnapshot.isEmpty()
 
         _uiState.update { state ->
             state.copy(
@@ -634,78 +583,59 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
 
-        activeStreamJob?.cancel()
-        activeStreamJob = viewModelScope.launch {
-            try {
-                // 1) Persist user message to RTDB immediately without blocking Gemini response
-                val userUpdates = mutableMapOf<String, Any>(
-                    "updatedAt" to ServerValue.TIMESTAMP,
-                    "messages/$userMsgId" to mapOf(
-                        "role" to "user",
-                        "text" to prompt,
-                        "timestamp" to ServerValue.TIMESTAMP
-                    )
+        activeRequestJob?.cancel()
+        activeRequestJob = viewModelScope.launch {
+            // 1) Save user message to RTDB without blocking the AI request.
+            val userUpdates = mutableMapOf<String, Any>(
+                "updatedAt" to ServerValue.TIMESTAMP,
+                "messages/$userMsgId" to mapOf(
+                    "role" to "user",
+                    "text" to prompt,
+                    "timestamp" to ServerValue.TIMESTAMP
                 )
-                if (shouldSetTitle) {
-                    userUpdates["title"] = buildChatTitle(prompt)
+            )
+            if (shouldSetTitle) {
+                userUpdates["title"] = buildChatTitle(prompt)
+            }
+            launch {
+                runCatching {
+                    withTimeout(RTDB_WRITE_TIMEOUT_MS) {
+                        chatRef.updateChildren(userUpdates).awaitResult()
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "Failed saving user message to RTDB", err)
                 }
-                launch {
-                    runCatching {
-                        withTimeout(RTDB_WRITE_TIMEOUT_MS) {
-                            chatRef.updateChildren(userUpdates).awaitResult()
+            }
+
+            // 2) Call server endpoint with 30s timeout and 1 automatic retry.
+            var replyText: String? = null
+            var lastError: Throwable? = null
+            try {
+                for (attempt in 1..MAX_ATTEMPTS) {
+                    try {
+                        replyText = withTimeout(REQUEST_TIMEOUT_MS) {
+                            callAskGeminiServer(prompt, historySnapshot)
                         }
-                    }.onFailure { err ->
-                        Log.w(TAG, "Failed saving user Gemini message to RTDB", err)
+                        break
+                    } catch (e: TimeoutCancellationException) {
+                        lastError = e
+                        Log.e(TAG, "askGemini attempt $attempt/$MAX_ATTEMPTS timed out after ${REQUEST_TIMEOUT_MS}ms", e)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        lastError = e
+                        Log.e(TAG, "askGemini attempt $attempt/$MAX_ATTEMPTS failed", e)
                     }
                 }
 
-                // 2) Send to Gemini using existing model & fallback with hard 30s timeout
-                val replyText = runWithFallback { model ->
-                    val chat = model.startChat(history = historySnapshot)
-                    val accumulatedText = StringBuilder()
-                    var hasEmittedFirstChunk = false
-                    chat.sendMessageStream(prompt).collect { chunk ->
-                        val delta = chunk.text
-                        if (!delta.isNullOrEmpty()) {
-                            accumulatedText.append(delta)
-                            val partial = accumulatedText.toString()
-                            if (!hasEmittedFirstChunk) {
-                                hasEmittedFirstChunk = true
-                                _uiState.update { state ->
-                                    state.copy(
-                                        messages = state.messages + GeminiChatMessage(
-                                            id = assistantMsgId,
-                                            isFromUser = false,
-                                            text = partial,
-                                            timestamp = System.currentTimeMillis(),
-                                            isStreaming = true
-                                        ),
-                                        status = GeminiChatUiStatus.Streaming
-                                    )
-                                }
-                            } else {
-                                _uiState.update { state ->
-                                    state.copy(
-                                        messages = state.messages.map { msg ->
-                                            if (msg.id == assistantMsgId) msg.copy(text = partial, isStreaming = true)
-                                            else msg
-                                        },
-                                        status = GeminiChatUiStatus.Streaming
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    accumulatedText.toString()
-                }
-
-                if (replyText.isNotBlank()) {
-                    // 3) Append Gemini reply to RTDB (bounded timeout so UI never hangs)
+                val finalReply = replyText?.trim().orEmpty()
+                if (finalReply.isNotBlank()) {
+                    // Save reply to RTDB asynchronously so UI updates immediately.
                     val modelUpdates = mapOf<String, Any>(
                         "updatedAt" to ServerValue.TIMESTAMP,
                         "messages/$assistantMsgId" to mapOf(
                             "role" to "model",
-                            "text" to replyText,
+                            "text" to finalReply,
                             "timestamp" to ServerValue.TIMESTAMP
                         )
                     )
@@ -715,67 +645,30 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                                 chatRef.updateChildren(modelUpdates).awaitResult()
                             }
                         }.onFailure { err ->
-                            Log.w(TAG, "Failed saving model Gemini reply to RTDB", err)
+                            Log.w(TAG, "Failed saving AI reply to RTDB", err)
                         }
                     }
 
-                    history.add(content("user") { text(prompt) })
-                    history.add(content("model") { text(replyText) })
                     _uiState.update { state ->
-                        val exists = state.messages.any { it.id == assistantMsgId }
-                        val updatedMessages = if (exists) {
-                            state.messages.map { msg ->
-                                if (msg.id == assistantMsgId) msg.copy(text = replyText, isStreaming = false)
-                                else msg
-                            }
-                        } else {
-                            state.messages + GeminiChatMessage(
+                        state.copy(
+                            messages = state.messages + GeminiChatMessage(
                                 id = assistantMsgId,
                                 isFromUser = false,
-                                text = replyText,
+                                text = finalReply,
                                 timestamp = System.currentTimeMillis(),
                                 isStreaming = false
-                            )
-                        }
-                        state.copy(
-                            messages = updatedMessages,
+                            ),
                             status = GeminiChatUiStatus.Idle
                         )
                     }
                 } else {
-                    _uiState.update { state ->
-                        state.copy(
-                            messages = state.messages.filterNot { it.id == assistantMsgId },
-                            status = GeminiChatUiStatus.Error("Model returned an empty response.")
-                        )
-                    }
-                }
-            } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Ask Gemini timed out after ${TOTAL_GEMINI_TIMEOUT_MS}ms", e)
-                _uiState.update { state ->
-                    state.copy(
-                        messages = state.messages.filterNot { it.id == assistantMsgId && it.isStreaming },
-                        status = GeminiChatUiStatus.Error(
-                            "Timeout 30 detik: Gemini tidak merespons. Periksa koneksi atau coba kirim ulang."
-                        )
-                    )
+                    Log.e(TAG, "All askGemini attempts failed", lastError)
+                    appendLocalErrorBubble()
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Ask Gemini generation failed", e)
-                val detail = e.localizedMessage?.trim().orEmpty().ifBlank {
-                    e.message?.trim().orEmpty().ifBlank { "Failed to reach Gemini." }
-                }
-                val realError = "${e.javaClass.simpleName}: $detail"
-                _uiState.update { state ->
-                    state.copy(
-                        messages = state.messages.filterNot { it.id == assistantMsgId && it.isStreaming },
-                        status = GeminiChatUiStatus.Error(message = realError)
-                    )
-                }
             } finally {
-                activeStreamJob = null
+                activeRequestJob = null
             }
         }
     }

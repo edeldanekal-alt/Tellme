@@ -234,39 +234,6 @@ fun AskGeminiScreen(
             }
         }
 
-        // Error Banner (App Check banners & debug tokens are never shown to users)
-        val errorState = uiState.status as? GeminiChatUiStatus.Error
-        if (errorState != null && errorState.message.isNotBlank()) {
-            Surface(
-                color = TellmeErrorRed.copy(alpha = 0.14f),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                    .border(1.dp, TellmeErrorRed.copy(alpha = 0.4f), RoundedCornerShape(14.dp)),
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = errorState.message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TellmeErrorRed,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = onDismissError) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = stringResource(id = R.string.confirm_cancel),
-                            tint = TellmeErrorRed,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            }
-        }
-
         // Messages List
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (uiState.isLoadingHistory && uiState.messages.isEmpty()) {
