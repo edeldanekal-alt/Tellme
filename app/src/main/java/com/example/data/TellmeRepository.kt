@@ -1348,28 +1348,30 @@ class TellmeRepository(
         myUid: String,
         friendUid: String,
         messageId: String
+    ): Result<Unit> = deletePrivateMessagesBatch(myUid, friendUid, setOf(messageId))
+
+    suspend fun deletePrivateMessagesBatch(
+        myUid: String,
+        friendUid: String,
+        messageIds: Set<String>
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            if (messageId.isBlank() || messageId.startsWith("pending_")) {
+            val cleanIds = messageIds.filter { it.isNotBlank() && !it.startsWith("pending_") }
+            if (cleanIds.isEmpty()) {
                 return@withContext Result.success(Unit)
             }
             val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
             require(isParticipant(myUid, roomId)) { "Akses ditolak" }
             val database = requireDatabase()
-            val deleteOutcome = runCatching {
-                database.getReference("private_chat").child(roomId).child(messageId)
-                    .removeValue().awaitResult()
+            // Atomic single roundtrip: removes message node AND sets tombstone simultaneously
+            // so the receiver's ChildEventListener drops the message in < 1 second.
+            val updates = HashMap<String, Any?>(cleanIds.size * 2)
+            for (msgId in cleanIds) {
+                updates["private_chat/$roomId/$msgId"] = null
+                updates["private_chat_meta/$roomId/deletedForEveryone/$msgId"] = true
             }
-            val tombstoneOutcome = runCatching {
-                database.getReference("private_chat_meta").child(roomId)
-                    .child("deletedForEveryone").child(messageId).setValue(true).awaitResult()
-            }
-            runCatching { hideMessageForUser(myUid, messageId) }
-            if (deleteOutcome.isFailure && tombstoneOutcome.isFailure) {
-                throw deleteOutcome.exceptionOrNull()
-                    ?: tombstoneOutcome.exceptionOrNull()
-                    ?: IOException("Gagal menghapus pesan")
-            }
+            database.reference.updateChildren(updates).awaitResult()
+            runCatching { hideMessagesForUser(myUid, cleanIds.toSet()) }
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)

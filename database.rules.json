@@ -38,15 +38,6 @@
       "$uid": {
         ".read": "auth != null",
         ".write": "auth != null && auth.uid == $uid",
-        "gemini_chats": {
-          ".read": "auth != null && auth.uid == $uid",
-          ".write": "auth != null && auth.uid == $uid",
-          "$chatId": {
-            "messages": {
-              ".indexOn": ["timestamp"]
-            }
-          }
-        },
         "friends": {
           ".read": "auth != null",
           ".write": "auth != null"

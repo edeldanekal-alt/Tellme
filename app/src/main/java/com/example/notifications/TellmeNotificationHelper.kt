@@ -135,15 +135,18 @@ object TellmeNotificationHelper {
     }
 
     @Suppress("DEPRECATION")
-    private fun pulseWakeLockForNotification(context: Context, durationMs: Long = 4_000L) {
+    private fun pulseWakeLockForNotification(context: Context, durationMs: Long = 5_000L) {
         runCatching {
             val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-            val wl = pm.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                "tellme:notification_pulse"
+            // SCREEN_BRIGHT_WAKE_LOCK + ACQUIRE_CAUSES_WAKEUP actually turns the display on from idle/lockscreen.
+            val screenWl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                    PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                    PowerManager.ON_AFTER_RELEASE,
+                "tellme:screen_wake_pulse"
             )
-            wl.setReferenceCounted(false)
-            wl.acquire(durationMs)
+            screenWl.setReferenceCounted(false)
+            screenWl.acquire(durationMs)
         }
     }
 
@@ -315,7 +318,10 @@ object TellmeNotificationHelper {
 
         runCatching {
             val intent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                putExtra("wake_for_call", true)
             }
             val pendingIntent = PendingIntent.getActivity(
                 context,
@@ -352,7 +358,7 @@ object TellmeNotificationHelper {
                 builder.setDefaults(NotificationCompat.DEFAULT_VIBRATE or NotificationCompat.DEFAULT_LIGHTS)
             }
 
-            pulseWakeLockForNotification(context, durationMs = 6_000L)
+            pulseWakeLockForNotification(context, durationMs = 15_000L)
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
         }
     }

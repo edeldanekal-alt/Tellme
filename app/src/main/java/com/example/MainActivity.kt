@@ -98,7 +98,6 @@ import com.example.data.TellmeRepository
 import com.example.data.VoipCallStatus
 import com.example.data.VoipCallType
 import com.example.notifications.TellmeBackgroundSyncService
-import com.example.ui.AskGeminiViewModel
 import com.example.ui.BannerKind
 import com.example.ui.ChatViewModel
 import com.example.ui.MainTab
@@ -106,7 +105,6 @@ import com.example.ui.components.ForwardMessageDialog
 import com.example.ui.components.FriendProfilePhotoDialog
 import com.example.ui.components.TellmeUserAvatar
 import com.example.ui.screens.AppLockGateScreen
-import com.example.ui.screens.AskGeminiScreen
 import com.example.ui.screens.CameraXLocalPreviewAndStream
 import com.example.ui.screens.CreateProfileScreen
 import com.example.ui.screens.GroupChatScreen
@@ -131,7 +129,6 @@ import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private val viewModel: ChatViewModel by viewModels()
-    private val askGeminiViewModel: AskGeminiViewModel by viewModels()
     private val isInPipModeState = mutableStateOf(false)
     private val pipChangedListener = Consumer<PictureInPictureModeChangedInfo> { info ->
         isInPipModeState.value = info.isInPictureInPictureMode
@@ -189,8 +186,43 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingNotificationIntent(intent: android.content.Intent?) {
         val chatId = intent?.getStringExtra("chatId")
         val senderUid = intent?.getStringExtra("senderUid")
+        if (intent?.getBooleanExtra("wake_for_call", false) == true) {
+            applyLockscreenWakeFlags()
+        }
         if (!chatId.isNullOrBlank() || !senderUid.isNullOrBlank()) {
             viewModel.handleNotificationChatIntent(chatId, senderUid)
+        }
+    }
+
+    private fun applyLockscreenWakeFlags() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true)
+                setTurnScreenOn(true)
+            } else {
+                @Suppress("DEPRECATION")
+                window.addFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                )
+            }
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun clearLockscreenWakeFlags() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(false)
+                setTurnScreenOn(false)
+            } else {
+                @Suppress("DEPRECATION")
+                window.clearFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                )
+            }
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -200,6 +232,9 @@ class MainActivity : ComponentActivity() {
         val initialFirebaseReady = TellmeFirebaseBootstrap.ensureInitialized(this)
         com.example.notifications.TellmeNotificationHelper.ensureChannels(this)
         handleIncomingNotificationIntent(intent)
+        if (intent?.getBooleanExtra("wake_for_call", false) == true) {
+            applyLockscreenWakeFlags()
+        }
         runCatching {
             enableEdgeToEdge(
                 statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -209,7 +244,6 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-            val askGeminiState by askGeminiViewModel.uiState.collectAsStateWithLifecycle()
             val remoteVideoBitmap by viewModel.remoteVideoBitmap.collectAsStateWithLifecycle()
             val isDarkMode = uiState.themeMode == AppThemeMode.DARK
 
@@ -298,9 +332,13 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Bind Ask Gemini local encrypted history to the active user account
-                LaunchedEffect(uiState.currentUser?.uid, firebaseUser?.uid) {
-                    askGeminiViewModel.bindUser(uiState.currentUser?.uid ?: firebaseUser?.uid)
+                // Keep screen awake and visible over lockscreen while an incoming/active call is live
+                LaunchedEffect(uiState.activeCall?.callId, uiState.activeCall?.status) {
+                    if (uiState.activeCall != null) {
+                        applyLockscreenWakeFlags()
+                    } else {
+                        clearLockscreenWakeFlags()
+                    }
                 }
 
                 // Request POST_NOTIFICATIONS on first open (Android 13+)
@@ -338,7 +376,6 @@ class MainActivity : ComponentActivity() {
                     uiState.appLockConfig.enabled && uiState.isAppLocked -> "app_lock"
                     uiState.activeCall != null && (!uiState.isCallMinimized || isInPipMode) -> "voice_call"
                     uiState.showSettings -> "settings"
-                    uiState.showAskGemini -> "ask_gemini"
                     uiState.showMyProfile -> "my_profile"
                     uiState.activePrivateFriend != null -> "private_chat"
                     uiState.activeGroup != null -> "group_chat"
@@ -602,20 +639,6 @@ class MainActivity : ComponentActivity() {
                                 onBackClick = viewModel::closeSettings
                             )
 
-                            "ask_gemini" -> AskGeminiScreen(
-                                uiState = askGeminiState,
-                                onInputChanged = askGeminiViewModel::onInputChanged,
-                                onSendClick = { askGeminiViewModel.sendMessage() },
-                                onNewChat = askGeminiViewModel::startNewChat,
-                                onOpenHistory = askGeminiViewModel::openHistorySheet,
-                                onDismissHistory = askGeminiViewModel::dismissHistorySheet,
-                                onSelectChat = askGeminiViewModel::openChat,
-                                onDeleteChat = askGeminiViewModel::deleteChat,
-                                onClearConversation = askGeminiViewModel::clearConversation,
-                                onDismissError = askGeminiViewModel::dismissError,
-                                onBackClick = viewModel::closeAskGemini
-                            )
-
                             "my_profile" -> {
                                 val profile = uiState.currentUser
                                 if (profile != null) {
@@ -748,9 +771,7 @@ class MainActivity : ComponentActivity() {
                                 onStartVoiceCallFromLog = viewModel::startVoiceCall,
                                 onStartVideoCallFromLog = viewModel::startVideoCall,
                                 onDeleteCallLog = viewModel::deleteCallLog,
-                                onDeleteRecentChats = viewModel::deleteRecentChats,
-                                latestGeminiChat = askGeminiState.chatSummaries.firstOrNull(),
-                                onOpenAskGemini = viewModel::openAskGemini
+                                onDeleteRecentChats = viewModel::deleteRecentChats
                             )
                         }
 

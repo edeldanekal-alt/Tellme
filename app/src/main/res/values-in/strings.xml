@@ -107,23 +107,6 @@
     <string name="notif_channel_name">Pesan Tellme</string>
     <string name="notif_channel_desc">Notifikasi real-time saat ada pesan baru masuk di Tellme</string>
 
-    <!-- Ask Gemini -->
-    <string name="ask_gemini_label">Ask Gemini</string>
-    <string name="ask_gemini_subtitle">Asisten AI</string>
-    <string name="ask_gemini_clear">Hapus percakapan</string>
-    <string name="ask_gemini_empty_title">Chat dengan Gemini</string>
-    <string name="ask_gemini_empty_subtitle">Tanyakan apa saja, terjemahkan teks, atau cari ide langsung di dalam Tellme.</string>
-    <string name="ask_gemini_thinking">Gemini sedang berpikir…</string>
-    <string name="ask_gemini_input_placeholder">Tanya Gemini apa saja…</string>
-    <string name="ask_gemini_new_chat">Chat Baru</string>
-    <string name="ask_gemini_history">Riwayat Chat</string>
-    <string name="ask_gemini_history_empty">Belum ada riwayat chat Gemini</string>
-    <string name="ask_gemini_loading_history">Memuat riwayat…</string>
-    <string name="ask_gemini_pinned_label">Disematkan</string>
-    <string name="ask_gemini_delete_chat">Hapus Chat</string>
-    <string name="ask_gemini_delete_confirm">Hapus percakapan Gemini ini secara permanen?</string>
-    <string name="ask_gemini_delete_action">Hapus</string>
-
     <!-- Settings, Security, Drive Backup & About -->
     <string name="settings_title">Setting</string>
     <string name="settings_ringtone_title">Ringtone Pesan Masuk</string>

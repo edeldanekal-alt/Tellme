@@ -107,23 +107,6 @@
     <string name="notif_channel_name">Tellme Messages</string>
     <string name="notif_channel_desc">Real-time notifications when new messages arrive in Tellme</string>
 
-    <!-- Ask Gemini -->
-    <string name="ask_gemini_label">Ask Gemini</string>
-    <string name="ask_gemini_subtitle">AI Assistant</string>
-    <string name="ask_gemini_clear">Clear chat</string>
-    <string name="ask_gemini_empty_title">Chat with Gemini</string>
-    <string name="ask_gemini_empty_subtitle">Ask anything, translate text, draft replies, or brainstorm ideas right inside Tellme.</string>
-    <string name="ask_gemini_thinking">Gemini is thinking…</string>
-    <string name="ask_gemini_input_placeholder">Ask Gemini anything…</string>
-    <string name="ask_gemini_new_chat">New Chat</string>
-    <string name="ask_gemini_history">Chat History</string>
-    <string name="ask_gemini_history_empty">No saved Gemini chats yet</string>
-    <string name="ask_gemini_loading_history">Loading history…</string>
-    <string name="ask_gemini_pinned_label">Pinned</string>
-    <string name="ask_gemini_delete_chat">Delete Chat</string>
-    <string name="ask_gemini_delete_confirm">Delete this Gemini chat permanently?</string>
-    <string name="ask_gemini_delete_action">Delete</string>
-
     <!-- Settings, Security, Drive Backup & About -->
     <string name="settings_title">Settings</string>
     <string name="settings_ringtone_title">Incoming Message Ringtone</string>

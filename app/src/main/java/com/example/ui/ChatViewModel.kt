@@ -90,7 +90,6 @@ data class TellmeUiState(
     val selectedTab: MainTab = MainTab.CHATS,
     val showMyProfile: Boolean = false,
     val showSettings: Boolean = false,
-    val showAskGemini: Boolean = false,
     val activePrivateFriend: TellmeUser? = null,
     val activeGroup: TellmeGroup? = null,
 
@@ -880,20 +879,6 @@ class ChatViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             preferences.setSparkleMode(enabled)
         }
-    }
-
-    fun openAskGemini() {
-        _uiState.update {
-            it.copy(
-                showAskGemini = true,
-                showSettings = false,
-                showMyProfile = false
-            )
-        }
-    }
-
-    fun closeAskGemini() {
-        _uiState.update { it.copy(showAskGemini = false) }
     }
 
     fun saveAppLock(mode: AppLockMode, secret: String) {
@@ -1817,31 +1802,36 @@ class ChatViewModel @JvmOverloads constructor(
     fun deletePrivateMessageForEveryone(messageId: String) {
         val user = _uiState.value.currentUser ?: return
         val friend = _uiState.value.activePrivateFriend ?: return
+        val removedBackup = activePrivateMessagesMap.remove(messageId)
+        activePrivateDeletedIds = activePrivateDeletedIds + messageId
+        _uiState.update {
+            it.copy(
+                hiddenMessageIds = it.hiddenMessageIds + messageId,
+                privateMessages = it.privateMessages.filterNot { m -> m.id == messageId },
+                toastFeedback = "Pesan dihapus untuk semua orang"
+            )
+        }
+        publishActivePrivateMessages(user, friend)
         viewModelScope.launch {
-            preferences.hideMessageForUser(user.uid, messageId)
+            launch { preferences.hideMessageForUser(user.uid, messageId) }
             val res = repository.deletePrivateMessage(user.uid, friend.uid, messageId)
-            res.fold(
-                onSuccess = {
+            if (res.isFailure) {
+                val err = res.exceptionOrNull()
+                if (removedBackup != null && _uiState.value.activePrivateFriend?.uid == friend.uid) {
+                    activePrivateMessagesMap[messageId] = removedBackup
+                    activePrivateDeletedIds = activePrivateDeletedIds - messageId
                     _uiState.update {
                         it.copy(
-                            hiddenMessageIds = it.hiddenMessageIds + messageId,
-                            privateMessages = it.privateMessages.filterNot { m -> m.id == messageId },
-                            toastFeedback = "Pesan dihapus untuk semua orang"
-                        )
-                    }
-                    refreshPrivateMessages(user, friend)
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(
+                            hiddenMessageIds = it.hiddenMessageIds - messageId,
                             toastFeedback = TellmeRepository.friendlyNetworkMessage(
-                                err,
+                                err ?: IllegalStateException("Gagal menghapus pesan"),
                                 "Gagal menghapus pesan"
                             )
                         )
                     }
+                    publishActivePrivateMessages(user, friend)
                 }
-            )
+            }
         }
     }
 
@@ -1904,28 +1894,39 @@ class ChatViewModel @JvmOverloads constructor(
             val m = currentMsgs.firstOrNull { it.id == id }
             m != null && (m.senderUid == user.uid || (m.senderUid.isBlank() && m.senderName.equals(user.username, ignoreCase = true)))
         }
+        val backups = mineIds.mapNotNull { id -> activePrivateMessagesMap[id]?.let { id to it } }
+        cleanIds.forEach { activePrivateMessagesMap.remove(it) }
+        activePrivateDeletedIds = activePrivateDeletedIds + mineIds
+        _uiState.update {
+            it.copy(
+                hiddenMessageIds = it.hiddenMessageIds + cleanIds,
+                privateMessages = it.privateMessages.filterNot { m -> m.id in cleanIds },
+                toastFeedback = when {
+                    otherIds.isNotEmpty() -> "${mineIds.size} pesan dihapus untuk semua orang, ${otherIds.size} disembunyikan untuk Anda"
+                    else -> "${mineIds.size} pesan dihapus untuk semua orang"
+                }
+            )
+        }
+        publishActivePrivateMessages(user, friend)
         viewModelScope.launch {
-            preferences.hideMessagesForUser(user.uid, cleanIds)
+            launch { preferences.hideMessagesForUser(user.uid, cleanIds) }
             if (otherIds.isNotEmpty()) {
-                repository.hideMessagesForUser(user.uid, otherIds)
+                launch { repository.hideMessagesForUser(user.uid, otherIds) }
             }
-            var failed = 0
-            mineIds.forEach { msgId ->
-                val res = repository.deletePrivateMessage(user.uid, friend.uid, msgId)
-                if (res.isFailure) failed++
-            }
-            _uiState.update {
-                it.copy(
-                    hiddenMessageIds = it.hiddenMessageIds + cleanIds,
-                    privateMessages = it.privateMessages.filterNot { m -> m.id in cleanIds },
-                    toastFeedback = when {
-                        failed > 0 -> "${mineIds.size - failed} pesan dihapus untuk semua, $failed gagal"
-                        otherIds.isNotEmpty() -> "${mineIds.size} pesan dihapus untuk semua orang, ${otherIds.size} disembunyikan untuk Anda"
-                        else -> "${mineIds.size} pesan dihapus untuk semua orang"
+            if (mineIds.isNotEmpty()) {
+                val res = repository.deletePrivateMessagesBatch(user.uid, friend.uid, mineIds.toSet())
+                if (res.isFailure && _uiState.value.activePrivateFriend?.uid == friend.uid) {
+                    backups.forEach { (id, msg) -> activePrivateMessagesMap[id] = msg }
+                    activePrivateDeletedIds = activePrivateDeletedIds - mineIds.toSet()
+                    _uiState.update {
+                        it.copy(
+                            hiddenMessageIds = it.hiddenMessageIds - mineIds.toSet(),
+                            toastFeedback = "Gagal menghapus ${mineIds.size} pesan"
+                        )
                     }
-                )
+                    publishActivePrivateMessages(user, friend)
+                }
             }
-            refreshPrivateMessages(user, friend)
         }
     }
 

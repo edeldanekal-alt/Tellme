@@ -83,6 +83,7 @@ import com.example.data.PrivateMessage
 import com.example.data.TellmeUser
 import com.example.ui.components.AttachmentPickerSheet
 import com.example.ui.components.EmojiPickerPanel
+import com.example.ui.components.PaperFlakeDisintegrationRow
 import com.example.ui.components.TellmeRichInputBar
 import com.example.ui.components.TellmeUserAvatar
 import com.example.ui.components.TypingIndicatorBubble
@@ -171,6 +172,20 @@ fun PrivateChatScreen(
     var isSelectionMode by remember { mutableStateOf(false) }
     var selectedMessageIds by remember { mutableStateOf(setOf<String>()) }
     var showMultiDeleteDialog by remember { mutableStateOf(false) }
+    var vanishingMessages by remember(friend.uid) { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+    var previousVisibleMeta by remember(friend.uid) { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+    LaunchedEffect(visibleMessages) {
+        val currentMap = visibleMessages.associate { msg ->
+            val mine = if (msg.senderUid.isNotBlank()) msg.senderUid == myUser.uid
+            else msg.senderName.equals(myUser.username, ignoreCase = true)
+            msg.id to mine
+        }
+        val removed = previousVisibleMeta.filterKeys { it !in currentMap }
+        if (removed.isNotEmpty() && previousVisibleMeta.size <= currentMap.size + 40) {
+            vanishingMessages = vanishingMessages + removed
+        }
+        previousVisibleMeta = currentMap
+    }
     val recorder = remember { VoiceNoteRecorderState(context) }
 
     val selectableIds = remember(visibleMessages) {
@@ -700,9 +715,30 @@ fun PrivateChatScreen(
                                     },
                                     onSaveAttachment = onSaveAttachment,
                                     onForwardMessage = onForwardMessage,
-                                    onDeleteForMe = onDeleteForMe,
-                                    onDeleteForEveryone = onDeleteForEveryone
+                                    onDeleteForMe = { id ->
+                                        vanishingMessages = vanishingMessages + (id to isMine)
+                                        onDeleteForMe(id)
+                                    },
+                                    onDeleteForEveryone = { id ->
+                                        vanishingMessages = vanishingMessages + (id to isMine)
+                                        onDeleteForEveryone(id)
+                                    }
                                 )
+                            }
+
+                            if (vanishingMessages.isNotEmpty()) {
+                                items(
+                                    items = vanishingMessages.entries.toList(),
+                                    key = { "flake_${it.key}" }
+                                ) { (msgId, wasMine) ->
+                                    PaperFlakeDisintegrationRow(
+                                        seedKey = msgId,
+                                        isMine = wasMine,
+                                        onFinished = {
+                                            vanishingMessages = vanishingMessages - msgId
+                                        }
+                                    )
+                                }
                             }
 
                             if (isFriendTyping) {
@@ -870,6 +906,11 @@ fun PrivateChatScreen(
                     androidx.compose.material3.OutlinedButton(
                         onClick = {
                             val ids = selectedMessageIds
+                            val vanish = ids.associateWith { id ->
+                                val m = visibleMessages.firstOrNull { it.id == id }
+                                m != null && (m.senderUid == myUser.uid || (m.senderUid.isBlank() && m.senderName.equals(myUser.username, ignoreCase = true)))
+                            }
+                            vanishingMessages = vanishingMessages + vanish
                             showMultiDeleteDialog = false
                             isSelectionMode = false
                             selectedMessageIds = emptySet()
@@ -890,6 +931,11 @@ fun PrivateChatScreen(
                         Button(
                             onClick = {
                                 val ids = selectedMessageIds
+                                val vanish = ids.associateWith { id ->
+                                    val m = visibleMessages.firstOrNull { it.id == id }
+                                    m != null && (m.senderUid == myUser.uid || (m.senderUid.isBlank() && m.senderName.equals(myUser.username, ignoreCase = true)))
+                                }
+                                vanishingMessages = vanishingMessages + vanish
                                 showMultiDeleteDialog = false
                                 isSelectionMode = false
                                 selectedMessageIds = emptySet()

@@ -10,6 +10,8 @@ import android.net.Uri
 import android.os.Build
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -121,6 +123,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -2823,3 +2826,125 @@ fun WhatsAppWallpaperCanvas(
         }
     }
 }
+
+private data class PaperFlakeSpec(
+    val startXFraction: Float,
+    val startYFraction: Float,
+    val widthDp: Float,
+    val heightDp: Float,
+    val driftXDp: Float,
+    val riseYDp: Float,
+    val swayAmpDp: Float,
+    val swayFreq: Float,
+    val initialAngle: Float,
+    val spinDeg: Float,
+    val colorIndex: Int,
+    val delayFraction: Float
+)
+
+/**
+ * Plays a crisp, airy paper-flake disintegration animation over the deleted bubble slot
+ * while the message vanishes upward into thin air.
+ */
+@Composable
+fun PaperFlakeDisintegrationRow(
+    seedKey: String,
+    isMine: Boolean,
+    onFinished: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val progress = remember(seedKey) { Animatable(0f) }
+    val flakes = remember(seedKey) {
+        val rng = kotlin.random.Random(seedKey.hashCode())
+        List(28) {
+            PaperFlakeSpec(
+                startXFraction = 0.04f + rng.nextFloat() * 0.92f,
+                startYFraction = 0.15f + rng.nextFloat() * 0.72f,
+                widthDp = 4.0f + rng.nextFloat() * 6.0f,
+                heightDp = 2.6f + rng.nextFloat() * 4.4f,
+                driftXDp = (rng.nextFloat() - 0.5f) * 76f,
+                riseYDp = 24f + rng.nextFloat() * 58f,
+                swayAmpDp = 4f + rng.nextFloat() * 9f,
+                swayFreq = 1.6f + rng.nextFloat() * 2.2f,
+                initialAngle = rng.nextFloat() * 360f,
+                spinDeg = (rng.nextFloat() - 0.5f) * 420f,
+                colorIndex = rng.nextInt(4),
+                delayFraction = rng.nextFloat() * 0.22f
+            )
+        }
+    }
+    val palette = if (isMine) {
+        listOf(
+            Color(0xFFFFFFFF),
+            Color(0xFFD9FDD3),
+            Color(0xFFA7F3D0),
+            Color(0xFFE2F5EA)
+        )
+    } else {
+        listOf(
+            Color(0xFFFFFFFF),
+            Color(0xFFF1F5F9),
+            Color(0xFFE2E8F0),
+            Color(0xFFDBEAFE)
+        )
+    }
+
+    LaunchedEffect(seedKey) {
+        progress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 680, easing = FastOutSlowInEasing)
+        )
+        onFinished()
+    }
+
+    val p = progress.value
+    val rowHeightScale = if (p < 0.65f) 1f else (1f - (p - 0.65f) / 0.35f).coerceIn(0f, 1f)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height((48f * rowHeightScale).dp)
+            .testTag("paper_flake_delete_anim"),
+        contentAlignment = if (isMine) Alignment.CenterEnd else Alignment.CenterStart
+    ) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth(0.76f)
+                .height(48.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+            for (flake in flakes) {
+                val localT = ((p - flake.delayFraction) / (1f - flake.delayFraction)).coerceIn(0f, 1f)
+                if (localT <= 0f || localT >= 1f) continue
+
+                val alpha = ((1f - localT) * (1f - localT * 0.45f)).coerceIn(0f, 1f)
+                val swayPx = kotlin.math.sin(localT * kotlin.math.PI.toFloat() * flake.swayFreq) * flake.swayAmpDp.dp.toPx()
+                val cx = w * flake.startXFraction + flake.driftXDp.dp.toPx() * localT + swayPx
+                val cy = h * flake.startYFraction - flake.riseYDp.dp.toPx() * localT
+                val scale = (1f - localT * 0.55f).coerceAtLeast(0.2f)
+                val fw = flake.widthDp.dp.toPx() * scale
+                val fh = flake.heightDp.dp.toPx() * scale
+                val angle = flake.initialAngle + flake.spinDeg * localT
+                val flakeColor = palette[flake.colorIndex].copy(alpha = alpha * 0.96f)
+
+                rotate(degrees = angle, pivot = Offset(cx, cy)) {
+                    drawRoundRect(
+                        color = flakeColor,
+                        topLeft = Offset(cx - fw * 0.5f, cy - fh * 0.5f),
+                        size = Size(fw, fh),
+                        cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
+                    )
+                    drawRoundRect(
+                        color = Color.Black.copy(alpha = alpha * 0.10f),
+                        topLeft = Offset(cx - fw * 0.5f, cy - fh * 0.5f),
+                        size = Size(fw, fh),
+                        cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx()),
+                        style = Stroke(width = 0.6.dp.toPx())
+                    )
+                }
+            }
+        }
+    }
+}
+
