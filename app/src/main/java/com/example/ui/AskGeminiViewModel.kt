@@ -4,9 +4,9 @@ import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.aistudio.tellme.kqmtxz.BuildConfig
 import com.example.data.TellmeDatabase
 import com.example.data.awaitResult
-import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.DatabaseReference
@@ -35,7 +35,15 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "AskGeminiViewModel"
-private const val ASK_GEMINI_ENDPOINT = "https://asia-southeast1-tellme-a51e3.cloudfunctions.net/askGemini"
+private const val GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+private const val SYSTEM_PROMPT =
+    "You are a helpful, concise, and friendly AI assistant integrated inside the Tellme messaging app. " +
+        "Always reply in the same language the user writes in (Indonesian if they write in Indonesian, English if in English, etc.)."
+private val PREFERRED_GEMINI_MODELS = listOf(
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash"
+)
 private const val REQUEST_TIMEOUT_MS = 30_000L
 private const val MAX_ATTEMPTS = 2 // 1 initial attempt + 1 retry
 private const val RTDB_READ_TIMEOUT_MS = 10_000L
@@ -79,10 +87,13 @@ data class AskGeminiUiState(
 )
 
 /**
- * Sends Gemini prompts through the backend `askGemini` HTTPS endpoint using the user's
- * Firebase Auth ID token. Holds zero client-side API keys and zero hardcoded model names.
+ * Sends Gemini prompts directly to the Google AI Studio REST API using BuildConfig.GEMINI_API_KEY.
+ * Does not depend on Firebase Functions, Firebase AI Logic, or App Check.
  */
 class AskGeminiViewModel(application: Application) : AndroidViewModel(application) {
+
+    @Volatile
+    private var cachedWorkingModel: String? = null
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -473,53 +484,185 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private suspend fun callAskGeminiServer(
+    private fun getConfiguredApiKey(): String {
+        val key = BuildConfig.GEMINI_API_KEY.trim()
+        if (key.isBlank() || key == "YOUR_GEMINI_API_KEY" || key == "GEMINI_API_KEY_DEFAULT_VALUE") {
+            throw IllegalStateException("GEMINI_API_KEY is not configured in BuildConfig")
+        }
+        return key
+    }
+
+    private fun buildGeminiRequestBody(
         prompt: String,
         historySnapshot: List<GeminiChatMessage>
-    ): String = withContext(Dispatchers.IO) {
-        val authUser = FirebaseAuth.getInstance().currentUser
-            ?: throw IllegalStateException("No authenticated user")
-        val idToken = authUser.getIdToken(false).awaitResult()?.token
-            ?.takeIf { it.isNotBlank() }
-            ?: throw IllegalStateException("Missing Firebase Auth ID token")
-
-        val historyArray = JSONArray()
+    ): String {
+        val turns = mutableListOf<Pair<String, String>>()
         historySnapshot
             .filter { !it.isStreaming && it.text.isNotBlank() && !it.id.startsWith("local_err_") }
             .takeLast(20)
             .forEach { msg ->
-                historyArray.put(
-                    JSONObject().apply {
-                        put("role", if (msg.isFromUser) "user" else "model")
-                        put("text", msg.text)
+                val role = if (msg.isFromUser) "user" else "model"
+                val cleanText = msg.text.trim().take(4000)
+                if (cleanText.isNotBlank()) {
+                    if (turns.isEmpty() && role == "model") return@forEach
+                    val prev = turns.lastOrNull()
+                    if (prev != null && prev.first == role) {
+                        turns[turns.lastIndex] = role to "${prev.second}\n$cleanText"
+                    } else {
+                        turns.add(role to cleanText)
                     }
-                )
+                }
             }
 
-        val bodyJson = JSONObject().apply {
-            put("prompt", prompt)
-            put("history", historyArray)
-        }.toString()
+        val cleanPrompt = prompt.trim().take(4000)
+        val last = turns.lastOrNull()
+        if (last != null && last.first == "user") {
+            turns[turns.lastIndex] = "user" to "${last.second}\n$cleanPrompt"
+        } else {
+            turns.add("user" to cleanPrompt)
+        }
 
+        val contentsArray = JSONArray()
+        for ((role, text) in turns) {
+            contentsArray.put(
+                JSONObject().apply {
+                    put("role", role)
+                    put(
+                        "parts",
+                        JSONArray().put(JSONObject().apply { put("text", text) })
+                    )
+                }
+            )
+        }
+
+        return JSONObject().apply {
+            put(
+                "systemInstruction",
+                JSONObject().apply {
+                    put("parts", JSONArray().put(JSONObject().apply { put("text", SYSTEM_PROMPT) }))
+                }
+            )
+            put("contents", contentsArray)
+        }.toString()
+    }
+
+    private fun extractReplyText(responseText: String): String {
+        val root = JSONObject(responseText)
+        val candidates = root.optJSONArray("candidates") ?: return ""
+        val first = candidates.optJSONObject(0) ?: return ""
+        val parts = first.optJSONObject("content")?.optJSONArray("parts") ?: return ""
+        val builder = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            if (part.optBoolean("thought", false)) continue
+            val chunk = part.optString("text")
+            if (chunk.isNotEmpty()) {
+                builder.append(chunk)
+            }
+        }
+        return builder.toString().trim()
+    }
+
+    private fun callModelOnce(model: String, apiKey: String, bodyJson: String): Pair<Int, String> {
+        val url = "$GEMINI_API_BASE_URL/models/$model:generateContent"
         val request = Request.Builder()
-            .url(ASK_GEMINI_ENDPOINT)
-            .addHeader("Authorization", "Bearer $idToken")
+            .url(url)
+            .addHeader("x-goog-api-key", apiKey)
             .addHeader("Content-Type", "application/json")
             .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
         httpClient.newCall(request).execute().use { response ->
-            val responseText = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw IOException("askGemini HTTP ${response.code}: ${responseText.take(300)}")
-            }
-            val parsed = JSONObject(responseText)
-            val reply = parsed.optString("text").trim()
-            if (reply.isBlank()) {
-                throw IOException("askGemini returned empty text")
-            }
-            reply
+            return response.code to response.body?.string().orEmpty()
         }
+    }
+
+    private fun discoverAvailableFlashModel(apiKey: String): String? {
+        val request = Request.Builder()
+            .url("$GEMINI_API_BASE_URL/models")
+            .addHeader("x-goog-api-key", apiKey)
+            .get()
+            .build()
+
+        return runCatching {
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val body = response.body?.string().orEmpty()
+                val models = JSONObject(body).optJSONArray("models") ?: return@use null
+                val supported = mutableListOf<String>()
+                for (i in 0 until models.length()) {
+                    val obj = models.optJSONObject(i) ?: continue
+                    val rawName = obj.optString("name").removePrefix("models/").trim()
+                    if (rawName.isBlank()) continue
+                    val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                    var canGenerate = false
+                    for (j in 0 until methods.length()) {
+                        if (methods.optString(j) == "generateContent") {
+                            canGenerate = true
+                            break
+                        }
+                    }
+                    if (canGenerate && rawName.startsWith("gemini-")) {
+                        supported.add(rawName)
+                    }
+                }
+                supported.firstOrNull { it.contains("flash") && !it.contains("tts") && !it.contains("image") && !it.contains("audio") }
+                    ?: supported.firstOrNull { !it.contains("tts") && !it.contains("image") && !it.contains("embedding") }
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun callGeminiDirectApi(
+        prompt: String,
+        historySnapshot: List<GeminiChatMessage>
+    ): String = withContext(Dispatchers.IO) {
+        val apiKey = getConfiguredApiKey()
+        val bodyJson = buildGeminiRequestBody(prompt, historySnapshot)
+
+        val candidates = buildList {
+            cachedWorkingModel?.let { add(it) }
+            PREFERRED_GEMINI_MODELS.forEach { if (!contains(it)) add(it) }
+        }
+
+        var lastStatus = 0
+        var lastBody = ""
+
+        for (model in candidates) {
+            val (code, responseText) = callModelOnce(model, apiKey, bodyJson)
+            if (code in 200..299) {
+                val reply = extractReplyText(responseText)
+                if (reply.isNotBlank()) {
+                    cachedWorkingModel = model
+                    return@withContext reply
+                }
+                throw IOException("Gemini ($model) returned empty text")
+            }
+            lastStatus = code
+            lastBody = responseText
+            Log.w(TAG, "Gemini model $model failed HTTP $code: ${responseText.take(240)}")
+            // On 404 (model retired/unavailable), automatically try the next model.
+            if (code != 404) {
+                throw IOException("Gemini HTTP $code: ${responseText.take(300)}")
+            }
+        }
+
+        // All static preferred models returned 404 — discover an active model for this API key.
+        val discovered = discoverAvailableFlashModel(apiKey)
+        if (!discovered.isNullOrBlank() && discovered !in candidates) {
+            val (code, responseText) = callModelOnce(discovered, apiKey, bodyJson)
+            if (code in 200..299) {
+                val reply = extractReplyText(responseText)
+                if (reply.isNotBlank()) {
+                    cachedWorkingModel = discovered
+                    return@withContext reply
+                }
+                throw IOException("Gemini ($discovered) returned empty text")
+            }
+            lastStatus = code
+            lastBody = responseText
+        }
+
+        throw IOException("Gemini HTTP $lastStatus: ${lastBody.take(300)}")
     }
 
     private fun appendLocalErrorBubble() {
@@ -607,29 +750,30 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
 
-            // 2) Call server endpoint with 30s timeout and 1 automatic retry.
+            // 2) Call Gemini REST API directly with 30s timeout and 1 automatic retry.
             var replyText: String? = null
             var lastError: Throwable? = null
             try {
                 for (attempt in 1..MAX_ATTEMPTS) {
                     try {
                         replyText = withTimeout(REQUEST_TIMEOUT_MS) {
-                            callAskGeminiServer(prompt, historySnapshot)
+                            callGeminiDirectApi(prompt, historySnapshot)
                         }
                         break
                     } catch (e: TimeoutCancellationException) {
                         lastError = e
-                        Log.e(TAG, "askGemini attempt $attempt/$MAX_ATTEMPTS timed out after ${REQUEST_TIMEOUT_MS}ms", e)
+                        Log.e(TAG, "Gemini direct attempt $attempt/$MAX_ATTEMPTS timed out after ${REQUEST_TIMEOUT_MS}ms", e)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {
                         lastError = e
-                        Log.e(TAG, "askGemini attempt $attempt/$MAX_ATTEMPTS failed", e)
+                        Log.e(TAG, "Gemini direct attempt $attempt/$MAX_ATTEMPTS failed", e)
                         val msg = e.message.orEmpty()
-                        val nonRetryable = msg.contains("HTTP 404") ||
+                        val nonRetryable = msg.contains("is not configured") ||
+                            msg.contains("HTTP 400") ||
                             msg.contains("HTTP 401") ||
                             msg.contains("HTTP 403") ||
-                            msg.contains("HTTP 503")
+                            msg.contains("HTTP 404")
                         if (nonRetryable) break
                     }
                 }
@@ -668,7 +812,7 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                         )
                     }
                 } else {
-                    Log.e(TAG, "All askGemini attempts failed", lastError)
+                    Log.e(TAG, "All Gemini direct attempts failed", lastError)
                     appendLocalErrorBubble()
                 }
             } catch (e: CancellationException) {

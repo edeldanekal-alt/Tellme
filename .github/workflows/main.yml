@@ -48,6 +48,18 @@ jobs:
             fi
           fi
 
+      - name: Inject GEMINI_API_KEY from GitHub Secrets
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          KEY="$(printf '%s' "${GEMINI_API_KEY}" | tr -d '\r\n' | xargs)"
+          if [ -z "$KEY" ]; then
+            echo "ERROR: GitHub Secret GEMINI_API_KEY belum diisi atau kosong."
+            exit 1
+          fi
+          printf 'GEMINI_API_KEY=%s\n' "$KEY" > .env
+          chmod 600 .env
+
       - name: Build Debug APK
         run: |
           set -o pipefail
@@ -72,3 +84,7 @@ jobs:
           name: TellMe-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Cleanup temporary .env
+        if: always()
+        run: rm -f .env
