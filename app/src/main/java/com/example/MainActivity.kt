@@ -198,6 +198,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         addOnPictureInPictureModeChangedListener(pipChangedListener)
         val initialFirebaseReady = TellmeFirebaseBootstrap.ensureInitialized(this)
+        com.example.notifications.TellmeNotificationHelper.ensureChannels(this)
         handleIncomingNotificationIntent(intent)
         runCatching {
             enableEdgeToEdge(
@@ -302,18 +303,25 @@ class MainActivity : ComponentActivity() {
                     askGeminiViewModel.bindUser(uiState.currentUser?.uid ?: firebaseUser?.uid)
                 }
 
-                // Request POST_NOTIFICATIONS on Android 13+ once authenticated
-                LaunchedEffect(uiState.currentUser?.uid) {
-                    val activeUid = uiState.currentUser?.uid
-                    if (activeUid != null) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            val granted = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.POST_NOTIFICATIONS
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (!granted) {
-                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            }
+                // Request POST_NOTIFICATIONS on first open (Android 13+)
+                LaunchedEffect(Unit) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!granted) {
+                            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
+                }
+
+                // Register FCM v1 device token in Realtime Database at /userTokens/{uid}
+                LaunchedEffect(uiState.currentUser?.uid, firebaseUser?.uid) {
+                    val activeUid = uiState.currentUser?.uid ?: firebaseUser?.uid
+                    if (!activeUid.isNullOrBlank()) {
+                        scope.launch {
+                            TellmeRepository().refreshAndSaveUserFcmToken(activeUid)
                         }
                     }
                 }

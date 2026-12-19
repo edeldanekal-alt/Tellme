@@ -1,0 +1,126 @@
+{
+  "rules": {
+    "userTokens": {
+      "$uid": {
+        ".read": false,
+        ".write": "auth != null && auth.uid == $uid",
+        ".validate": "newData.isString() && newData.val().length > 10"
+      }
+    },
+    "fcm_outbox": {
+      ".read": false,
+      "$messageId": {
+        ".read": false,
+        ".write": "auth != null && !data.exists() && newData.child('senderUid').val() == auth.uid",
+        ".validate": "newData.hasChildren(['roomId', 'senderUid', 'receiverUid', 'senderName', 'body']) && newData.child('senderUid').val() == auth.uid && newData.child('receiverUid').isString() && newData.child('receiverUid').val() != auth.uid && newData.child('body').isString() && newData.child('body').val().length <= 300"
+      }
+    },
+    "chat-umum": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "deleted_public_msgs": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "pins": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "usernames": {
+      ".read": "auth != null",
+      "$username": {
+        ".write": "auth != null"
+      }
+    },
+    "users": {
+      ".read": "auth != null",
+      "$uid": {
+        ".read": "auth != null",
+        ".write": "auth != null && auth.uid == $uid",
+        "gemini_chats": {
+          ".read": "auth != null && auth.uid == $uid",
+          ".write": "auth != null && auth.uid == $uid",
+          "$chatId": {
+            "messages": {
+              ".indexOn": ["timestamp"]
+            }
+          }
+        },
+        "friends": {
+          ".read": "auth != null",
+          ".write": "auth != null"
+        },
+        "friend_requests_in": {
+          ".read": "auth != null && auth.uid == $uid",
+          ".write": "auth != null"
+        },
+        "friend_requests_out": {
+          ".read": "auth != null && auth.uid == $uid",
+          ".write": "auth != null"
+        },
+        "group_invites": {
+          ".read": "auth != null && auth.uid == $uid",
+          ".write": "auth != null"
+        },
+        "groups": {
+          ".read": "auth != null && auth.uid == $uid",
+          ".write": "auth != null"
+        },
+        "incoming_call": {
+          ".read": "auth != null",
+          ".write": "auth != null"
+        },
+        "blocked": {
+          ".read": "auth != null",
+          ".write": "auth != null && auth.uid == $uid"
+        },
+        "deleted_msgs": {
+          ".read": "auth != null && auth.uid == $uid",
+          ".write": "auth != null && auth.uid == $uid"
+        }
+      }
+    },
+    "private_chat": {
+      "$roomId": {
+        ".read": "auth != null",
+        ".write": "auth != null",
+        ".indexOn": ["timestamp"]
+      }
+    },
+    "private_chat_meta": {
+      "$roomId": {
+        ".read": "auth != null",
+        ".write": "auth != null"
+      }
+    },
+    "groups": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "group_chat": {
+      "$groupId": {
+        ".read": "auth != null",
+        ".write": "auth != null"
+      }
+    },
+    "group_chat_meta": {
+      "$groupId": {
+        ".read": "auth != null",
+        ".write": "auth != null"
+      }
+    },
+    "voip_calls": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "voip_audio": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "voip_video": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    }
+  }
+}

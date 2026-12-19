@@ -26,6 +26,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,8 +37,11 @@ import kotlinx.coroutines.withTimeout
 import java.util.UUID
 
 private const val TAG = "AskGeminiViewModel"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val TOTAL_GEMINI_TIMEOUT_MS = 30_000L
+private const val PRIMARY_TIMEOUT_MS = 18_000L
+private const val FALLBACK_TIMEOUT_MS = 12_000L
+private const val RTDB_READ_TIMEOUT_MS = 10_000L
+private const val RTDB_WRITE_TIMEOUT_MS = 8_000L
 private const val MAX_TITLE_LENGTH = 44
 private const val MAX_PREVIEW_LENGTH = 72
 
@@ -124,6 +128,7 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
     private var activeUserId: String? = null
     private var chatsListenerRef: DatabaseReference? = null
     private var chatsValueListener: ValueEventListener? = null
+    private var historyLoadTimeoutJob: Job? = null
     private var hasSelectedInitialChat = false
 
     private val _uiState = MutableStateFlow(AskGeminiUiState())
@@ -193,6 +198,8 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun detachChatsListener() {
+        historyLoadTimeoutJob?.cancel()
+        historyLoadTimeoutJob = null
         val ref = chatsListenerRef
         val listener = chatsValueListener
         if (ref != null && listener != null) {
@@ -357,6 +364,20 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
         chatsListenerRef = ref
         chatsValueListener = listener
         ref.addValueEventListener(listener)
+        historyLoadTimeoutJob?.cancel()
+        historyLoadTimeoutJob = viewModelScope.launch {
+            delay(RTDB_READ_TIMEOUT_MS)
+            if (activeUserId == normalizedUid && _uiState.value.isLoadingHistory) {
+                Log.w(TAG, "Gemini chat history load timed out after ${RTDB_READ_TIMEOUT_MS}ms")
+                _uiState.update { state ->
+                    if (state.isLoadingHistory) {
+                        state.copy(isLoadingHistory = false)
+                    } else {
+                        state
+                    }
+                }
+            }
+        }
     }
 
     override fun onCleared() {
@@ -445,7 +466,9 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
 
         viewModelScope.launch {
             runCatching {
-                val snapshot = chatMessagesRef.get().awaitResult()
+                val snapshot = withTimeout(RTDB_READ_TIMEOUT_MS) {
+                    chatMessagesRef.get().awaitResult()
+                }
                 parseMessagesSnapshot(snapshot)
             }.onSuccess { loaded ->
                 if (activeUserId != uid || _uiState.value.activeChatId != chatId) return@onSuccess
@@ -546,9 +569,9 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
 
     private suspend fun <T> runWithFallback(
         block: suspend (GenerativeModel) -> T
-    ): T {
+    ): T = withTimeout(TOTAL_GEMINI_TIMEOUT_MS) {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
+            return@withTimeout withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
@@ -560,7 +583,7 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
             }
             Log.w(TAG, "Primary model hit transient error; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
+        withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
     }
 
     fun sendMessage(rawPrompt: String? = null) {
@@ -614,7 +637,7 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
         activeStreamJob?.cancel()
         activeStreamJob = viewModelScope.launch {
             try {
-                // 1) Save user message to RTDB FIRST (append-only, never overwriting old history)
+                // 1) Persist user message to RTDB immediately without blocking Gemini response
                 val userUpdates = mutableMapOf<String, Any>(
                     "updatedAt" to ServerValue.TIMESTAMP,
                     "messages/$userMsgId" to mapOf(
@@ -626,9 +649,17 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                 if (shouldSetTitle) {
                     userUpdates["title"] = buildChatTitle(prompt)
                 }
-                chatRef.updateChildren(userUpdates).awaitResult()
+                launch {
+                    runCatching {
+                        withTimeout(RTDB_WRITE_TIMEOUT_MS) {
+                            chatRef.updateChildren(userUpdates).awaitResult()
+                        }
+                    }.onFailure { err ->
+                        Log.w(TAG, "Failed saving user Gemini message to RTDB", err)
+                    }
+                }
 
-                // 2) Send to Gemini using the existing working model & fallback logic
+                // 2) Send to Gemini using existing model & fallback with hard 30s timeout
                 val replyText = runWithFallback { model ->
                     val chat = model.startChat(history = historySnapshot)
                     val accumulatedText = StringBuilder()
@@ -669,7 +700,7 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                 }
 
                 if (replyText.isNotBlank()) {
-                    // 3) Append Gemini reply to RTDB
+                    // 3) Append Gemini reply to RTDB (bounded timeout so UI never hangs)
                     val modelUpdates = mapOf<String, Any>(
                         "updatedAt" to ServerValue.TIMESTAMP,
                         "messages/$assistantMsgId" to mapOf(
@@ -678,7 +709,15 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                             "timestamp" to ServerValue.TIMESTAMP
                         )
                     )
-                    chatRef.updateChildren(modelUpdates).awaitResult()
+                    launch {
+                        runCatching {
+                            withTimeout(RTDB_WRITE_TIMEOUT_MS) {
+                                chatRef.updateChildren(modelUpdates).awaitResult()
+                            }
+                        }.onFailure { err ->
+                            Log.w(TAG, "Failed saving model Gemini reply to RTDB", err)
+                        }
+                    }
 
                     history.add(content("user") { text(prompt) })
                     history.add(content("model") { text(replyText) })
@@ -712,32 +751,27 @@ class AskGeminiViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Ask Gemini timed out after fallback attempt", e)
+                Log.e(TAG, "Ask Gemini timed out after ${TOTAL_GEMINI_TIMEOUT_MS}ms", e)
                 _uiState.update { state ->
                     state.copy(
                         messages = state.messages.filterNot { it.id == assistantMsgId && it.isStreaming },
-                        status = GeminiChatUiStatus.Error("Request timed out. Please try again.")
+                        status = GeminiChatUiStatus.Error(
+                            "Timeout 30 detik: Gemini tidak merespons. Periksa koneksi atau coba kirim ulang."
+                        )
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Ask Gemini generation failed", e)
-                val rawMessage = e.localizedMessage ?: "Failed to reach Gemini."
-                val isAppCheck = rawMessage.contains("app check", ignoreCase = true) ||
-                    rawMessage.contains("attestation", ignoreCase = true) ||
-                    (rawMessage.contains("403") && rawMessage.contains("token", ignoreCase = true))
-                if (isAppCheck) {
-                    Log.e(TAG, "AppCheck failed, continue without enforcement", e)
+                val detail = e.localizedMessage?.trim().orEmpty().ifBlank {
+                    e.message?.trim().orEmpty().ifBlank { "Failed to reach Gemini." }
                 }
+                val realError = "${e.javaClass.simpleName}: $detail"
                 _uiState.update { state ->
                     state.copy(
                         messages = state.messages.filterNot { it.id == assistantMsgId && it.isStreaming },
-                        status = if (isAppCheck) {
-                            GeminiChatUiStatus.Idle
-                        } else {
-                            GeminiChatUiStatus.Error(message = rawMessage)
-                        }
+                        status = GeminiChatUiStatus.Error(message = realError)
                     )
                 }
             } finally {

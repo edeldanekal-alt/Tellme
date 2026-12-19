@@ -10,6 +10,7 @@ import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
+import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -1217,6 +1218,22 @@ class TellmeRepository(
                 }
             }
 
+            // Enqueue FCM HTTP v1 notification trigger for backend Cloud Function (no Server Key on client).
+            // The Cloud Function immediately deletes /fcm_outbox/{key} after dispatching.
+            if (key.isNotBlank() && friendUid != myUid) {
+                runCatching {
+                    val outboxPayload = mapOf<String, Any>(
+                        "roomId" to roomId,
+                        "senderUid" to myUid,
+                        "receiverUid" to friendUid,
+                        "senderName" to myUsername.ifBlank { "Tellme" },
+                        "body" to summaryText.ifBlank { "Pesan baru masuk" }.take(240),
+                        "createdAt" to ServerValue.TIMESTAMP
+                    )
+                    database.getReference("fcm_outbox").child(key).setValue(outboxPayload)
+                }
+            }
+
             Result.success(key)
         } catch (e: Exception) {
             Result.failure(e)
@@ -1256,8 +1273,25 @@ class TellmeRepository(
     }
 
     // =====================================================================
-    // REAL-TIME FIREBASE SDK OBSERVERS
+    // FCM HTTP v1 TOKEN REGISTRATION (/userTokens/{uid}) & REAL-TIME OBSERVERS
     // =====================================================================
+
+    suspend fun saveUserFcmToken(uid: String, token: String) = withContext(Dispatchers.IO) {
+        if (uid.isBlank() || token.isBlank()) return@withContext
+        runCatching {
+            databaseOrNull()?.getReference("userTokens")?.child(uid)?.setValue(token)?.awaitResult()
+        }.onFailure { err ->
+            Log.w("TellmeFCM", "Failed to save FCM token at /userTokens/$uid", err)
+        }
+    }
+
+    suspend fun refreshAndSaveUserFcmToken(uid: String) = withContext(Dispatchers.IO) {
+        if (uid.isBlank()) return@withContext
+        val token = runCatching {
+            FirebaseMessaging.getInstance().token.awaitResult()
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return@withContext
+        saveUserFcmToken(uid, token)
+    }
 
     private fun logCallDebug(ref: DatabaseReference, database: FirebaseDatabase? = databaseOrNull()) {
         val currentUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()

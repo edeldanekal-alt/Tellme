@@ -19,7 +19,8 @@ import com.example.data.TellmeRingtone
 
 object TellmeNotificationHelper {
 
-    const val CHAT_CHANNEL_ID = "tellme_chat"
+    const val CHAT_CHANNEL_ID = "chat_tellme"
+    const val CHAT_CHANNEL_NAME = "Chat TellMe"
 
     private fun messageChannelIdFor(ringtone: TellmeRingtone): String =
         "tellme_messages_${ringtone.id}_v5"
@@ -46,16 +47,17 @@ object TellmeNotificationHelper {
                 .build()
             val msgSoundUri = TellmeSoundPlayer.ringtoneUri(context, messageRingtone)
 
-            if (manager.getNotificationChannel(CHAT_CHANNEL_ID) == null) {
+            val existingChat = manager.getNotificationChannel(CHAT_CHANNEL_ID)
+            if (existingChat == null) {
                 val chatChannel = NotificationChannel(
                     CHAT_CHANNEL_ID,
-                    context.getString(R.string.notif_channel_name),
+                    CHAT_CHANNEL_NAME,
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
                     description = context.getString(R.string.notif_channel_desc)
                     enableVibration(true)
                     enableLights(true)
-                    vibrationPattern = longArrayOf(0L, 180L, 90L, 180L)
+                    vibrationPattern = longArrayOf(0L, 250L, 120L, 250L)
                     setSound(msgSoundUri, audioAttrs)
                     lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
                     setShowBadge(true)
