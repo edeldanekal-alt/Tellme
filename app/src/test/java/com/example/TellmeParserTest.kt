@@ -227,7 +227,7 @@ class TellmeParserTest {
             )
         )
 
-        // Single gray tick when recipient has NOT confirmed delivery (even if online!)
+        // Single gray tick when recipient has NOT confirmed delivery (online < 3s ago, or offline)
         assertEquals(
             MessageDeliveryState.SENT_OFFLINE_SINGLE,
             resolveMessageDeliveryState(
@@ -235,7 +235,8 @@ class TellmeParserTest {
                 messageTs = msgTs,
                 recipientVisibleOnline = false,
                 recipientLastDeliveredTs = msgTs - 1_000L,
-                recipientLastReadTs = msgTs - 1_000L
+                recipientLastReadTs = msgTs - 1_000L,
+                nowMillis = msgTs + 15_000L
             )
         )
         assertEquals(
@@ -245,11 +246,46 @@ class TellmeParserTest {
                 messageTs = msgTs,
                 recipientVisibleOnline = true,
                 recipientLastDeliveredTs = 0L,
-                recipientLastReadTs = 0L
+                recipientLastReadTs = 0L,
+                nowMillis = msgTs + 1_500L
             )
         )
 
-        // Double gray ticks ONLY when recipient device explicitly wrote lastDelivered >= msgTs
+        // Fallback delivery (3s): recipient online >3s without ACK (older APK) -> 2 gray ticks + callback
+        var fallback3sLogged = false
+        assertEquals(
+            MessageDeliveryState.DELIVERED_DOUBLE_GRAY,
+            resolveMessageDeliveryState(
+                isPending = false,
+                messageTs = msgTs,
+                recipientVisibleOnline = true,
+                recipientLastDeliveredTs = 0L,
+                recipientLastReadTs = 0L,
+                nowMillis = msgTs + 3_500L,
+                onFallbackDelivered = { fallback3sLogged = true }
+            )
+        )
+        assertTrue(fallback3sLogged)
+
+        // Fallback delivery (10s timeout): recipient was online after send (lastSeen >= msgTs) -> 2 gray ticks
+        var fallback10sLogged = false
+        assertEquals(
+            MessageDeliveryState.DELIVERED_DOUBLE_GRAY,
+            resolveMessageDeliveryState(
+                isPending = false,
+                messageTs = msgTs,
+                recipientVisibleOnline = false,
+                recipientLastDeliveredTs = 0L,
+                recipientLastReadTs = 0L,
+                recipientLastSeenTs = msgTs + 2_000L,
+                nowMillis = msgTs + 10_500L,
+                onFallbackDelivered = { fallback10sLogged = true }
+            )
+        )
+        assertTrue(fallback10sLogged)
+
+        // Double gray ticks when recipient device explicitly wrote lastDelivered >= msgTs (no fallback needed)
+        var realAckTriggeredFallback = false
         assertEquals(
             MessageDeliveryState.DELIVERED_DOUBLE_GRAY,
             resolveMessageDeliveryState(
@@ -257,9 +293,11 @@ class TellmeParserTest {
                 messageTs = msgTs,
                 recipientVisibleOnline = false,
                 recipientLastDeliveredTs = msgTs,
-                recipientLastReadTs = msgTs - 500L
+                recipientLastReadTs = msgTs - 500L,
+                onFallbackDelivered = { realAckTriggeredFallback = true }
             )
         )
+        assertFalse(realAckTriggeredFallback)
 
         // Double blue ticks ONLY when recipient has read up to or past messageTs
         assertEquals(

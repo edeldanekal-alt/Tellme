@@ -7,6 +7,7 @@
     <string name="status_stealth_self">Stealth Aktif (Tampak Offline)</string>
     <string name="status_connecting">Menghubungkan…</string>
     <string name="no_connection_label">No connection</string>
+    <string name="offline_showing_last_data">Offline - menampilkan data terakhir</string>
 
     <!-- Login Screen -->
     <string name="login_title">Selamat Datang di Tellme</string>

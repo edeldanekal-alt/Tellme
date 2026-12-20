@@ -7,6 +7,7 @@
     <string name="status_stealth_self">Stealth Active (Shown Offline)</string>
     <string name="status_connecting">Connecting…</string>
     <string name="no_connection_label">No connection</string>
+    <string name="offline_showing_last_data">Offline - showing last saved data</string>
 
     <!-- Login Screen -->
     <string name="login_title">Welcome to Tellme</string>

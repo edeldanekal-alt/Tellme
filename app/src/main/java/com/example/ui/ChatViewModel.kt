@@ -1,7 +1,12 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -246,8 +251,14 @@ class ChatViewModel @JvmOverloads constructor(
     private var groupChatsObserverJob: Job? = null
     private var observedGroupChatsKey: String = ""
     private var connectionObserverJob: Job? = null
+    private var offlineGraceJob: Job? = null
+    private var deliveryFallbackTickerJob: Job? = null
     private var serverTimeOffsetObserverJob: Job? = null
     private var privateCacheSaveJob: Job? = null
+    private var validatedNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var firebaseInfoConnected = false
+    @Volatile private var hasValidatedNetwork = false
+    private val fallbackLoggedMsgIds = mutableSetOf<String>()
     private var lastTypingSentMillis: Long = 0L
     private var appLockInitialized = false
     private var suppressNextBackgroundLock = false
@@ -457,10 +468,122 @@ class ChatViewModel @JvmOverloads constructor(
         observedGroupChatsKey = ""
         connectionObserverJob?.cancel()
         connectionObserverJob = null
+        offlineGraceJob?.cancel()
+        offlineGraceJob = null
+        unregisterValidatedNetworkCallback()
         serverTimeOffsetObserverJob?.cancel()
         serverTimeOffsetObserverJob = null
         outgoingCallTimeoutJob?.cancel()
         outgoingCallTimeoutJob = null
+    }
+
+    /**
+     * Checks whether ANY active network (WiFi or Cellular — even when Airplane Mode is ON
+     * with WiFi manually enabled!) currently has NET_CAPABILITY_VALIDATED.
+     * Airplane Mode is intentionally NEVER inspected.
+     */
+    private fun checkHasValidatedNetworkNow(): Boolean {
+        val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        return runCatching {
+            val activeCaps = cm.getNetworkCapabilities(cm.activeNetwork)
+            if (activeCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) {
+                return@runCatching true
+            }
+            @Suppress("DEPRECATION")
+            cm.allNetworks.any { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun registerValidatedNetworkCallback() {
+        unregisterValidatedNetworkCallback()
+        val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        hasValidatedNetwork = checkHasValidatedNetworkNow()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                hasValidatedNetwork = checkHasValidatedNetworkNow()
+                evaluateConnectivityState(reason = "network_available")
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                hasValidatedNetwork = validated || checkHasValidatedNetworkNow()
+                evaluateConnectivityState(reason = "caps_validated=$validated")
+            }
+
+            override fun onLost(network: Network) {
+                hasValidatedNetwork = checkHasValidatedNetworkNow()
+                evaluateConnectivityState(reason = "network_lost")
+            }
+        }
+        validatedNetworkCallback = cb
+        runCatching {
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(req, cb)
+        }.onFailure { err ->
+            Log.w("TellmeNet", "NetworkCallback registration failed: ${err.message}")
+        }
+    }
+
+    private fun unregisterValidatedNetworkCallback() {
+        val cb = validatedNetworkCallback ?: return
+        validatedNetworkCallback = null
+        val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
+    private fun markConnectionOnline(reason: String) {
+        offlineGraceJob?.cancel()
+        offlineGraceJob = null
+        val reconnected = !wasOnlineForFlush
+        wasOnlineForFlush = true
+        _uiState.update { state ->
+            if (state.isOnline && !state.isOfflineMode) state
+            else state.copy(isOnline = true, isOfflineMode = false)
+        }
+        if (reconnected) {
+            Log.d("TellmeNet", "ONLINE ($reason)")
+            val activeUser = _uiState.value.currentUser
+            val activeFriend = _uiState.value.activePrivateFriend
+            if (activeUser != null && activeFriend != null) {
+                viewModelScope.launch {
+                    flushPendingPrivateMessages(activeUser, activeFriend)
+                }
+                publishActivePrivateMessages(activeUser, activeFriend)
+            }
+        }
+    }
+
+    private fun evaluateConnectivityState(reason: String) {
+        if (firebaseInfoConnected || hasValidatedNetwork) {
+            markConnectionOnline(reason)
+            return
+        }
+        // Only show "Offline - menampilkan data terakhir" after >5s with BOTH
+        // .info/connected == false AND no NET_CAPABILITY_VALIDATED network.
+        if (offlineGraceJob?.isActive == true) return
+        offlineGraceJob = viewModelScope.launch {
+            delay(5_000L)
+            hasValidatedNetwork = checkHasValidatedNetworkNow()
+            if (!firebaseInfoConnected && !hasValidatedNetwork) {
+                wasOnlineForFlush = false
+                Log.d("TellmeNet", "OFFLINE after 5s grace ($reason)")
+                _uiState.update { state ->
+                    if (!state.isOnline && state.isOfflineMode) state
+                    else state.copy(isOnline = false, isOfflineMode = true)
+                }
+            } else {
+                markConnectionOnline("grace_recovered")
+            }
+        }
     }
 
     private fun startRealtimeObservers(user: TellmeUser) {
@@ -471,24 +594,24 @@ class ChatViewModel @JvmOverloads constructor(
             repository.observeServerTimeOffset().collect { }
         }
 
-        // 0. Real-time RTDB connection state (.info/connected) for instant offline/online transitions
+        // 0. Real-time connectivity: Firebase .info/connected + NET_CAPABILITY_VALIDATED (never checks Airplane Mode!)
+        registerValidatedNetworkCallback()
+        if (hasValidatedNetwork) {
+            markConnectionOnline("initial_validated_network")
+        }
         connectionObserverJob = viewModelScope.launch {
             repository.observeConnectionState().collect { connected ->
-                val reconnected = !wasOnlineForFlush && connected
-                wasOnlineForFlush = connected
-                _uiState.update { state ->
-                    if (state.isOnline == connected && state.isOfflineMode == !connected) state
-                    else state.copy(isOnline = connected, isOfflineMode = !connected)
-                }
+                firebaseInfoConnected = connected
+                hasValidatedNetwork = checkHasValidatedNetworkNow()
                 if (connected) {
+                    markConnectionOnline("firebase_info_connected")
                     val activeUser = _uiState.value.currentUser
                     val activeFriend = _uiState.value.activePrivateFriend
                     if (activeUser != null && activeFriend != null) {
-                        if (reconnected) {
-                            flushPendingPrivateMessages(activeUser, activeFriend)
-                        }
                         publishActivePrivateMessages(activeUser, activeFriend)
                     }
+                } else {
+                    evaluateConnectivityState("firebase_info_disconnected")
                 }
             }
         }
@@ -696,6 +819,8 @@ class ChatViewModel @JvmOverloads constructor(
             val localHidden = preferences.getHiddenMessageIdsSnapshot(uid)
             val localHiddenRecent = preferences.getHiddenRecentChatUidsSnapshot(uid)
             val localPinnedOrder = preferences.getPinnedChatOrderSnapshot(uid)
+            val initialValidated = checkHasValidatedNetworkNow()
+            hasValidatedNetwork = initialValidated
             val cachedSearchIndex = buildSearchIndexFromCache(uid, cached?.privateChats.orEmpty())
             val cachedTimestamps = buildMap<String, Long> {
                 putAll(buildLastTimestampFromCache(uid, cached?.privateChats.orEmpty()))
@@ -706,10 +831,11 @@ class ChatViewModel @JvmOverloads constructor(
             }
             if (cached?.user != null) {
                 seenFriendUids.addAll(cached.friends.map { it.uid })
+                repository.keepSyncedCoreData(uid, cached.friends.map { it.uid })
                 _uiState.update {
                     it.copy(
                         isProfileLoading = false,
-                        currentUser = cached.user.copy(isOnline = false),
+                        currentUser = cached.user.copy(isOnline = initialValidated),
                         friends = cached.friends,
                         groups = cached.groups,
                         callLogs = cached.callLogs,
@@ -719,8 +845,8 @@ class ChatViewModel @JvmOverloads constructor(
                         privateChatSearchIndex = cachedSearchIndex,
                         privateChatLastTimestamp = cachedTimestamps,
                         privateChatUnreadCounts = cached.privateChatUnreadCounts,
-                        isOnline = false,
-                        isOfflineMode = true,
+                        isOnline = initialValidated,
+                        isOfflineMode = !initialValidated,
                         showProfileCreatedBanner = false,
                         profileLoadError = null
                     )
@@ -1659,7 +1785,8 @@ class ChatViewModel @JvmOverloads constructor(
                         }
                     }
 
-                    // Publish friends IMMEDIATELY and clear loading spinner — never block frontpage on secondary calls!
+                    // Publish friends IMMEDIATELY and clear loading spinner — loading Recent Chats proves we are ONLINE!
+                    markConnectionOnline("friends_loaded")
                     _uiState.update { state ->
                         state.copy(
                             friends = list,
@@ -1669,6 +1796,7 @@ class ChatViewModel @JvmOverloads constructor(
                             isOfflineMode = false
                         )
                     }
+                    repository.keepSyncedCoreData(myUid, list.map { it.uid })
                     viewModelScope.launch { offlineCache.saveFriends(myUid, list) }
 
                     _uiState.value.currentUser?.let { activeUser ->
@@ -1806,13 +1934,8 @@ class ChatViewModel @JvmOverloads constructor(
                 },
                 onFailure = { err ->
                     Log.w("TellmeFriends", "refreshFriendsAndRequests failed: ${err.message}")
-                    _uiState.update {
-                        it.copy(
-                            isLoadingFriends = false,
-                            isOnline = false,
-                            isOfflineMode = true
-                        )
-                    }
+                    _uiState.update { it.copy(isLoadingFriends = false) }
+                    evaluateConnectivityState("friends_fetch_failed")
                 }
             )
         } finally {
@@ -2753,15 +2876,15 @@ class ChatViewModel @JvmOverloads constructor(
         activePrivateChatJob = null
         activePrivateMetaJob?.cancel()
         activePrivateMetaJob = null
-        activePrivateRoomId?.let { oldRoom ->
-            repository.setPrivateChatKeepSynced(oldRoom, false)
-        }
+        deliveryFallbackTickerJob?.cancel()
+        deliveryFallbackTickerJob = null
         activePrivateRoomId = null
     }
 
     private fun publishActivePrivateMessages(user: TellmeUser, friend: TellmeUser) {
         val hiddenSet = _uiState.value.hiddenMessageIds
         val latestFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
+        val serverNow = repository.serverNowMillis()
         val merged = activePrivateMessagesMap.values
             .filterNot { it.id in hiddenSet || it.id in activePrivateDeletedIds }
             .map { msg ->
@@ -2774,7 +2897,14 @@ class ChatViewModel @JvmOverloads constructor(
                         recipientVisibleOnline = latestFriend.isVisibleOnline,
                         recipientLastDeliveredTs = activePrivatePeerDeliveredTs,
                         recipientLastReadTs = activePrivatePeerReadTs,
-                        isFailed = false
+                        isFailed = false,
+                        recipientLastSeenTs = latestFriend.lastSeen,
+                        nowMillis = serverNow,
+                        onFallbackDelivered = {
+                            if (msg.senderUid == user.uid && fallbackLoggedMsgIds.add(msg.id)) {
+                                Log.d("TellmeDelivery", "delivered via fallback presence msgId=${msg.id} peer=${friend.uid}")
+                            }
+                        }
                     )
                     if (msg.deliveryState == state) msg else msg.copy(deliveryState = state)
                 }
@@ -2909,6 +3039,19 @@ class ChatViewModel @JvmOverloads constructor(
                 publishActivePrivateMessages(user, friend)
             }
         }
+
+        // 3. Periodic tick so backward-compatible fallback delivery flips ceklis 1 -> ceklis 2 at 3s/10s automatically
+        deliveryFallbackTickerJob = viewModelScope.launch {
+            while (isActive && _uiState.value.activePrivateFriend?.uid == friend.uid) {
+                delay(2_500L)
+                val hasSingleTickMine = _uiState.value.privateMessages.any {
+                    it.senderUid == user.uid && it.deliveryState == MessageDeliveryState.SENT_OFFLINE_SINGLE
+                }
+                if (hasSingleTickMine) {
+                    publishActivePrivateMessages(user, friend)
+                }
+            }
+        }
     }
 
     fun openPrivateChat(friend: TellmeUser) {
@@ -2943,6 +3086,12 @@ class ChatViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             preferences.unhideRecentChatForUser(user.uid, friend.uid)
             offlineCache.savePrivateChatUnreadCounts(user.uid, _uiState.value.privateChatUnreadCounts)
+            // Always update lastRead immediately when opening the chat so badge stays 0 even for empty/deleted chats!
+            val openReadTs = maxOf(
+                _uiState.value.privateChatLastTimestamp[friend.uid] ?: 0L,
+                repository.serverNowMillis()
+            )
+            repository.markPrivateChatRead(user.uid, friend.uid, openReadTs)
             val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
             val cachedMsgs = offlineCache.loadSnapshot(user.uid)?.privateChats?.get(roomId)
             val hiddenSet = _uiState.value.hiddenMessageIds
@@ -3030,6 +3179,32 @@ class ChatViewModel @JvmOverloads constructor(
                 isPrivateFriendTyping = false,
                 privateChatError = null
             )
+        }
+        // Recompute real unread badges from actual messages when returning to Recent Chats
+        val activeUser = _uiState.value.currentUser
+        if (activeUser != null) {
+            viewModelScope.launch {
+                checkFriendsPrivateNotifications(
+                    user = activeUser,
+                    friends = _uiState.value.friends,
+                    openFriendUid = null
+                )
+            }
+        }
+    }
+
+    fun markActiveChatReadAtBottom() {
+        val user = _uiState.value.currentUser ?: return
+        val friend = _uiState.value.activePrivateFriend ?: return
+        val currentBadge = _uiState.value.privateChatUnreadCounts[friend.uid] ?: 0
+        if (currentBadge <= 0) return
+        val nextUnread = _uiState.value.privateChatUnreadCounts - friend.uid
+        _uiState.update { it.copy(privateChatUnreadCounts = nextUnread) }
+        val latestMsgTs = _uiState.value.privateMessages.maxOfOrNull { it.timestampMillis } ?: 0L
+        val resetTs = maxOf(latestMsgTs, repository.serverNowMillis())
+        viewModelScope.launch {
+            offlineCache.savePrivateChatUnreadCounts(user.uid, nextUnread)
+            repository.markPrivateChatRead(user.uid, friend.uid, resetTs)
         }
     }
 
@@ -3364,12 +3539,9 @@ class ChatViewModel @JvmOverloads constructor(
             },
             onFailure = {
                 _uiState.update { state ->
-                    state.copy(
-                        isOnline = false,
-                        isOfflineMode = true,
-                        isInitialPrivateLoading = false
-                    )
+                    state.copy(isInitialPrivateLoading = false)
                 }
+                evaluateConnectivityState("private_chat_fetch_failed")
             }
         )
     }
@@ -3386,10 +3558,13 @@ class ChatViewModel @JvmOverloads constructor(
             val result = repository.fetchPrivateMessages(
                 myUid = user.uid,
                 friendUid = friend.uid,
-                friendVisibleOnline = friend.isVisibleOnline
+                friendVisibleOnline = friend.isVisibleOnline,
+                friendLastSeenTs = friend.lastSeen
             )
             val msgs = result.getOrNull() ?: return@forEach
-            val latestAnyTs = msgs.maxOfOrNull { it.timestampMillis } ?: 0L
+            val hiddenSet = _uiState.value.hiddenMessageIds
+            val visibleMsgs = if (hiddenSet.isEmpty()) msgs else msgs.filterNot { it.id in hiddenSet }
+            val latestAnyTs = visibleMsgs.maxOfOrNull { it.timestampMillis } ?: 0L
             if (latestAnyTs > 0L) {
                 val prev = _uiState.value.privateChatLastTimestamp[friend.uid] ?: 0L
                 if (latestAnyTs > prev) {
@@ -3398,49 +3573,47 @@ class ChatViewModel @JvmOverloads constructor(
                     }
                 }
             }
+            // ALWAYS recompute true unread count from actual non-deleted/non-hidden messages & lastRead!
+            val myLastReadTs = repository.fetchMyLastReadTs(user.uid, friend.uid)
+            val realUnreadMsgs = visibleMsgs.filter {
+                it.senderUid != user.uid && it.timestampMillis > myLastReadTs
+            }
+            val realCount = realUnreadMsgs.size
+            var updatedUnreadCounts: Map<String, Int>? = null
+            _uiState.update { state ->
+                val current = state.privateChatUnreadCounts[friend.uid] ?: 0
+                if (current == realCount) state
+                else {
+                    val next = if (realCount > 0) {
+                        state.privateChatUnreadCounts + (friend.uid to realCount)
+                    } else {
+                        state.privateChatUnreadCounts - friend.uid
+                    }
+                    updatedUnreadCounts = next
+                    state.copy(privateChatUnreadCounts = next)
+                }
+            }
+            updatedUnreadCounts?.let { offlineCache.savePrivateChatUnreadCounts(user.uid, it) }
+
             val seenSet = seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }
             if (!initializedPrivateRooms.contains(friend.uid)) {
                 initializedPrivateRooms.add(friend.uid)
-                seenSet.addAll(msgs.map { it.id })
-                // Compute real unread count from Firebase lastRead/{myUid} so badges survive app restarts!
-                val myLastReadTs = repository.fetchMyLastReadTs(user.uid, friend.uid)
-                val unreadMsgs = if (myLastReadTs > 0L) {
-                    msgs.filter { it.senderUid != user.uid && it.timestampMillis > myLastReadTs }
-                } else {
-                    emptyList()
-                }
-                if (unreadMsgs.isNotEmpty()) {
-                    var updatedUnreadCounts: Map<String, Int> = emptyMap()
-                    _uiState.update { state ->
-                        val existing = state.privateChatUnreadCounts[friend.uid] ?: 0
-                        val nextCount = maxOf(existing, unreadMsgs.size)
-                        updatedUnreadCounts = state.privateChatUnreadCounts + (friend.uid to nextCount)
-                        state.copy(privateChatUnreadCounts = updatedUnreadCounts)
-                    }
-                    offlineCache.savePrivateChatUnreadCounts(user.uid, updatedUnreadCounts)
-                    val maxTs = unreadMsgs.maxOfOrNull { it.timestampMillis } ?: 0L
-                    if (maxTs > 0L) {
-                        repository.markPrivateChatDelivered(user.uid, friend.uid, maxTs)
-                    }
+                seenSet.addAll(visibleMsgs.map { it.id })
+                val maxTs = realUnreadMsgs.maxOfOrNull { it.timestampMillis } ?: 0L
+                if (maxTs > 0L) {
+                    repository.markPrivateChatDelivered(user.uid, friend.uid, maxTs)
                 }
             } else {
-                val incoming = msgs.filter {
+                val incoming = visibleMsgs.filter {
                     it.id !in seenSet && it.senderUid != user.uid
                 }
-                seenSet.addAll(msgs.map { it.id })
+                seenSet.addAll(visibleMsgs.map { it.id })
                 val latest = incoming.lastOrNull()
                 if (latest != null) {
                     if (friend.uid in _uiState.value.hiddenRecentChatUids) {
                         preferences.unhideRecentChatForUser(user.uid, friend.uid)
                         _uiState.update { it.copy(hiddenRecentChatUids = it.hiddenRecentChatUids - friend.uid) }
                     }
-                    var updatedUnreadCounts: Map<String, Int> = emptyMap()
-                    _uiState.update { state ->
-                        val nextCount = (state.privateChatUnreadCounts[friend.uid] ?: 0) + incoming.size
-                        updatedUnreadCounts = state.privateChatUnreadCounts + (friend.uid to nextCount)
-                        state.copy(privateChatUnreadCounts = updatedUnreadCounts)
-                    }
-                    offlineCache.savePrivateChatUnreadCounts(user.uid, updatedUnreadCounts)
                     val maxTs = incoming.maxOfOrNull { it.timestampMillis } ?: repository.serverNowMillis()
                     // Always send real recipient-side delivered ACK when User B's device receives the message
                     repository.markPrivateChatDelivered(user.uid, friend.uid, maxTs)

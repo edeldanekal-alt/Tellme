@@ -726,7 +726,9 @@ class MainActivity : ComponentActivity() {
                                         onStartVoiceCall = viewModel::startVoiceCall,
                                         onStartVideoCall = viewModel::startVideoCall,
                                         onBlockFriend = viewModel::blockUser,
-                                        onDismissError = viewModel::clearPrivateChatError
+                                        onDismissError = viewModel::clearPrivateChatError,
+                                        unreadCount = uiState.privateChatUnreadCounts[friend.uid] ?: 0,
+                                        onScrolledToBottomWithUnread = viewModel::markActiveChatReadAtBottom
                                     )
                                 }
                             }

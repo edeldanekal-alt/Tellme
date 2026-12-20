@@ -55,6 +55,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -152,6 +153,8 @@ fun PrivateChatScreen(
     onStartVideoCall: (TellmeUser) -> Unit,
     onBlockFriend: (TellmeUser) -> Unit,
     onDismissError: () -> Unit,
+    unreadCount: Int = 0,
+    onScrolledToBottomWithUnread: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -640,6 +643,24 @@ fun PrivateChatScreen(
                         LaunchedEffect(listState.firstVisibleItemIndex, hasMoreOlderMessages, isLoadingOlderMessages) {
                             if (listState.firstVisibleItemIndex == 0 && hasMoreOlderMessages && !isLoadingOlderMessages) {
                                 onLoadOlderMessages()
+                            }
+                        }
+
+                        // Auto-reset unread badge & lastRead when user reaches the bottom of the chat
+                        val isScrolledToBottom by remember {
+                            derivedStateOf {
+                                val layoutInfo = listState.layoutInfo
+                                val total = layoutInfo.totalItemsCount
+                                if (total == 0) true
+                                else {
+                                    val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                                    lastVisible >= total - 1
+                                }
+                            }
+                        }
+                        LaunchedEffect(isScrolledToBottom, unreadCount, lastId) {
+                            if (isScrolledToBottom && unreadCount > 0) {
+                                onScrolledToBottomWithUnread()
                             }
                         }
 

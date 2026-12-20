@@ -85,6 +85,18 @@
         ".write": "auth != null"
       }
     },
+    "chats": {
+      "$chatId": {
+        ".read": "auth != null",
+        ".write": "auth != null"
+      }
+    },
+    "lastRead": {
+      "$uid": {
+        ".read": "auth != null",
+        ".write": "auth != null && auth.uid == $uid"
+      }
+    },
     "groups": {
       ".read": "auth != null",
       ".write": "auth != null"

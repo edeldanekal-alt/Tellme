@@ -1204,15 +1204,34 @@ class TellmeRepository(
         val database = databaseOrNull() ?: return@withContext 0L
         withTimeoutOrNull(4_000L) {
             runCatching {
-                val snap = database.getReference("private_chat_meta")
+                val metaSnap = database.getReference("private_chat_meta")
                     .child(roomId)
-                    .child("lastRead")
-                    .child(myUid)
                     .get()
                     .awaitResult()
-                (snap.value as? Number)?.toLong() ?: snap.value?.toString()?.toLongOrNull() ?: 0L
+                readCompatibleReadAckTs(metaSnap, myUid)
             }.getOrDefault(0L)
         } ?: 0L
+    }
+
+    private fun readCompatibleDeliveredAckTs(metaSnap: DataSnapshot?, targetUid: String): Long {
+        if (metaSnap == null || targetUid.isBlank()) return 0L
+        return maxOf(
+            metaSnap.child("lastDelivered").readLong(targetUid, 0L),
+            metaSnap.child("delivered").readLong(targetUid, 0L),
+            metaSnap.child("deliveredAt").readLong(targetUid, 0L),
+            metaSnap.child("receipts").child(targetUid).readLong("delivered", 0L)
+        )
+    }
+
+    private fun readCompatibleReadAckTs(metaSnap: DataSnapshot?, targetUid: String): Long {
+        if (metaSnap == null || targetUid.isBlank()) return 0L
+        return maxOf(
+            metaSnap.child("lastRead").readLong(targetUid, 0L),
+            metaSnap.child("read").readLong(targetUid, 0L),
+            metaSnap.child("readAt").readLong(targetUid, 0L),
+            metaSnap.child("seen").readLong(targetUid, 0L),
+            metaSnap.child("receipts").child(targetUid).readLong("read", 0L)
+        )
     }
 
     suspend fun setPrivateTypingStatus(
@@ -1233,7 +1252,8 @@ class TellmeRepository(
     suspend fun fetchPrivateChatSnapshot(
         myUid: String,
         friendUid: String,
-        friendVisibleOnline: Boolean = false
+        friendVisibleOnline: Boolean = false,
+        friendLastSeenTs: Long = 0L
     ): Result<PrivateChatSnapshot> = withContext(Dispatchers.IO) {
         try {
             val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
@@ -1245,7 +1265,7 @@ class TellmeRepository(
             }.getOrNull()
 
             val typingTs = metaSnap?.child("typing")?.readLong(friendUid, 0L) ?: 0L
-            val now = System.currentTimeMillis()
+            val now = serverNowMillis()
             val isFriendTyping = typingTs > 0L && (now - typingTs) in 0L..6_000L
 
             val chatSnap = database.getReference("private_chat").child(roomId).get().awaitResult()
@@ -1255,8 +1275,8 @@ class TellmeRepository(
                 )
             }
 
-            val peerLastDeliveredTs = metaSnap?.child("lastDelivered")?.readLong(friendUid, 0L) ?: 0L
-            val peerLastReadTs = metaSnap?.child("lastRead")?.readLong(friendUid, 0L) ?: 0L
+            val peerLastDeliveredTs = readCompatibleDeliveredAckTs(metaSnap, friendUid)
+            val peerLastReadTs = readCompatibleReadAckTs(metaSnap, friendUid)
             val deletedSnap = metaSnap?.child("deletedForEveryone")
 
             val messages = chatSnap.children
@@ -1275,7 +1295,14 @@ class TellmeRepository(
                         messageTs = base.timestampMillis,
                         recipientVisibleOnline = friendVisibleOnline,
                         recipientLastDeliveredTs = peerLastDeliveredTs,
-                        recipientLastReadTs = peerLastReadTs
+                        recipientLastReadTs = peerLastReadTs,
+                        recipientLastSeenTs = friendLastSeenTs,
+                        nowMillis = now,
+                        onFallbackDelivered = {
+                            if (base.senderUid == myUid) {
+                                Log.d("TellmeDelivery", "delivered via fallback presence msgId=$key room=$roomId")
+                            }
+                        }
                     )
                     base.copy(deliveryState = delivery)
                 }
@@ -1293,9 +1320,10 @@ class TellmeRepository(
     suspend fun fetchPrivateMessages(
         myUid: String,
         friendUid: String,
-        friendVisibleOnline: Boolean = false
+        friendVisibleOnline: Boolean = false,
+        friendLastSeenTs: Long = 0L
     ): Result<List<PrivateMessage>> {
-        return fetchPrivateChatSnapshot(myUid, friendUid, friendVisibleOnline).map { it.messages }
+        return fetchPrivateChatSnapshot(myUid, friendUid, friendVisibleOnline, friendLastSeenTs).map { it.messages }
     }
 
     fun preGeneratePrivateMessageId(myUid: String, friendUid: String): String {
@@ -1804,6 +1832,21 @@ class TellmeRepository(
         val deletedForEveryoneIds: Set<String> = emptySet()
     )
 
+    fun keepSyncedCoreData(myUid: String, friendUids: List<String> = emptyList()) {
+        val db = databaseOrNull() ?: return
+        if (myUid.isBlank()) return
+        runCatching { db.getReference("users").child(myUid).keepSynced(true) }
+        runCatching { db.getReference("users").child(myUid).child("friends").keepSynced(true) }
+        friendUids.distinct().take(40).forEach { friendUid ->
+            if (friendUid.isNotBlank() && friendUid != myUid) {
+                runCatching { db.getReference("users").child(friendUid).keepSynced(true) }
+                val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
+                runCatching { db.getReference("private_chat").child(roomId).keepSynced(true) }
+                runCatching { db.getReference("private_chat_meta").child(roomId).keepSynced(true) }
+            }
+        }
+    }
+
     fun setPrivateChatKeepSynced(roomId: String, enabled: Boolean) {
         val db = databaseOrNull() ?: return
         if (roomId.isBlank()) return
@@ -1886,8 +1929,17 @@ class TellmeRepository(
         fun applyMetaChild(snapshot: DataSnapshot) {
             when (snapshot.key) {
                 "typing" -> typingTs = snapshot.readLong(friendUid, 0L)
-                "lastDelivered" -> deliveredTs = snapshot.readLong(friendUid, 0L)
-                "lastRead" -> readTs = snapshot.readLong(friendUid, 0L)
+                "lastDelivered", "delivered", "deliveredAt" -> {
+                    deliveredTs = maxOf(deliveredTs, snapshot.readLong(friendUid, 0L))
+                }
+                "lastRead", "read", "readAt", "seen" -> {
+                    readTs = maxOf(readTs, snapshot.readLong(friendUid, 0L))
+                }
+                "receipts" -> {
+                    val fSnap = snapshot.child(friendUid)
+                    deliveredTs = maxOf(deliveredTs, fSnap.readLong("delivered", 0L))
+                    readTs = maxOf(readTs, fSnap.readLong("read", 0L))
+                }
                 "deletedForEveryone" -> {
                     deletedIds = snapshot.children.mapNotNull { c ->
                         val v = c.value

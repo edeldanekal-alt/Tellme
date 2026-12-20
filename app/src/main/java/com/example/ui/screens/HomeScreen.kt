@@ -248,14 +248,14 @@ fun HomeScreen(
                             if (!uiState.isOnline) {
                                 Icon(
                                     imageVector = Icons.Rounded.WifiOff,
-                                    contentDescription = stringResource(id = R.string.no_connection_label),
+                                    contentDescription = stringResource(id = R.string.offline_showing_last_data),
                                     tint = Color(0xFFFCA5A5),
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Spacer(modifier = Modifier.width(5.dp))
                                 Text(
-                                    text = "${stringResource(id = R.string.no_connection_label)} • Mode Baca",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
+                                    text = stringResource(id = R.string.offline_showing_last_data),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                                     color = Color(0xFFFECACA),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -474,6 +474,7 @@ fun HomeScreen(
                     incomingGroupInvitesCount = uiState.incomingGroupInvites.size,
                     callLogs = uiState.callLogs,
                     isLoadingFriends = uiState.isLoadingFriends,
+                    isOnline = uiState.isOnline,
                     onOpenMyProfile = onOpenMyProfile,
                     onOpenGroupsTab = { onSelectTab(MainTab.GROUPS) },
                     onOpenFriendsTab = { onSelectTab(MainTab.FRIENDS) },
@@ -548,6 +549,7 @@ private fun ChatsTabContent(
     incomingGroupInvitesCount: Int,
     callLogs: List<CallLogEntry>,
     isLoadingFriends: Boolean,
+    isOnline: Boolean = true,
     onOpenMyProfile: () -> Unit,
     onOpenGroupsTab: () -> Unit,
     onOpenFriendsTab: () -> Unit,
@@ -975,15 +977,38 @@ private fun ChatsTabContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = stringResource(id = R.string.recent_chats_section_title),
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.5.sp
-                        ),
-                        color = TellmeTealGreen,
-                        modifier = Modifier.testTag("recent_chats_header_text")
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = stringResource(id = R.string.recent_chats_section_title),
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.5.sp
+                            ),
+                            color = TellmeTealGreen,
+                            modifier = Modifier.testTag("recent_chats_header_text")
+                        )
+                        if (!isOnline) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color(0xFFFEE2E2)
+                            ) {
+                                Text(
+                                    text = stringResource(id = R.string.status_offline),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = Color(0xFFB91C1C),
+                                    modifier = Modifier
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        .testTag("recent_chats_offline_badge")
+                                )
+                            }
+                        }
+                    }
                     if (recentFriends.isNotEmpty()) {
                         IconButton(
                             onClick = {
@@ -1059,14 +1084,39 @@ private fun ChatsTabContent(
 
         when {
             isLoadingFriends && friends.isEmpty() -> {
-                item(key = "friends_loading") {
-                    Box(
+                items(count = 4, key = { idx -> "friends_skeleton_$idx" }) {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(32.dp),
-                        contentAlignment = Alignment.Center
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        CircularProgressIndicator(color = TellmeThemeColors.accentDarkOrMint)
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clip(CircleShape)
+                                .background(TellmeThemeColors.softMint.copy(alpha = 0.6f))
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(0.45f)
+                                    .height(14.dp)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(TellmeThemeColors.softMint.copy(alpha = 0.65f))
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(0.72f)
+                                    .height(11.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(TellmeThemeColors.softMint.copy(alpha = 0.42f))
+                            )
+                        }
                     }
                 }
             }

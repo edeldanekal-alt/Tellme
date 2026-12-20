@@ -138,12 +138,13 @@ enum class MessageDeliveryState {
 }
 
 /**
- * Honest WhatsApp-style delivery state:
+ * Honest WhatsApp-style delivery state (backward-compatible with older APKs):
  * - FAILED: server rejected write or failed after retry
  * - PENDING: still queued locally / waiting for server ack (clock icon)
  * - SENT_OFFLINE_SINGLE: confirmed saved on Firebase server (1 gray tick)
- * - DELIVERED_DOUBLE_GRAY: ONLY when recipient device explicitly wrote lastDelivered >= messageTs (2 gray ticks)
- * - READ_DOUBLE_BLUE: ONLY when recipient device explicitly wrote lastRead >= messageTs (2 blue ticks)
+ * - DELIVERED_DOUBLE_GRAY: recipient ACK (new or legacy format) OR fallback when recipient is
+ *   online > 3s after send OR recipient was online (lastSeen >= messageTs) > 10s after send
+ * - READ_DOUBLE_BLUE: recipient read ACK / lastRead >= messageTs (new or legacy format)
  */
 fun resolveMessageDeliveryState(
     isPending: Boolean,
@@ -151,7 +152,10 @@ fun resolveMessageDeliveryState(
     recipientVisibleOnline: Boolean,
     recipientLastDeliveredTs: Long,
     recipientLastReadTs: Long,
-    isFailed: Boolean = false
+    isFailed: Boolean = false,
+    recipientLastSeenTs: Long = 0L,
+    nowMillis: Long = System.currentTimeMillis(),
+    onFallbackDelivered: (() -> Unit)? = null
 ): MessageDeliveryState {
     if (isFailed) return MessageDeliveryState.FAILED
     if (isPending) return MessageDeliveryState.PENDING
@@ -160,6 +164,15 @@ fun resolveMessageDeliveryState(
         return MessageDeliveryState.READ_DOUBLE_BLUE
     }
     if (recipientLastDeliveredTs > 0L && effectiveTs <= recipientLastDeliveredTs) {
+        return MessageDeliveryState.DELIVERED_DOUBLE_GRAY
+    }
+    val ageMillis = (nowMillis - effectiveTs).coerceAtLeast(0L)
+    if (recipientVisibleOnline && ageMillis >= 3_000L) {
+        onFallbackDelivered?.invoke()
+        return MessageDeliveryState.DELIVERED_DOUBLE_GRAY
+    }
+    if (recipientLastSeenTs > 0L && recipientLastSeenTs >= effectiveTs && ageMillis >= 10_000L) {
+        onFallbackDelivered?.invoke()
         return MessageDeliveryState.DELIVERED_DOUBLE_GRAY
     }
     return MessageDeliveryState.SENT_OFFLINE_SINGLE
