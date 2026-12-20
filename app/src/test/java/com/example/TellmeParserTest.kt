@@ -517,5 +517,46 @@ class TellmeParserTest {
         val mLine = tuned.split("\r\n").first { it.startsWith("m=video ") }
         assertEquals("m=video 9 UDP/TLS/RTP/SAVPF 99 98 97 96 100", mLine)
     }
+
+    @Test
+    fun `free STUN and OpenRelay TURN fallback defaults match requested free setup`() {
+        assertEquals(
+            listOf(
+                "stun:stun.l.google.com:19302",
+                "stun:stun1.l.google.com:19302",
+                "stun:stun2.l.google.com:19302"
+            ),
+            TellmeWebRtcEngine.FREE_STUN_URLS
+        )
+
+        val fallback = TellmeWebRtcEngine.resolveTurnConfig("", "", "")
+        assertTrue(fallback.isDefaultFreeFallback)
+        assertEquals(
+            listOf(
+                "turn:openrelay.metered.ca:80",
+                "turn:openrelay.metered.ca:443",
+                "turn:openrelay.metered.ca:443?transport=tcp"
+            ),
+            fallback.urls
+        )
+        assertEquals("openrelayproject", fallback.username)
+        assertEquals("openrelayproject", fallback.credential)
+    }
+
+    @Test
+    fun `resolveTurnConfig respects custom override when all fields are non-blank`() {
+        val custom = TellmeWebRtcEngine.resolveTurnConfig(
+            configuredUrlsRaw = "turn:custom.example:3478, turn:custom.example:443?transport=tcp",
+            configuredUsername = "alice",
+            configuredCredential = "secret"
+        )
+        assertFalse(custom.isDefaultFreeFallback)
+        assertEquals(
+            listOf("turn:custom.example:3478", "turn:custom.example:443?transport=tcp"),
+            custom.urls
+        )
+        assertEquals("alice", custom.username)
+        assertEquals("secret", custom.credential)
+    }
 }
 

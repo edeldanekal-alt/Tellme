@@ -63,6 +63,58 @@ class TellmeWebRtcEngine(
         val AUDIO_CODEC_PRIORITY = listOf("opus")
         val VIDEO_CODEC_PRIORITY = listOf("VP9", "H264", "AV1", "VP8")
 
+        val FREE_STUN_URLS = listOf(
+            "stun:stun.l.google.com:19302",
+            "stun:stun1.l.google.com:19302",
+            "stun:stun2.l.google.com:19302"
+        )
+        val FREE_OPENRELAY_TURN_URLS = listOf(
+            "turn:openrelay.metered.ca:80",
+            "turn:openrelay.metered.ca:443",
+            "turn:openrelay.metered.ca:443?transport=tcp"
+        )
+        const val FREE_OPENRELAY_USERNAME = "openrelayproject"
+        const val FREE_OPENRELAY_CREDENTIAL = "openrelayproject"
+
+        internal data class TurnConfig(
+            val urls: List<String>,
+            val username: String,
+            val credential: String,
+            val isDefaultFreeFallback: Boolean
+        )
+
+        /**
+         * Uses optional BuildConfig override when fully provided; otherwise defaults
+         * directly to the free OpenRelay TURN servers so no paid service or manual
+         * secret setup is required.
+         */
+        internal fun resolveTurnConfig(
+            configuredUrlsRaw: String,
+            configuredUsername: String,
+            configuredCredential: String
+        ): TurnConfig {
+            val urls = configuredUrlsRaw.split(",")
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+            val user = configuredUsername.trim()
+            val cred = configuredCredential.trim()
+            return if (urls.isNotEmpty() && user.isNotBlank() && cred.isNotBlank()) {
+                TurnConfig(
+                    urls = urls,
+                    username = user,
+                    credential = cred,
+                    isDefaultFreeFallback = false
+                )
+            } else {
+                TurnConfig(
+                    urls = FREE_OPENRELAY_TURN_URLS,
+                    username = FREE_OPENRELAY_USERNAME,
+                    credential = FREE_OPENRELAY_CREDENTIAL,
+                    isDefaultFreeFallback = true
+                )
+            }
+        }
+
         /**
          * Pure SDP helper that promotes preferred codecs (Opus for audio;
          * VP9 -> H264 -> AV1 -> VP8 for video) to the top of the m= line and enables
@@ -248,26 +300,31 @@ class TellmeWebRtcEngine(
     }
 
     private fun buildIceServers(): List<PeerConnection.IceServer> {
-        val servers = mutableListOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
+        val servers = mutableListOf<PeerConnection.IceServer>()
+
+        // 1. Free Google STUN servers (direct P2P tried first — fastest & lowest latency)
+        FREE_STUN_URLS.forEach { stunUrl ->
+            servers.add(PeerConnection.IceServer.builder(stunUrl).createIceServer())
+        }
+
+        // 2. Free OpenRelay TURN fallback (UDP 80/443 + TCP 443 backup) when direct P2P fails
+        val turnConfig = resolveTurnConfig(
+            configuredUrlsRaw = runCatching { BuildConfig.TURN_URLS }.getOrNull().orEmpty(),
+            configuredUsername = runCatching { BuildConfig.TURN_USERNAME }.getOrNull().orEmpty(),
+            configuredCredential = runCatching { BuildConfig.TURN_CREDENTIAL }.getOrNull().orEmpty()
         )
-        val turnUrlsRaw = runCatching { BuildConfig.TURN_URLS }.getOrNull().orEmpty().trim()
-        val turnUser = runCatching { BuildConfig.TURN_USERNAME }.getOrNull().orEmpty().trim()
-        val turnCred = runCatching { BuildConfig.TURN_CREDENTIAL }.getOrNull().orEmpty().trim()
-        if (turnUrlsRaw.isNotBlank() && turnUser.isNotBlank() && turnCred.isNotBlank()) {
-            val urls = turnUrlsRaw.split(",").map { it.trim() }.filter { it.isNotBlank() }
-            if (urls.isNotEmpty()) {
-                servers.add(
-                    PeerConnection.IceServer.builder(urls)
-                        .setUsername(turnUser)
-                        .setPassword(turnCred)
-                        .createIceServer()
-                )
-                Log.i(TAG, "Configured ${urls.size} TURN relay server(s)")
-            }
+        turnConfig.urls.forEach { turnUrl ->
+            servers.add(
+                PeerConnection.IceServer.builder(turnUrl)
+                    .setUsername(turnConfig.username)
+                    .setPassword(turnConfig.credential)
+                    .createIceServer()
+            )
+        }
+        if (turnConfig.isDefaultFreeFallback) {
+            Log.i(TAG, "Configured ${FREE_STUN_URLS.size} Google STUN + ${turnConfig.urls.size} free OpenRelay TURN fallback server(s)")
         } else {
-            Log.w(TAG, "No TURN server configured in BuildConfig (TURN_URLS/TURN_USERNAME/TURN_CREDENTIAL); using STUN P2P only")
+            Log.i(TAG, "Configured ${FREE_STUN_URLS.size} Google STUN + ${turnConfig.urls.size} custom TURN server(s)")
         }
         return servers
     }
