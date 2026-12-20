@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -31,6 +36,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -44,6 +50,7 @@ import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -113,6 +120,7 @@ private enum class PendingDriveAction {
 fun SettingsScreen(
     selectedRingtone: TellmeRingtone,
     selectedCallRingtone: TellmeRingtone,
+    vibrateEnabled: Boolean = true,
     themeMode: AppThemeMode,
     chatBackground: ChatBackgroundStyle,
     sparkleModeEnabled: Boolean = false,
@@ -123,6 +131,7 @@ fun SettingsScreen(
     lastBackupMillis: Long,
     onSelectRingtone: (TellmeRingtone) -> Unit,
     onSelectCallRingtone: (TellmeRingtone) -> Unit,
+    onToggleVibrate: (Boolean) -> Unit = {},
     onSelectThemeMode: (AppThemeMode) -> Unit,
     onSelectChatBackground: (ChatBackgroundStyle) -> Unit,
     onToggleSparkleMode: (Boolean) -> Unit = {},
@@ -682,6 +691,122 @@ fun SettingsScreen(
                         TellmeSoundPlayer.previewRingtone(context, ringtone)
                     }
                 )
+
+                // 5b. Notification Vibration Toggle + Battery Optimization Shortcut
+                val powerManager = remember(context) {
+                    context.getSystemService(android.content.Context.POWER_SERVICE) as? PowerManager
+                }
+                val isIgnoringBatteryOpt = remember(context, powerManager) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && powerManager != null) {
+                        runCatching { powerManager.isIgnoringBatteryOptimizations(context.packageName) }
+                            .getOrDefault(true)
+                    } else {
+                        true
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = TellmeThemeColors.glassCard,
+                    shadowElevation = 3.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
+                        .testTag("settings_vibrate_card")
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onToggleVibrate(!vibrateEnabled) }
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = TellmeThemeColors.softMint,
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Vibration,
+                                        contentDescription = null,
+                                        tint = if (vibrateEnabled) TellmeSendGreen else TellmeThemeColors.accentDarkOrMint,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Getar Notifikasi",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = TellmeThemeColors.textPrimary
+                                )
+                                Text(
+                                    text = "Getarkan HP saat ada pesan, permintaan, atau panggilan masuk",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TellmeThemeColors.textSecondary
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Switch(
+                                checked = vibrateEnabled,
+                                onCheckedChange = onToggleVibrate,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = TellmeSendGreen
+                                ),
+                                modifier = Modifier.testTag("settings_vibrate_switch")
+                            )
+                        }
+
+                        if (!isIgnoringBatteryOpt && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            HorizontalDivider(
+                                color = TellmeThemeColors.divider,
+                                modifier = Modifier.padding(horizontal = 18.dp)
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.BatteryChargingFull,
+                                    contentDescription = null,
+                                    tint = TellmeThemeColors.accentDarkOrMint,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        val directIntent = Intent(
+                                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                            Uri.parse("package:${context.packageName}")
+                                        )
+                                        val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                        runCatching {
+                                            context.startActivity(directIntent)
+                                        }.onFailure {
+                                            runCatching { context.startActivity(fallbackIntent) }
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_battery_optimization_button")
+                                ) {
+                                    Text(
+                                        text = "Izinkan Tanpa Batas Baterai",
+                                        color = TellmeThemeColors.accentDarkOrMint,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // 6. Blocked Users Management inside Settings (alongside Friends tab)
                 if (blockedUsers.isNotEmpty()) {

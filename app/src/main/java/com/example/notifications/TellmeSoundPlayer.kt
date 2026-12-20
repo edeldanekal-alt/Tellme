@@ -2,6 +2,7 @@ package com.example.notifications
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Handler
@@ -99,6 +100,10 @@ object TellmeSoundPlayer {
         volume: Float = 0.88f
     ) {
         val resId = rawResForRingtone(ringtone) ?: return
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audioManager != null && audioManager.ringerMode != AudioManager.RINGER_MODE_NORMAL) {
+            return
+        }
         mainHandler.post {
             try {
                 val previous = activeIncomingPlayer
@@ -170,6 +175,13 @@ object TellmeSoundPlayer {
     fun startCallRingTone(context: Context, ringtone: TellmeRingtone, isIncoming: Boolean) {
         stopCallRingTone()
         val resId = if (isIncoming) {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (audioManager != null && audioManager.ringerMode == AudioManager.RINGER_MODE_SILENT) {
+                return
+            }
+            if (audioManager != null && audioManager.ringerMode == AudioManager.RINGER_MODE_VIBRATE) {
+                return
+            }
             rawResForRingtone(ringtone) ?: return
         } else {
             // Soft, calm conventional landline ringback tone ("tuut... tuut...") for outgoing calls

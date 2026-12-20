@@ -34,6 +34,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
+class BlockedByMeException(
+    val targetUser: TellmeUser,
+    message: String
+) : IllegalStateException(message)
+
 @Suppress("UNUSED_PARAMETER")
 class TellmeRepository(
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -577,7 +582,8 @@ class TellmeRepository(
     // =====================================================================
 
     private suspend fun lookupUidByPinOrUsername(rawQuery: String): String? {
-        val query = rawQuery.trim()
+        val trimmed = rawQuery.trim()
+        val query = trimmed.removePrefix("@").trim()
         if (query.isEmpty()) return null
         val database = requireDatabase()
 
@@ -594,7 +600,7 @@ class TellmeRepository(
             val allSnap = database.getReference("usernames").get().awaitResult()
             if (allSnap.exists()) {
                 for (child in allSnap.children) {
-                    val key = child.key.orEmpty()
+                    val key = child.key.orEmpty().removePrefix("@").trim()
                     val v = child.value?.toString().orEmpty()
                     if (key.equals(query, ignoreCase = true) && v.isNotBlank()) {
                         targetUid = v
@@ -623,7 +629,7 @@ class TellmeRepository(
         rawQuery: String
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
-            val query = rawQuery.trim()
+            val query = rawQuery.trim().removePrefix("@").trim()
             if (query.isEmpty()) {
                 return@withContext Result.failure(
                     IllegalArgumentException("Masukkan Username atau PIN teman terlebih dahulu")
@@ -642,22 +648,31 @@ class TellmeRepository(
                 )
             }
 
-            if (isBlockedEitherWay(sender.uid, targetUid)) {
+            val targetProfile = fetchUserProfile(targetUid).getOrNull()
+                ?: return@withContext Result.failure(
+                    NoSuchElementException("Username / PIN tidak ditemukan")
+                )
+
+            if (isUserBlocked(sender.uid, targetUid)) {
+                return@withContext Result.failure(
+                    BlockedByMeException(
+                        targetUser = targetProfile,
+                        message = "Kamu memblokir ${targetProfile.username.ifBlank { targetProfile.nama }} - Unblock dulu"
+                    )
+                )
+            }
+
+            if (isUserBlocked(targetUid, sender.uid)) {
                 return@withContext Result.failure(
                     IllegalStateException("Tidak dapat mengirim permintaan ke pengguna ini")
                 )
             }
 
-            val targetProfile = fetchUserProfile(targetUid).getOrThrow()
-                ?: return@withContext Result.failure(
-                    NoSuchElementException("Username / PIN tidak ditemukan")
-                )
-
             val alreadyFriendSnap = database.getReference("users").child(sender.uid)
                 .child("friends").child(targetUid).get().awaitResult()
             if (alreadyFriendSnap.value == true || alreadyFriendSnap.value?.toString() == "true") {
                 return@withContext Result.failure(
-                    IllegalStateException("Anda sudah berteman dengan ${targetProfile.username}")
+                    IllegalStateException("Sudah Berteman dengan ${targetProfile.username}")
                 )
             }
 
@@ -854,17 +869,10 @@ class TellmeRepository(
     suspend fun blockUser(myUid: String, targetUid: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
+                // Separate friendship from block status: NEVER delete users/*/friends/* when blocking!
                 val database = requireDatabase()
                 database.getReference("users").child(myUid).child("blocked").child(targetUid)
                     .setValue(true).awaitResult()
-                runCatching {
-                    database.getReference("users").child(myUid).child("friends").child(targetUid)
-                        .removeValue().awaitResult()
-                }
-                runCatching {
-                    database.getReference("users").child(targetUid).child("friends").child(myUid)
-                        .removeValue().awaitResult()
-                }
                 runCatching {
                     database.getReference("users").child(myUid).child("friend_requests_in")
                         .child(targetUid).removeValue().awaitResult()
@@ -882,13 +890,78 @@ class TellmeRepository(
     suspend fun unblockUser(myUid: String, targetUid: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
-                requireDatabase().getReference("users").child(myUid).child("blocked")
+                val database = requireDatabase()
+                database.getReference("users").child(myUid).child("blocked")
                     .child(targetUid).removeValue().awaitResult()
+                // Ensure both sides stay in friendlist after unblocking
+                runCatching {
+                    database.getReference("users").child(myUid).child("friends")
+                        .child(targetUid).setValue(true).awaitResult()
+                }
+                runCatching {
+                    database.getReference("users").child(targetUid).child("friends")
+                        .child(myUid).setValue(true).awaitResult()
+                }
                 Result.success(Unit)
             } catch (e: Exception) {
                 Result.failure(e)
             }
         }
+
+    /**
+     * One-time repair helper: restores friendships that were previously removed by old blockUser
+     * bugs or became one-sided after calls, keeping two-way sync intact.
+     */
+    suspend fun repairFriendshipsOneTime(
+        myUid: String,
+        knownPeerUids: Set<String>
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        try {
+            if (myUid.isBlank()) return@withContext Result.success(0)
+            val database = requireDatabase()
+            val friendsSnap = database.getReference("users").child(myUid).child("friends").get().awaitResult()
+            val blockedSnap = runCatching {
+                database.getReference("users").child(myUid).child("blocked").get().awaitResult()
+            }.getOrNull()
+            val currentFriends = buildSet {
+                friendsSnap.children.forEach { c ->
+                    val k = c.key.orEmpty()
+                    if (k.isNotBlank() && (c.value == true || c.value?.toString() == "true")) add(k)
+                }
+            }
+            val blockedSet = buildSet {
+                blockedSnap?.children?.forEach { c ->
+                    val k = c.key.orEmpty()
+                    if (k.isNotBlank() && (c.value == true || c.value?.toString() == "true")) add(k)
+                }
+            }
+            var repaired = 0
+            // 1. Ensure existing friends stay two-way synced
+            currentFriends.forEach { friendUid ->
+                if (friendUid != myUid) {
+                    runCatching {
+                        database.getReference("users").child(friendUid).child("friends")
+                            .child(myUid).setValue(true)
+                    }
+                }
+            }
+            // 2. Restore peers from call logs / prior chats that are not blocked and missing in friends
+            knownPeerUids.forEach { peerUid ->
+                if (peerUid.isNotBlank() && peerUid != myUid && peerUid !in blockedSet && peerUid !in currentFriends) {
+                    runCatching {
+                        database.getReference("users").child(myUid).child("friends")
+                            .child(peerUid).setValue(true).awaitResult()
+                        database.getReference("users").child(peerUid).child("friends")
+                            .child(myUid).setValue(true).awaitResult()
+                        repaired++
+                    }
+                }
+            }
+            Result.success(repaired)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 
     suspend fun blockUserByUsername(myUid: String, rawUsername: String): Result<String> =
         withContext(Dispatchers.IO) {
@@ -1288,20 +1361,30 @@ class TellmeRepository(
                 "timestamp" to ServerValue.TIMESTAMP,
                 "v" to 2
             )
-            msgRef.setValue(payload)
-                .addOnSuccessListener {
-                    if (friendVisibleOnline) {
-                        runCatching {
-                            database.getReference("private_chat_meta").child(roomId)
-                                .child("lastDelivered").child(friendUid).setValue(ServerValue.TIMESTAMP)
+            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            val backoffMs = longArrayOf(1_200L, 3_000L, 7_000L, 15_000L)
+            fun attemptSend(attempt: Int) {
+                msgRef.setValue(payload)
+                    .addOnSuccessListener {
+                        if (friendVisibleOnline) {
+                            runCatching {
+                                database.getReference("private_chat_meta").child(roomId)
+                                    .child("lastDelivered").child(friendUid).setValue(ServerValue.TIMESTAMP)
+                            }
+                        }
+                        onServerAck(true)
+                    }
+                    .addOnFailureListener { err ->
+                        Log.w("TellmeChat", "private_chat setValue attempt $attempt failed: ${err.message}")
+                        val isPermDenied = err.message?.contains("Permission denied", ignoreCase = true) == true
+                        if (!isPermDenied && attempt < backoffMs.size) {
+                            handler.postDelayed({ attemptSend(attempt + 1) }, backoffMs[attempt])
+                        } else {
+                            onServerAck(false)
                         }
                     }
-                    onServerAck(true)
-                }
-                .addOnFailureListener { err ->
-                    Log.w("TellmeChat", "private_chat setValue failed: ${err.message}")
-                    onServerAck(false)
-                }
+            }
+            attemptSend(0)
 
             if (presetMessageId.isNotBlank() && friendUid != myUid) {
                 runCatching {

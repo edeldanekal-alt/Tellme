@@ -340,7 +340,13 @@ object MediaAttachmentHelper {
         context: Context,
         id: String,
         attachment: ChatAttachment
-    ): Result<String> = withContext(Dispatchers.IO) {
+    ): Result<String> = saveAttachmentToDeviceWithUri(context, id, attachment).map { it.first }
+
+    suspend fun saveAttachmentToDeviceWithUri(
+        context: Context,
+        id: String,
+        attachment: ChatAttachment
+    ): Result<Pair<String, String?>> = withContext(Dispatchers.IO) {
         try {
             val bytes = decodeBase64Bytes(attachment.dataBase64)
                 ?: return@withContext Result.failure(IllegalStateException("Data file kosong"))
@@ -392,7 +398,7 @@ object MediaAttachmentHelper {
                 values.clear()
                 values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
-                Result.success("Tersimpan di $relPath/$safeName")
+                Result.success("Tersimpan di $relPath/$safeName" to uri.toString())
             } else {
                 val subDir = when (attachment.type) {
                     AttachmentType.IMAGE -> android.os.Environment.DIRECTORY_PICTURES
@@ -404,12 +410,31 @@ object MediaAttachmentHelper {
                 val targetDir = File(baseDir, "Tellme").apply { mkdirs() }
                 val targetFile = File(targetDir, safeName)
                 FileOutputStream(targetFile).use { it.write(bytes) }
-                Result.success("Tersimpan: ${targetFile.name}")
+                Result.success("Tersimpan: ${targetFile.name}" to targetFile.absolutePath)
             }
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
+
+    suspend fun deleteSavedMediaUris(context: Context, uriStrings: Set<String>): Int =
+        withContext(Dispatchers.IO) {
+            var deleted = 0
+            val resolver = context.contentResolver
+            uriStrings.forEach { raw ->
+                if (raw.isBlank()) return@forEach
+                runCatching {
+                    if (raw.startsWith("content://")) {
+                        val rows = resolver.delete(Uri.parse(raw), null, null)
+                        if (rows > 0) deleted++
+                    } else {
+                        val f = File(raw)
+                        if (f.exists() && f.delete()) deleted++
+                    }
+                }
+            }
+            deleted
+        }
 
     private fun decodeSampledBitmapFromUri(
         context: Context,

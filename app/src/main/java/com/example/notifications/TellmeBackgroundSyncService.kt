@@ -196,12 +196,20 @@ class TellmeBackgroundSyncService : Service() {
                             lastNotifiedCallId = call.callId
                             val callTone = runCatching { preferences.selectedCallRingtoneFlow.first() }
                                 .getOrDefault(TellmeRingtone.DEFAULT_CALL)
+                            val vibrate = runCatching { preferences.vibrateEnabledFlow.first() }.getOrDefault(true)
                             TellmeNotificationHelper.showIncomingCallNotification(
                                 context = applicationContext,
                                 callerName = call.callerName,
                                 callRingtone = callTone,
                                 isVideoCall = call.callType == VoipCallType.VIDEO,
-                                callId = call.callId
+                                silentInNotification = true,
+                                callId = call.callId,
+                                vibrateEnabled = vibrate
+                            )
+                            TellmeSoundPlayer.startCallRingTone(
+                                context = applicationContext,
+                                ringtone = callTone,
+                                isIncoming = true
                             )
                         }
                     } else {
@@ -223,11 +231,13 @@ class TellmeBackgroundSyncService : Service() {
                     if (seenRequestIds.add(req.fromUid) && isNew && initializedRequests) {
                         val msgTone = runCatching { preferences.selectedRingtoneFlow.first() }
                             .getOrDefault(TellmeRingtone.DEFAULT_MESSAGE)
+                        val vibrate = runCatching { preferences.vibrateEnabledFlow.first() }.getOrDefault(true)
                         TellmeNotificationHelper.showIncomingFriendRequestNotification(
                             context = applicationContext,
                             fromUsername = req.fromUsername,
                             notificationId = 3000 + req.fromUid.hashCode(),
-                            ringtone = msgTone
+                            ringtone = msgTone,
+                            vibrateEnabled = vibrate
                         )
                     }
                     initializedRequests = true
@@ -258,6 +268,7 @@ class TellmeBackgroundSyncService : Service() {
                                     if (added && isFresh && latest.senderUid != uid) {
                                         val msgTone = runCatching { preferences.selectedRingtoneFlow.first() }
                                             .getOrDefault(TellmeRingtone.DEFAULT_MESSAGE)
+                                        val vibrate = runCatching { preferences.vibrateEnabledFlow.first() }.getOrDefault(true)
                                         val body = latest.text.ifBlank { "Pesan baru masuk" }
                                         TellmeNotificationHelper.showIncomingMessageNotification(
                                             context = applicationContext,
@@ -267,7 +278,8 @@ class TellmeBackgroundSyncService : Service() {
                                             ringtone = msgTone,
                                             chatId = roomId,
                                             senderUid = friend.uid,
-                                            useTellmeChatChannel = true
+                                            useTellmeChatChannel = true,
+                                            vibrateEnabled = vibrate
                                         )
                                     }
                                 }

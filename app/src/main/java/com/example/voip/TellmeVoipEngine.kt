@@ -29,6 +29,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
+enum class VoipNetworkQuality {
+    GOOD,
+    WEAK,
+    AUDIO_ONLY
+}
+
 /**
  * Encrypted real-time VoIP audio + video engine using Android AudioRecord/AudioTrack
  * (with AEC, NoiseSuppressor, AGC, and G.711 mu-law PCM16) and encrypted JPEG video frame relay.
@@ -68,9 +74,17 @@ class TellmeVoipEngine(
 
     private val videoSeq = AtomicLong(1L)
     private val videoUploadBusy = AtomicBoolean(false)
+    private val lastVideoFrameSentAt = AtomicLong(0L)
+    private val lastRemoteFrameAt = AtomicLong(0L)
+    private var slowUploadStreak = 0
 
     private val _remoteVideoBitmap = MutableStateFlow<Bitmap?>(null)
     val remoteVideoBitmap: StateFlow<Bitmap?> = _remoteVideoBitmap.asStateFlow()
+
+    private val _networkQuality = MutableStateFlow(VoipNetworkQuality.GOOD)
+    val networkQuality: StateFlow<VoipNetworkQuality> = _networkQuality.asStateFlow()
+
+    private var healthMonitorJob: Job? = null
 
     @SuppressLint("MissingPermission")
     fun start(
@@ -90,6 +104,10 @@ class TellmeVoipEngine(
         activeScope = scope
         videoSeq.set(1L)
         videoUploadBusy.set(false)
+        lastVideoFrameSentAt.set(0L)
+        lastRemoteFrameAt.set(System.currentTimeMillis())
+        slowUploadStreak = 0
+        _networkQuality.value = VoipNetworkQuality.GOOD
         isRunning = true
 
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -236,6 +254,7 @@ class TellmeVoipEngine(
                         if (!isRunning) return@collect
                         if (packet.first > lastVideoSeq) {
                             lastVideoSeq = packet.first
+                            lastRemoteFrameAt.set(System.currentTimeMillis())
                             if (packet.second == "VIDEO_OFF") {
                                 _remoteVideoBitmap.value = null
                             } else {
@@ -246,12 +265,27 @@ class TellmeVoipEngine(
                                     }.getOrNull()
                                     if (bmp != null) {
                                         _remoteVideoBitmap.value = bmp
+                                        if (slowUploadStreak == 0) {
+                                            _networkQuality.value = VoipNetworkQuality.GOOD
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 } catch (_: Throwable) {
+                }
+            }
+
+            healthMonitorJob = scope.launch(Dispatchers.IO) {
+                while (isActive && isRunning) {
+                    delay(2_000L)
+                    val silenceMs = System.currentTimeMillis() - lastRemoteFrameAt.get()
+                    _networkQuality.value = when {
+                        silenceMs >= 9_000L || slowUploadStreak >= 5 -> VoipNetworkQuality.AUDIO_ONLY
+                        silenceMs >= 4_500L || slowUploadStreak >= 2 -> VoipNetworkQuality.WEAK
+                        else -> VoipNetworkQuality.GOOD
+                    }
                 }
             }
         }
@@ -263,18 +297,64 @@ class TellmeVoipEngine(
         val roomId = activeRoomId ?: return
         val myUid = activeMyUid ?: return
         val scope = activeScope ?: return
+
+        val quality = _networkQuality.value
+        val minIntervalMs = when (quality) {
+            VoipNetworkQuality.GOOD -> 60L
+            VoipNetworkQuality.WEAK -> 220L
+            VoipNetworkQuality.AUDIO_ONLY -> 900L
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastVideoFrameSentAt.get() < minIntervalMs) return
         if (!videoUploadBusy.compareAndSet(false, true)) return
+        lastVideoFrameSentAt.set(now)
 
         scope.launch(Dispatchers.IO) {
+            val started = System.currentTimeMillis()
             try {
+                // Downscale payload gently under weak network instead of dropping the call
+                val outboundBytes = if (quality != VoipNetworkQuality.GOOD && jpegBytes.size > 14_000) {
+                    runCatching {
+                        val rawBmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+                        if (rawBmp != null) {
+                            val targetW = if (quality == VoipNetworkQuality.WEAK) 320 else 192
+                            val ratio = targetW.toFloat() / rawBmp.width.coerceAtLeast(1)
+                            val scaled = if (ratio < 1f) {
+                                Bitmap.createScaledBitmap(
+                                    rawBmp,
+                                    targetW,
+                                    (rawBmp.height * ratio).toInt().coerceAtLeast(120),
+                                    true
+                                )
+                            } else rawBmp
+                            val out = java.io.ByteArrayOutputStream()
+                            val compQ = if (quality == VoipNetworkQuality.WEAK) 52 else 36
+                            scaled.compress(Bitmap.CompressFormat.JPEG, compQ, out)
+                            if (scaled != rawBmp) rawBmp.recycle()
+                            scaled.recycle()
+                            out.toByteArray()
+                        } else jpegBytes
+                    }.getOrDefault(jpegBytes)
+                } else {
+                    jpegBytes
+                }
+
                 val scopeKey = TellmeCrypto.voipCallScope(callId, roomId)
-                val encrypted = TellmeCrypto.encryptBytes(jpegBytes, scopeKey)
+                val encrypted = TellmeCrypto.encryptBytes(outboundBytes, scopeKey)
                 repository.pushVoipVideoFrame(
                     callId = callId,
                     senderUid = myUid,
                     seq = videoSeq.getAndIncrement(),
                     encryptedPayload = encrypted
                 )
+                val elapsed = System.currentTimeMillis() - started
+                if (elapsed > 650L) {
+                    slowUploadStreak = (slowUploadStreak + 1).coerceAtMost(8)
+                } else {
+                    slowUploadStreak = (slowUploadStreak - 1).coerceAtLeast(0)
+                }
+            } catch (_: Throwable) {
+                slowUploadStreak = (slowUploadStreak + 1).coerceAtMost(8)
             } finally {
                 videoUploadBusy.set(false)
             }
@@ -316,10 +396,14 @@ class TellmeVoipEngine(
         captureJob?.cancel()
         playbackJob?.cancel()
         videoPlaybackJob?.cancel()
+        healthMonitorJob?.cancel()
         captureJob = null
         playbackJob = null
         videoPlaybackJob = null
+        healthMonitorJob = null
         videoUploadBusy.set(false)
+        slowUploadStreak = 0
+        _networkQuality.value = VoipNetworkQuality.GOOD
         _remoteVideoBitmap.value = null
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         runCatching {

@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -62,6 +63,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -249,6 +251,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
             val remoteVideoBitmap by viewModel.remoteVideoBitmap.collectAsStateWithLifecycle()
+            val voipNetworkQuality by viewModel.voipNetworkQuality.collectAsStateWithLifecycle()
             val isDarkMode = uiState.themeMode == AppThemeMode.DARK
 
             TellmeTheme(darkTheme = isDarkMode) {
@@ -579,6 +582,7 @@ class MainActivity : ComponentActivity() {
                                         isCameraEnabled = uiState.isVideoCallCameraOn,
                                         useFrontCamera = uiState.useFrontCamera,
                                         isInPipMode = isInPipMode,
+                                        networkQuality = voipNetworkQuality,
                                         onMinimizeToPip = viewModel::minimizeActiveCall,
                                         onAcceptCall = {
                                             val micGranted = ContextCompat.checkSelfPermission(
@@ -620,6 +624,7 @@ class MainActivity : ComponentActivity() {
                             "settings" -> SettingsScreen(
                                 selectedRingtone = uiState.selectedRingtone,
                                 selectedCallRingtone = uiState.selectedCallRingtone,
+                                vibrateEnabled = uiState.vibrateEnabled,
                                 themeMode = uiState.themeMode,
                                 chatBackground = uiState.chatBackground,
                                 sparkleModeEnabled = uiState.sparkleModeEnabled,
@@ -630,6 +635,7 @@ class MainActivity : ComponentActivity() {
                                 lastBackupMillis = uiState.lastBackupMillis,
                                 onSelectRingtone = viewModel::selectRingtone,
                                 onSelectCallRingtone = viewModel::selectCallRingtone,
+                                onToggleVibrate = viewModel::setVibrateEnabled,
                                 onSelectThemeMode = viewModel::selectThemeMode,
                                 onSelectChatBackground = viewModel::selectChatBackground,
                                 onToggleSparkleMode = viewModel::setSparkleMode,
@@ -775,7 +781,10 @@ class MainActivity : ComponentActivity() {
                                 onStartVoiceCallFromLog = viewModel::startVoiceCall,
                                 onStartVideoCallFromLog = viewModel::startVideoCall,
                                 onDeleteCallLog = viewModel::deleteCallLog,
-                                onDeleteRecentChats = viewModel::deleteRecentChats
+                                onDeleteRecentChats = { uids -> viewModel.deleteRecentChats(uids, false) },
+                                onPinOrUnpinChat = viewModel::pinOrUnpinRecentChat,
+                                onDeleteRecentChatsWithOption = viewModel::deleteRecentChats,
+                                onBlockedCallAttempt = viewModel::showBlockedCallDialog
                             )
                         }
 
@@ -933,6 +942,42 @@ class MainActivity : ComponentActivity() {
                                 onDismiss = viewModel::dismissForwardPicker,
                                 onForwardToGroup = viewModel::forwardToGroup,
                                 onForwardToFriend = viewModel::forwardToFriend
+                            )
+                        }
+
+                        // Blocked-peer call guard dialog
+                        val blockedCallPeer = uiState.blockedCallTarget
+                        if (blockedCallPeer != null) {
+                            AlertDialog(
+                                onDismissRequest = viewModel::dismissBlockedCallDialog,
+                                title = {
+                                    Text(
+                                        text = "Unblock dulu",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                },
+                                text = {
+                                    Text(
+                                        text = "Kamu sedang memblokir ${blockedCallPeer.username.ifBlank { blockedCallPeer.nama }}. Unblock dulu untuk melakukan panggilan atau Video Call."
+                                    )
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = { viewModel.unblockUser(blockedCallPeer) },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = TellmeSendGreen,
+                                            contentColor = androidx.compose.ui.graphics.Color.White
+                                        ),
+                                        modifier = Modifier.testTag("blocked_call_unblock_button")
+                                    ) {
+                                        Text("Unblock", fontWeight = FontWeight.Bold)
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = viewModel::dismissBlockedCallDialog) {
+                                        Text(stringResource(id = R.string.confirm_cancel))
+                                    }
+                                }
                             )
                         }
 

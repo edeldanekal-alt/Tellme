@@ -10,6 +10,7 @@ import com.example.data.AppLockConfig
 import com.example.data.AppLockMode
 import com.example.data.AppThemeMode
 import com.example.data.AttachmentType
+import com.example.data.BlockedByMeException
 import com.example.data.CallLogDirection
 import com.example.data.CallLogEntry
 import com.example.data.ChatAttachment
@@ -41,6 +42,7 @@ import com.example.notifications.CallNotificationDismissReceiver
 import com.example.notifications.TellmeNotificationHelper
 import com.example.notifications.TellmeSoundPlayer
 import com.example.voip.TellmeVoipEngine
+import com.example.voip.VoipNetworkQuality
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.Job
@@ -97,6 +99,7 @@ data class TellmeUiState(
     // App Settings (DataStore)
     val selectedRingtone: TellmeRingtone = TellmeRingtone.DEFAULT_MESSAGE,
     val selectedCallRingtone: TellmeRingtone = TellmeRingtone.DEFAULT_CALL,
+    val vibrateEnabled: Boolean = true,
     val themeMode: AppThemeMode = AppThemeMode.DEFAULT,
     val chatBackground: ChatBackgroundStyle = ChatBackgroundStyle.DEFAULT,
     val sparkleModeEnabled: Boolean = false,
@@ -106,9 +109,10 @@ data class TellmeUiState(
     val isAppLocked: Boolean = false,
     val appLockError: String? = null,
 
-    // Per-user hidden ("Delete for me") messages & hidden Recent chats
+    // Per-user hidden ("Delete for me") messages, pinned & hidden Recent chats
     val hiddenMessageIds: Set<String> = emptySet(),
     val hiddenRecentChatUids: Set<String> = emptySet(),
+    val pinnedChatOrder: List<String> = emptyList(),
     val privateChatSearchIndex: Map<String, String> = emptyMap(),
     val privateChatLastTimestamp: Map<String, Long> = emptyMap(),
     val privateChatUnreadCounts: Map<String, Int> = emptyMap(),
@@ -139,6 +143,8 @@ data class TellmeUiState(
     val isAddingFriend: Boolean = false,
     val addFriendFeedback: String? = null,
     val addFriendIsError: Boolean = false,
+    val addFriendBlockedTarget: TellmeUser? = null,
+    val blockedCallTarget: TellmeUser? = null,
     val inspectedFriendProfile: TellmeUser? = null,
 
     // Forward, Heads-Up Banner & Toast Feedback
@@ -192,6 +198,7 @@ class ChatViewModel @JvmOverloads constructor(
 
     private val voipEngine = TellmeVoipEngine(application.applicationContext, repository)
     val remoteVideoBitmap: StateFlow<Bitmap?> = voipEngine.remoteVideoBitmap
+    val voipNetworkQuality: StateFlow<VoipNetworkQuality> = voipEngine.networkQuality
     private var voipStartedCallId: String? = null
     private var callConnectedAtMillis: Long = 0L
     private val loggedCallIds = mutableSetOf<String>()
@@ -213,6 +220,9 @@ class ChatViewModel @JvmOverloads constructor(
     private var activeAuthUid: String? = null
     private var hiddenMessagesJob: Job? = null
     private var hiddenRecentChatsJob: Job? = null
+    private var pinnedChatsJob: Job? = null
+    private var friendshipRepairDoneForUid: String? = null
+    private var wasOnlineForFlush = true
     private var bannerDismissJob: Job? = null
     private var typingIdleJob: Job? = null
     private var incomingCallObserverJob: Job? = null
@@ -263,7 +273,8 @@ class ChatViewModel @JvmOverloads constructor(
                 TellmeNotificationHelper.ensureChannels(
                     context = getApplication<Application>().applicationContext,
                     messageRingtone = ringtone,
-                    callRingtone = _uiState.value.selectedCallRingtone
+                    callRingtone = _uiState.value.selectedCallRingtone,
+                    vibrateEnabled = _uiState.value.vibrateEnabled
                 )
             }
         }
@@ -274,7 +285,20 @@ class ChatViewModel @JvmOverloads constructor(
                 TellmeNotificationHelper.ensureChannels(
                     context = getApplication<Application>().applicationContext,
                     messageRingtone = _uiState.value.selectedRingtone,
-                    callRingtone = callRingtone
+                    callRingtone = callRingtone,
+                    vibrateEnabled = _uiState.value.vibrateEnabled
+                )
+            }
+        }
+
+        viewModelScope.launch {
+            preferences.vibrateEnabledFlow.collect { enabled ->
+                _uiState.update { it.copy(vibrateEnabled = enabled) }
+                TellmeNotificationHelper.ensureChannels(
+                    context = getApplication<Application>().applicationContext,
+                    messageRingtone = _uiState.value.selectedRingtone,
+                    callRingtone = _uiState.value.selectedCallRingtone,
+                    vibrateEnabled = enabled
                 )
             }
         }
@@ -431,6 +455,8 @@ class ChatViewModel @JvmOverloads constructor(
         // 0. Real-time RTDB connection state (.info/connected) for instant offline/online transitions
         connectionObserverJob = viewModelScope.launch {
             repository.observeConnectionState().collect { connected ->
+                val reconnected = !wasOnlineForFlush && connected
+                wasOnlineForFlush = connected
                 _uiState.update { state ->
                     if (state.isOnline == connected && state.isOfflineMode == !connected) state
                     else state.copy(isOnline = connected, isOfflineMode = !connected)
@@ -439,6 +465,9 @@ class ChatViewModel @JvmOverloads constructor(
                     val activeUser = _uiState.value.currentUser
                     val activeFriend = _uiState.value.activePrivateFriend
                     if (activeUser != null && activeFriend != null) {
+                        if (reconnected) {
+                            flushPendingPrivateMessages(activeUser, activeFriend)
+                        }
                         publishActivePrivateMessages(activeUser, activeFriend)
                     }
                 }
@@ -567,12 +596,16 @@ class ChatViewModel @JvmOverloads constructor(
         val newUid = firebaseUser?.uid
         if (newUid == null) {
             activeAuthUid = null
+            friendshipRepairDoneForUid = null
             stopRealtimeObservers()
             hiddenMessagesJob?.cancel()
             hiddenMessagesJob = null
             hiddenRecentChatsJob?.cancel()
             hiddenRecentChatsJob = null
+            pinnedChatsJob?.cancel()
+            pinnedChatsJob = null
             bannerDismissJob?.cancel()
+            viewModelScope.launch { preferences.setLastActiveUid("") }
             voipEngine.stop()
             voipStartedCallId = null
             callConnectedAtMillis = 0L
@@ -597,6 +630,7 @@ class ChatViewModel @JvmOverloads constructor(
                     showSplash = state.showSplash,
                     selectedRingtone = state.selectedRingtone,
                     selectedCallRingtone = state.selectedCallRingtone,
+                    vibrateEnabled = state.vibrateEnabled,
                     themeMode = state.themeMode,
                     chatBackground = state.chatBackground,
                     appLockConfig = state.appLockConfig,
@@ -611,6 +645,7 @@ class ChatViewModel @JvmOverloads constructor(
             return
         }
         activeAuthUid = newUid
+        viewModelScope.launch { preferences.setLastActiveUid(newUid) }
         hiddenMessagesJob?.cancel()
         hiddenMessagesJob = viewModelScope.launch {
             preferences.hiddenMessageIdsFlow(newUid).collect { hiddenIds ->
@@ -621,6 +656,12 @@ class ChatViewModel @JvmOverloads constructor(
         hiddenRecentChatsJob = viewModelScope.launch {
             preferences.hiddenRecentChatUidsFlow(newUid).collect { hiddenUids ->
                 _uiState.update { it.copy(hiddenRecentChatUids = hiddenUids) }
+            }
+        }
+        pinnedChatsJob?.cancel()
+        pinnedChatsJob = viewModelScope.launch {
+            preferences.pinnedChatOrderFlow(newUid).collect { order ->
+                _uiState.update { it.copy(pinnedChatOrder = order) }
             }
         }
         loadUserProfile(newUid)
@@ -635,6 +676,7 @@ class ChatViewModel @JvmOverloads constructor(
             val cached = offlineCache.loadSnapshot(uid)
             val localHidden = preferences.getHiddenMessageIdsSnapshot(uid)
             val localHiddenRecent = preferences.getHiddenRecentChatUidsSnapshot(uid)
+            val localPinnedOrder = preferences.getPinnedChatOrderSnapshot(uid)
             val cachedSearchIndex = buildSearchIndexFromCache(uid, cached?.privateChats.orEmpty())
             val cachedTimestamps = buildMap<String, Long> {
                 putAll(buildLastTimestampFromCache(uid, cached?.privateChats.orEmpty()))
@@ -654,6 +696,7 @@ class ChatViewModel @JvmOverloads constructor(
                         callLogs = cached.callLogs,
                         hiddenMessageIds = it.hiddenMessageIds + localHidden,
                         hiddenRecentChatUids = it.hiddenRecentChatUids + localHiddenRecent,
+                        pinnedChatOrder = localPinnedOrder,
                         privateChatSearchIndex = cachedSearchIndex,
                         privateChatLastTimestamp = cachedTimestamps,
                         privateChatUnreadCounts = cached.privateChatUnreadCounts,
@@ -668,6 +711,7 @@ class ChatViewModel @JvmOverloads constructor(
                     it.copy(
                         isProfileLoading = true,
                         hiddenRecentChatUids = it.hiddenRecentChatUids + localHiddenRecent,
+                        pinnedChatOrder = localPinnedOrder,
                         privateChatSearchIndex = cachedSearchIndex,
                         privateChatLastTimestamp = cachedTimestamps,
                         privateChatUnreadCounts = cached?.privateChatUnreadCounts.orEmpty(),
@@ -882,8 +926,22 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     fun setSparkleMode(enabled: Boolean) {
+        _uiState.update { it.copy(sparkleModeEnabled = enabled) }
         viewModelScope.launch {
             preferences.setSparkleMode(enabled)
+        }
+    }
+
+    fun setVibrateEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(vibrateEnabled = enabled) }
+        TellmeNotificationHelper.ensureChannels(
+            context = getApplication<Application>().applicationContext,
+            messageRingtone = _uiState.value.selectedRingtone,
+            callRingtone = _uiState.value.selectedCallRingtone,
+            vibrateEnabled = enabled
+        )
+        viewModelScope.launch {
+            preferences.setVibrateEnabled(enabled)
         }
     }
 
@@ -1266,7 +1324,8 @@ class ChatViewModel @JvmOverloads constructor(
         _uiState.update {
             it.copy(
                 addFriendInput = value,
-                addFriendFeedback = null
+                addFriendFeedback = null,
+                addFriendBlockedTarget = null
             )
         }
     }
@@ -1278,7 +1337,8 @@ class ChatViewModel @JvmOverloads constructor(
             _uiState.update {
                 it.copy(
                     addFriendFeedback = "Masukkan Username atau PIN Teman terlebih dahulu",
-                    addFriendIsError = true
+                    addFriendIsError = true,
+                    addFriendBlockedTarget = null
                 )
             }
             return
@@ -1286,7 +1346,7 @@ class ChatViewModel @JvmOverloads constructor(
         if (_uiState.value.isAddingFriend) return
 
         _uiState.update {
-            it.copy(isAddingFriend = true, addFriendFeedback = null)
+            it.copy(isAddingFriend = true, addFriendFeedback = null, addFriendBlockedTarget = null)
         }
 
         viewModelScope.launch {
@@ -1298,18 +1358,21 @@ class ChatViewModel @JvmOverloads constructor(
                             isAddingFriend = false,
                             addFriendInput = "",
                             addFriendFeedback = msg,
-                            addFriendIsError = false
+                            addFriendIsError = false,
+                            addFriendBlockedTarget = null
                         )
                     }
                     refreshFriendsAndRequests(user.uid)
                 },
                 onFailure = { error ->
+                    val blockedTarget = (error as? BlockedByMeException)?.targetUser
                     _uiState.update {
                         it.copy(
                             isAddingFriend = false,
                             addFriendFeedback = error.message
                                 ?: "Username / PIN tidak ditemukan",
-                            addFriendIsError = true
+                            addFriendIsError = true,
+                            addFriendBlockedTarget = blockedTarget
                         )
                     }
                 }
@@ -1319,26 +1382,29 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun acceptFriendRequest(request: FriendRequest) {
         val user = _uiState.value.currentUser ?: return
+        val prevRequests = _uiState.value.incomingFriendRequests
         selfAcceptedFriendUids.add(request.fromUid)
         seenFriendUids.add(request.fromUid)
+        // Optimistic 0ms UI update
+        _uiState.update {
+            it.copy(
+                toastFeedback = "Berhasil berteman dengan ${request.fromUsername}",
+                incomingFriendRequests = it.incomingFriendRequests.filterNot { r ->
+                    r.fromUid == request.fromUid
+                }
+            )
+        }
         viewModelScope.launch {
             val result = repository.acceptFriendRequest(user.uid, request.fromUid)
             result.fold(
-                onSuccess = {
-                    _uiState.update {
-                        it.copy(
-                            toastFeedback = "Berhasil berteman dengan ${request.fromUsername}",
-                            incomingFriendRequests = it.incomingFriendRequests.filterNot { r ->
-                                r.fromUid == request.fromUid
-                            }
-                        )
-                    }
-                    refreshFriendsAndRequests(user.uid)
-                },
+                onSuccess = { refreshFriendsAndRequests(user.uid) },
                 onFailure = { err ->
                     selfAcceptedFriendUids.remove(request.fromUid)
                     _uiState.update {
-                        it.copy(toastFeedback = err.message ?: "Gagal menyetujui permintaan")
+                        it.copy(
+                            incomingFriendRequests = prevRequests,
+                            toastFeedback = err.message ?: "Gagal menyetujui permintaan"
+                        )
                     }
                 }
             )
@@ -1347,16 +1413,26 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun declineFriendRequest(request: FriendRequest) {
         val user = _uiState.value.currentUser ?: return
+        val prevRequests = _uiState.value.incomingFriendRequests
+        // Optimistic 0ms UI update
+        _uiState.update {
+            it.copy(
+                toastFeedback = "Permintaan dari ${request.fromUsername} ditolak",
+                incomingFriendRequests = it.incomingFriendRequests.filterNot { r ->
+                    r.fromUid == request.fromUid
+                }
+            )
+        }
         viewModelScope.launch {
-            repository.declineFriendRequest(user.uid, request.fromUid)
-            _uiState.update {
-                it.copy(
-                    toastFeedback = "Permintaan dari ${request.fromUsername} ditolak",
-                    incomingFriendRequests = it.incomingFriendRequests.filterNot { r ->
-                        r.fromUid == request.fromUid
+            runCatching { repository.declineFriendRequest(user.uid, request.fromUid) }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            incomingFriendRequests = prevRequests,
+                            toastFeedback = err.message ?: "Gagal menolak permintaan"
+                        )
                     }
-                )
-            }
+                }
         }
     }
 
@@ -1392,28 +1468,41 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun blockUser(target: TellmeUser) {
         val user = _uiState.value.currentUser ?: return
+        val prevFriends = _uiState.value.friends
+        val prevBlocked = _uiState.value.blockedUsers
+        val nextFriends = prevFriends.filterNot { it.uid == target.uid }
+        val nextBlocked = (prevBlocked.filterNot { it.uid == target.uid }) + target
+
+        // Optimistic 0ms UI update (never deletes friendship in RTDB; only separates Blocked list)
+        if (_uiState.value.activePrivateFriend?.uid == target.uid) {
+            closePrivateChat()
+        }
+        if (_uiState.value.activeCall?.peerUid(user.uid) == target.uid) {
+            endActiveCall()
+        }
+        _uiState.update {
+            it.copy(
+                friends = nextFriends,
+                blockedUsers = nextBlocked,
+                inspectedFriendProfile = null,
+                toastFeedback = "${target.username} telah diblokir"
+            )
+        }
         viewModelScope.launch {
+            offlineCache.saveFriends(user.uid, nextFriends)
             val result = repository.blockUser(user.uid, target.uid)
             result.fold(
-                onSuccess = {
-                    if (_uiState.value.activePrivateFriend?.uid == target.uid) {
-                        closePrivateChat()
-                    }
-                    if (_uiState.value.activeCall?.peerUid(user.uid) == target.uid) {
-                        endActiveCall()
-                    }
+                onSuccess = { refreshFriendsAndRequests(user.uid) },
+                onFailure = { err ->
+                    // Rollback on failure
                     _uiState.update {
                         it.copy(
-                            inspectedFriendProfile = null,
-                            toastFeedback = "${target.username} telah diblokir"
+                            friends = prevFriends,
+                            blockedUsers = prevBlocked,
+                            toastFeedback = err.message ?: "Gagal memblokir pengguna"
                         )
                     }
-                    refreshFriendsAndRequests(user.uid)
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(toastFeedback = err.message ?: "Gagal memblokir pengguna")
-                    }
+                    offlineCache.saveFriends(user.uid, prevFriends)
                 }
             )
         }
@@ -1446,22 +1535,52 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun unblockUser(target: TellmeUser) {
         val user = _uiState.value.currentUser ?: return
+        val prevFriends = _uiState.value.friends
+        val prevBlocked = _uiState.value.blockedUsers
+        val prevHidden = _uiState.value.hiddenRecentChatUids
+        val nextBlocked = prevBlocked.filterNot { it.uid == target.uid }
+        val nextFriends = if (prevFriends.any { it.uid == target.uid }) prevFriends else prevFriends + target
+        val nextHidden = prevHidden - target.uid
+
+        // Optimistic 0ms UI update: restore directly to friendlist & recent chats without re-adding
+        _uiState.update { state ->
+            state.copy(
+                blockedUsers = nextBlocked,
+                friends = nextFriends,
+                hiddenRecentChatUids = nextHidden,
+                addFriendBlockedTarget = if (state.addFriendBlockedTarget?.uid == target.uid) null else state.addFriendBlockedTarget,
+                blockedCallTarget = if (state.blockedCallTarget?.uid == target.uid) null else state.blockedCallTarget,
+                toastFeedback = "Blokir untuk ${target.username} dibuka"
+            )
+        }
         viewModelScope.launch {
+            preferences.unhideRecentChatForUser(user.uid, target.uid)
+            offlineCache.saveFriends(user.uid, nextFriends)
             val result = repository.unblockUser(user.uid, target.uid)
             result.fold(
-                onSuccess = {
-                    _uiState.update {
-                        it.copy(toastFeedback = "Blokir untuk ${target.username} dibuka")
-                    }
-                    refreshFriendsAndRequests(user.uid)
-                },
+                onSuccess = { refreshFriendsAndRequests(user.uid) },
                 onFailure = { err ->
+                    // Rollback on failure
                     _uiState.update {
-                        it.copy(toastFeedback = err.message ?: "Gagal membuka blokir")
+                        it.copy(
+                            friends = prevFriends,
+                            blockedUsers = prevBlocked,
+                            hiddenRecentChatUids = prevHidden,
+                            toastFeedback = err.message ?: "Gagal membuka blokir"
+                        )
                     }
+                    offlineCache.saveFriends(user.uid, prevFriends)
                 }
             )
         }
+    }
+
+    fun showBlockedCallDialog(friend: TellmeUser) {
+        _uiState.update { it.copy(blockedCallTarget = friend) }
+    }
+
+    fun dismissBlockedCallDialog() {
+        _uiState.update { it.copy(blockedCallTarget = null) }
     }
 
     private suspend fun refreshFriendsAndRequests(myUid: String) {
@@ -1498,6 +1617,7 @@ class ChatViewModel @JvmOverloads constructor(
                 val groupInvites = invitesRes.getOrElse { _uiState.value.incomingGroupInvites }
                 val appCtx = getApplication<Application>().applicationContext
                 val msgTone = _uiState.value.selectedRingtone
+                val vibrateOn = _uiState.value.vibrateEnabled
 
                 if (!friendReqInitialized) {
                     friendReqInitialized = true
@@ -1511,7 +1631,8 @@ class ChatViewModel @JvmOverloads constructor(
                             fromUsername = unseenReq.fromUsername,
                             notificationId = 3000 + unseenReq.fromUid.hashCode(),
                             ringtone = msgTone,
-                            silentInNotification = isAppInForeground
+                            silentInNotification = isAppInForeground,
+                            vibrateEnabled = vibrateOn
                         )
                         if (isAppInForeground) {
                             TellmeSoundPlayer.playIncomingMessageTone(appCtx, msgTone)
@@ -1543,7 +1664,8 @@ class ChatViewModel @JvmOverloads constructor(
                             friendUsername = name,
                             notificationId = 4000 + confirmedFriend.uid.hashCode(),
                             ringtone = msgTone,
-                            silentInNotification = isAppInForeground
+                            silentInNotification = isAppInForeground,
+                            vibrateEnabled = vibrateOn
                         )
                         if (isAppInForeground) {
                             TellmeSoundPlayer.playIncomingMessageTone(appCtx, msgTone)
@@ -1611,6 +1733,23 @@ class ChatViewModel @JvmOverloads constructor(
                 } else if (!pendingNotificationTab.isNullOrBlank() || pendingOpenRequests) {
                     handleNotificationTabIntent(pendingNotificationTab, pendingOpenRequests)
                 }
+
+                // One-time repair for friendships previously dropped by old block/call bugs
+                if (friendshipRepairDoneForUid != myUid) {
+                    friendshipRepairDoneForUid = myUid
+                    val blockedSet = blocked.map { it.uid }.toSet()
+                    val knownPeers = (latestCallLogs.map { it.peerUid } + _uiState.value.privateChatLastTimestamp.keys)
+                        .filter { it.isNotBlank() && it != myUid && it !in blockedSet }
+                        .toSet()
+                    if (knownPeers.isNotEmpty()) {
+                        viewModelScope.launch {
+                            val repaired = repository.repairFriendshipsOneTime(myUid, knownPeers).getOrDefault(0)
+                            if (repaired > 0) {
+                                refreshFriendsAndRequests(myUid)
+                            }
+                        }
+                    }
+                }
             },
             onFailure = {
                 _uiState.update {
@@ -1672,7 +1811,8 @@ class ChatViewModel @JvmOverloads constructor(
                 body = body,
                 notificationId = 5000 + unseen.groupId.hashCode(),
                 ringtone = msgTone,
-                silentInNotification = isAppInForeground
+                silentInNotification = isAppInForeground,
+                vibrateEnabled = _uiState.value.vibrateEnabled
             )
             if (isAppInForeground) {
                 TellmeSoundPlayer.playIncomingMessageTone(appCtx, msgTone)
@@ -1693,14 +1833,21 @@ class ChatViewModel @JvmOverloads constructor(
     // =====================================================================
 
     fun saveAttachmentToDevice(messageId: String, attachment: ChatAttachment) {
+        val currentUser = _uiState.value.currentUser
+        val activeFriend = _uiState.value.activePrivateFriend
         viewModelScope.launch {
-            val res = MediaAttachmentHelper.saveAttachmentToDevice(
+            val res = MediaAttachmentHelper.saveAttachmentToDeviceWithUri(
                 getApplication<Application>().applicationContext,
                 messageId,
                 attachment
             )
             res.fold(
-                onSuccess = { msg -> _uiState.update { it.copy(toastFeedback = msg) } },
+                onSuccess = { (msg, savedUri) ->
+                    if (currentUser != null && activeFriend != null && !savedUri.isNullOrBlank()) {
+                        preferences.recordSavedMediaUri(currentUser.uid, activeFriend.uid, savedUri)
+                    }
+                    _uiState.update { it.copy(toastFeedback = msg) }
+                },
                 onFailure = { err ->
                     _uiState.update {
                         it.copy(toastFeedback = err.message ?: "Gagal menyimpan file ke perangkat")
@@ -1973,21 +2120,65 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
-    fun deleteRecentChats(friendUids: Set<String>) {
+    fun pinOrUnpinRecentChat(friendUid: String) {
+        val user = _uiState.value.currentUser ?: return
+        if (friendUid.isBlank()) return
+        val currentOrder = _uiState.value.pinnedChatOrder
+        val isPinned = friendUid in currentOrder
+        val nextOrder = if (isPinned) {
+            currentOrder.filterNot { it == friendUid }
+        } else {
+            currentOrder + friendUid
+        }
+        // Optimistic 0ms UI update
+        _uiState.update {
+            it.copy(
+                pinnedChatOrder = nextOrder,
+                toastFeedback = if (isPinned) "Sematkan dilepas" else "Chat disematkan"
+            )
+        }
+        viewModelScope.launch {
+            preferences.savePinnedChatOrder(user.uid, nextOrder)
+        }
+    }
+
+    fun deleteRecentChats(friendUids: Set<String>, deleteSavedMedia: Boolean = false) {
         val user = _uiState.value.currentUser ?: return
         val clean = friendUids.filter { it.isNotBlank() }.toSet()
         if (clean.isEmpty()) return
+        val nextPinned = _uiState.value.pinnedChatOrder.filterNot { it in clean }
+        val nextUnread = _uiState.value.privateChatUnreadCounts.filterKeys { it !in clean }
+        val nextTimestamps = _uiState.value.privateChatLastTimestamp.filterKeys { it !in clean }
+
+        // Optimistic 0ms UI update: NEVER removes friendship in friends/*
+        _uiState.update {
+            it.copy(
+                hiddenRecentChatUids = it.hiddenRecentChatUids + clean,
+                pinnedChatOrder = nextPinned,
+                privateChatUnreadCounts = nextUnread,
+                privateChatLastTimestamp = nextTimestamps,
+                toastFeedback = when {
+                    deleteSavedMedia && clean.size == 1 -> "Chat & media tersimpan dihapus"
+                    deleteSavedMedia -> "${clean.size} chat & media tersimpan dihapus"
+                    clean.size == 1 -> "Chat dihapus (media tersimpan aman)"
+                    else -> "${clean.size} chat dihapus (media tersimpan aman)"
+                }
+            )
+        }
         viewModelScope.launch {
             preferences.hideRecentChatsForUser(user.uid, clean)
-            _uiState.update {
-                it.copy(
-                    hiddenRecentChatUids = it.hiddenRecentChatUids + clean,
-                    toastFeedback = if (clean.size == 1) {
-                        "Chat dihapus dari Recent chats"
-                    } else {
-                        "${clean.size} chat dihapus dari Recent chats"
+            preferences.savePinnedChatOrder(user.uid, nextPinned)
+            offlineCache.savePrivateChatUnreadCounts(user.uid, nextUnread)
+            val appCtx = getApplication<Application>().applicationContext
+            clean.forEach { friendUid ->
+                val roomId = PinGenerator.buildPrivateRoomId(user.uid, friendUid)
+                offlineCache.deletePrivateChat(user.uid, friendUid, roomId)
+                if (deleteSavedMedia) {
+                    val savedUris = preferences.getAndClearSavedMediaUris(user.uid, friendUid)
+                    if (savedUris.isNotEmpty()) {
+                        MediaAttachmentHelper.deleteSavedMediaUris(appCtx, savedUris)
                     }
-                )
+                }
             }
         }
     }
@@ -2604,7 +2795,8 @@ class ChatViewModel @JvmOverloads constructor(
                                     ringtone = _uiState.value.selectedRingtone,
                                     chatId = roomId,
                                     senderUid = friend.uid,
-                                    useTellmeChatChannel = true
+                                    useTellmeChatChannel = true,
+                                    vibrateEnabled = _uiState.value.vibrateEnabled
                                 )
                             }
                             if (!user.stealthMode && msg.timestampMillis > 0L) {
@@ -2952,6 +3144,21 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    private fun flushPendingPrivateMessages(user: TellmeUser, friend: TellmeUser) {
+        val pendingList = activePrivateMessagesMap.values
+            .filter { it.isPending && it.senderUid == user.uid }
+            .toList()
+        pendingList.forEach { pending ->
+            dispatchPrivateMessageSend(
+                user = user,
+                friend = friend,
+                messageKey = pending.id,
+                text = pending.text,
+                attachment = pending.attachment
+            )
+        }
+    }
+
     fun sendPrivateMediaAttachment(uri: Uri, type: AttachmentType) {
         val context = getApplication<Application>().applicationContext
         _uiState.update { it.copy(isSendingPrivate = true, privateChatError = null) }
@@ -3036,7 +3243,8 @@ class ChatViewModel @JvmOverloads constructor(
                                 silentInNotification = false,
                                 chatId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid),
                                 senderUid = friend.uid,
-                                useTellmeChatChannel = true
+                                useTellmeChatChannel = true,
+                                vibrateEnabled = _uiState.value.vibrateEnabled
                             )
                         }
                     }
@@ -3150,7 +3358,8 @@ class ChatViewModel @JvmOverloads constructor(
                         silentInNotification = isAppInForeground,
                         chatId = roomId,
                         senderUid = friend.uid,
-                        useTellmeChatChannel = true
+                        useTellmeChatChannel = true,
+                        vibrateEnabled = _uiState.value.vibrateEnabled
                     )
                     if (isAppInForeground) {
                         TellmeSoundPlayer.playIncomingMessageTone(appCtx, ringtone)
@@ -3240,7 +3449,10 @@ class ChatViewModel @JvmOverloads constructor(
     private fun startCall(friend: TellmeUser, callType: VoipCallType) {
         val user = _uiState.value.currentUser ?: return
         if (_uiState.value.activeCall != null) return
-        if (_uiState.value.blockedUsers.any { it.uid == friend.uid }) return
+        if (_uiState.value.blockedUsers.any { it.uid == friend.uid }) {
+            _uiState.update { it.copy(blockedCallTarget = friend) }
+            return
+        }
 
         val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
         val callId = "call_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
@@ -3457,7 +3669,8 @@ class ChatViewModel @JvmOverloads constructor(
             callRingtone = callRingtone,
             isVideoCall = isVideo,
             silentInNotification = true,
-            callId = incoming.callId
+            callId = incoming.callId,
+            vibrateEnabled = _uiState.value.vibrateEnabled
         )
         showTopBanner(
             InAppBannerAlert(

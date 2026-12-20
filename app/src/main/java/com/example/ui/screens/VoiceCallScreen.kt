@@ -17,15 +17,19 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateOffsetAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -33,6 +37,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -48,6 +53,8 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
+import androidx.compose.material.icons.rounded.SignalWifiStatusbarConnectedNoInternet4
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material3.Icon
@@ -67,15 +74,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -91,9 +102,19 @@ import com.example.ui.theme.TellmeErrorRed
 import com.example.ui.theme.TellmeGlassHighlight
 import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeTealGreen
+import com.example.voip.VoipNetworkQuality
 import kotlinx.coroutines.delay
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+private enum class PipCorner {
+    TOP_START,
+    TOP_END,
+    BOTTOM_START,
+    BOTTOM_END
+}
 
 @Composable
 fun VoiceCallScreen(
@@ -105,6 +126,7 @@ fun VoiceCallScreen(
     isCameraEnabled: Boolean = true,
     useFrontCamera: Boolean = true,
     isInPipMode: Boolean = false,
+    networkQuality: VoipNetworkQuality = VoipNetworkQuality.GOOD,
     onMinimizeToPip: () -> Unit = {},
     onAcceptCall: () -> Unit,
     onDeclineCall: () -> Unit,
@@ -121,6 +143,10 @@ fun VoiceCallScreen(
     val peerName = session.peerName(myUid)
     val peerFoto = session.peerFoto(myUid)
     var showCallControls by remember(session.callId) { mutableStateOf(true) }
+    var isLocalFullscreen by remember(session.callId) { mutableStateOf(false) }
+    var pipCorner by remember(session.callId) { mutableStateOf(PipCorner.TOP_END) }
+    var isDraggingPip by remember(session.callId) { mutableStateOf(false) }
+    var dragPipOffset by remember(session.callId) { mutableStateOf(Offset.Zero) }
 
     var connectedSeconds by remember(session.callId, session.status) { mutableIntStateOf(0) }
     LaunchedEffect(session.callId, session.status) {
@@ -155,6 +181,8 @@ fun VoiceCallScreen(
     }
 
     val hasRemoteVideo = isVideoCall && session.status == VoipCallStatus.CONNECTED && remoteVideoBitmap != null
+    val hasFullscreenVideo = isVideoCall && session.status == VoipCallStatus.CONNECTED &&
+        (isLocalFullscreen || remoteVideoBitmap != null)
 
     Box(
         modifier = modifier
@@ -165,22 +193,53 @@ fun VoiceCallScreen(
                 )
             )
             .clickable(
-                enabled = hasRemoteVideo && !isInPipMode,
+                enabled = hasFullscreenVideo && !isInPipMode,
                 onClick = { showCallControls = !showCallControls }
             )
             .testTag("voip_call_screen")
     ) {
-        // Remote Video Canvas when Video Call is connected and frames arrive
-        if (hasRemoteVideo && remoteVideoBitmap != null) {
-            Image(
-                bitmap = remoteVideoBitmap.asImageBitmap(),
-                contentDescription = "Video $peerName",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("voip_remote_video")
-            )
-            if (!isInPipMode && showCallControls) {
+        // Fullscreen Video Canvas: either remote peer or swapped local CameraX preview
+        if (!isInPipMode && isVideoCall && session.status == VoipCallStatus.CONNECTED) {
+            if (isLocalFullscreen) {
+                if (isCameraEnabled) {
+                    CameraXLocalPreviewAndStream(
+                        useFrontCamera = useFrontCamera,
+                        onSendVideoFrame = onSendVideoFrame
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF041D16)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                imageVector = Icons.Rounded.VideocamOff,
+                                contentDescription = "Kamera mati",
+                                tint = Color.White.copy(alpha = 0.72f),
+                                modifier = Modifier.size(44.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Kamera kamu dimatikan",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White.copy(alpha = 0.78f)
+                            )
+                        }
+                    }
+                }
+            } else if (remoteVideoBitmap != null) {
+                Image(
+                    bitmap = remoteVideoBitmap.asImageBitmap(),
+                    contentDescription = "Video $peerName",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("voip_remote_video")
+                )
+            }
+            if (hasFullscreenVideo && showCallControls) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -195,6 +254,15 @@ fun VoiceCallScreen(
                         )
                 )
             }
+        } else if (isInPipMode && hasRemoteVideo && remoteVideoBitmap != null) {
+            Image(
+                bitmap = remoteVideoBitmap.asImageBitmap(),
+                contentDescription = "Video $peerName",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("voip_remote_video")
+            )
         }
 
         // Pure full-bleed video mode when inside Android System PiP
@@ -233,7 +301,7 @@ fun VoiceCallScreen(
         }
 
         // Top Bar Minimize-to-PiP Button + Status Pill
-        if (!hasRemoteVideo || showCallControls) {
+        if (!hasFullscreenVideo || showCallControls) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -295,10 +363,10 @@ fun VoiceCallScreen(
                         }
                     }
 
-                    if (hasRemoteVideo) {
+                    if (hasFullscreenVideo) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "$peerName • $statusText",
+                            text = if (isLocalFullscreen) "Kamu • $statusText" else "$peerName • $statusText",
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                             color = Color.White
                         )
@@ -307,8 +375,46 @@ fun VoiceCallScreen(
             }
         }
 
-        // Center Peer Avatar (for Audio Calls, Ringing Video Calls, or while waiting remote video)
-        if (!isVideoCall || session.status != VoipCallStatus.CONNECTED || remoteVideoBitmap == null) {
+        // Weak-network indicator pill (stays visible during call degradation without dropping call)
+        if (session.status == VoipCallStatus.CONNECTED && networkQuality != VoipNetworkQuality.GOOD) {
+            val weakLabel = if (networkQuality == VoipNetworkQuality.AUDIO_ONLY) {
+                "Koneksi Lemah • Audio Saja"
+            } else {
+                "Koneksi Lemah"
+            }
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFFD97706).copy(alpha = 0.92f),
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = if (hasFullscreenVideo && showCallControls) 78.dp else 56.dp)
+                    .border(1.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+                    .testTag("voip_weak_network_badge")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SignalWifiStatusbarConnectedNoInternet4,
+                        contentDescription = weakLabel,
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = weakLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = Color.White
+                    )
+                }
+            }
+        }
+
+        // Center Peer Avatar (for Audio Calls, Ringing Video Calls, or while waiting remote video when not swapped)
+        if (!isVideoCall || session.status != VoipCallStatus.CONNECTED || (!isLocalFullscreen && remoteVideoBitmap == null)) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -351,7 +457,11 @@ fun VoiceCallScreen(
                 if (isVideoCall && session.status == VoipCallStatus.CONNECTED) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Menghubungkan video kamera jernih…",
+                        text = if (networkQuality == VoipNetworkQuality.AUDIO_ONLY) {
+                            "Jaringan melambat, mempertahankan audio…"
+                        } else {
+                            "Menghubungkan video kamera jernih…"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White.copy(alpha = 0.78f)
                     )
@@ -359,52 +469,175 @@ fun VoiceCallScreen(
             }
         }
 
-        // Local CameraX Picture-in-Picture Preview for Video Calls
+        // Draggable, corner-snapping & tappable-to-swap Picture-in-Picture Preview for Video Calls
         if (isVideoCall && session.status == VoipCallStatus.CONNECTED) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = Color.Black.copy(alpha = 0.7f),
-                shadowElevation = 8.dp,
+            BoxWithConstraints(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
+                    .fillMaxSize()
                     .statusBarsPadding()
-                    .padding(top = 64.dp, end = 16.dp)
-                    .size(width = 112.dp, height = 158.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .border(1.5.dp, TellmeGlassHighlight, RoundedCornerShape(18.dp))
-                    .testTag("voip_local_pip")
+                    .navigationBarsPadding()
             ) {
-                if (isCameraEnabled) {
-                    CameraXLocalPreviewAndStream(
-                        useFrontCamera = useFrontCamera,
-                        onSendVideoFrame = onSendVideoFrame
+                val density = LocalDensity.current
+                val pipW = 112.dp
+                val pipH = 158.dp
+                val pipWPx = with(density) { pipW.toPx() }
+                val pipHPx = with(density) { pipH.toPx() }
+                val padHPx = with(density) { 14.dp.toPx() }
+                val topSafePx = with(density) { 72.dp.toPx() }
+                val bottomSafePx = with(density) { 126.dp.toPx() }
+                val maxWPx = with(density) { maxWidth.toPx() }
+                val maxHPx = with(density) { maxHeight.toPx() }
+
+                val minX = padHPx
+                val maxX = (maxWPx - pipWPx - padHPx).coerceAtLeast(minX)
+                val minY = topSafePx
+                val maxY = (maxHPx - pipHPx - bottomSafePx).coerceAtLeast(minY)
+
+                val cornerTargets = remember(minX, maxX, minY, maxY) {
+                    mapOf(
+                        PipCorner.TOP_START to Offset(minX, minY),
+                        PipCorner.TOP_END to Offset(maxX, minY),
+                        PipCorner.BOTTOM_START to Offset(minX, maxY),
+                        PipCorner.BOTTOM_END to Offset(maxX, maxY)
                     )
-                } else {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(
-                                imageVector = Icons.Rounded.VideocamOff,
-                                contentDescription = "Kamera mati",
-                                tint = Color.White.copy(alpha = 0.7f),
-                                modifier = Modifier.size(28.dp)
+                }
+                val targetCornerOffset = cornerTargets[pipCorner] ?: Offset(maxX, minY)
+                val animatedCornerOffset by animateOffsetAsState(
+                    targetValue = targetCornerOffset,
+                    animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+                    label = "voip_pip_snap"
+                )
+                val activeOffset = if (isDraggingPip) dragPipOffset else animatedCornerOffset
+
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = Color.Black.copy(alpha = 0.72f),
+                    shadowElevation = 10.dp,
+                    modifier = Modifier
+                        .offset { IntOffset(activeOffset.x.roundToInt(), activeOffset.y.roundToInt()) }
+                        .size(width = pipW, height = pipH)
+                        .clip(RoundedCornerShape(18.dp))
+                        .border(1.5.dp, TellmeGlassHighlight, RoundedCornerShape(18.dp))
+                        .pointerInput(minX, maxX, minY, maxY) {
+                            detectDragGestures(
+                                onDragStart = {
+                                    isDraggingPip = true
+                                    dragPipOffset = animatedCornerOffset
+                                },
+                                onDragEnd = {
+                                    val centerX = dragPipOffset.x
+                                    val centerY = dragPipOffset.y
+                                    val nearest = cornerTargets.minByOrNull { (_, pos) ->
+                                        hypot(pos.x - centerX, pos.y - centerY)
+                                    }?.key ?: PipCorner.TOP_END
+                                    pipCorner = nearest
+                                    isDraggingPip = false
+                                },
+                                onDragCancel = {
+                                    isDraggingPip = false
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    dragPipOffset = Offset(
+                                        x = (dragPipOffset.x + dragAmount.x).coerceIn(minX, maxX),
+                                        y = (dragPipOffset.y + dragAmount.y).coerceIn(minY, maxY)
+                                    )
+                                }
                             )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Kamera mati",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.7f)
-                            )
+                        }
+                        .clickable { isLocalFullscreen = !isLocalFullscreen }
+                        .testTag("voip_local_pip")
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        if (!isLocalFullscreen) {
+                            if (isCameraEnabled) {
+                                CameraXLocalPreviewAndStream(
+                                    useFrontCamera = useFrontCamera,
+                                    onSendVideoFrame = onSendVideoFrame
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.VideocamOff,
+                                            contentDescription = "Kamera mati",
+                                            tint = Color.White.copy(alpha = 0.7f),
+                                            modifier = Modifier.size(28.dp)
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = "Kamera mati",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White.copy(alpha = 0.7f)
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            if (remoteVideoBitmap != null) {
+                                Image(
+                                    bitmap = remoteVideoBitmap.asImageBitmap(),
+                                    contentDescription = "Video $peerName",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(TellmeDarkGreen),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    TellmeUserAvatar(
+                                        photoUrl = peerFoto,
+                                        displayName = peerName,
+                                        size = 48.dp,
+                                        containerColor = TellmeTealGreen,
+                                        textColor = Color.White
+                                    )
+                                }
+                            }
+                        }
+
+                        // Subtle "Tukar" swap hint pill inside PIP
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color.Black.copy(alpha = 0.56f),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SwapHoriz,
+                                    contentDescription = "Tukar tampilan video",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "Tukar",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = Color.White
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Bottom Call Controls (hidden only in immersive full-screen remote video toggle)
-        if (!hasRemoteVideo || showCallControls) {
+        // Bottom Call Controls (hidden only in immersive full-screen video toggle)
+        if (!hasFullscreenVideo || showCallControls) {
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)

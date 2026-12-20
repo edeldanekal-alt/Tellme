@@ -78,6 +78,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -161,6 +163,9 @@ fun HomeScreen(
     onStartVideoCallFromLog: (TellmeUser) -> Unit = {},
     onDeleteCallLog: (String) -> Unit = {},
     onDeleteRecentChats: (Set<String>) -> Unit = {},
+    onPinOrUnpinChat: (String) -> Unit = {},
+    onDeleteRecentChatsWithOption: (Set<String>, Boolean) -> Unit = { uids, _ -> onDeleteRecentChats(uids) },
+    onBlockedCallAttempt: (TellmeUser) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val currentUser = uiState.currentUser ?: return
@@ -460,7 +465,9 @@ fun HomeScreen(
                 MainTab.CHATS -> ChatsTabContent(
                     currentUser = currentUser,
                     friends = uiState.friends,
+                    blockedUsers = uiState.blockedUsers,
                     hiddenRecentChatUids = uiState.hiddenRecentChatUids,
+                    pinnedChatOrder = uiState.pinnedChatOrder,
                     chatSearchIndex = uiState.privateChatSearchIndex,
                     lastMessageTimestamps = uiState.privateChatLastTimestamp,
                     unreadCounts = uiState.privateChatUnreadCounts,
@@ -474,8 +481,10 @@ fun HomeScreen(
                     onInspectFriendProfile = onInspectFriendProfile,
                     onStartVoiceCallFromLog = onStartVoiceCallFromLog,
                     onStartVideoCallFromLog = onStartVideoCallFromLog,
+                    onBlockedCallAttempt = onBlockedCallAttempt,
                     onDeleteCallLog = onDeleteCallLog,
-                    onDeleteRecentChats = onDeleteRecentChats
+                    onPinOrUnpinChat = onPinOrUnpinChat,
+                    onDeleteRecentChats = onDeleteRecentChatsWithOption
                 )
 
                 MainTab.GROUPS -> GroupsTabContent(
@@ -499,6 +508,7 @@ fun HomeScreen(
                     isAddingFriend = uiState.isAddingFriend,
                     addFriendFeedback = uiState.addFriendFeedback,
                     addFriendIsError = uiState.addFriendIsError,
+                    addFriendBlockedTarget = uiState.addFriendBlockedTarget,
                     onInputChanged = onAddFriendInputChanged,
                     onAddFriendClick = onAddFriendClick,
                     onAcceptRequest = onAcceptFriendRequest,
@@ -529,7 +539,9 @@ fun HomeScreen(
 private fun ChatsTabContent(
     currentUser: TellmeUser,
     friends: List<TellmeUser>,
+    blockedUsers: List<TellmeUser> = emptyList(),
     hiddenRecentChatUids: Set<String>,
+    pinnedChatOrder: List<String> = emptyList(),
     chatSearchIndex: Map<String, String>,
     lastMessageTimestamps: Map<String, Long>,
     unreadCounts: Map<String, Int> = emptyMap(),
@@ -543,8 +555,10 @@ private fun ChatsTabContent(
     onInspectFriendProfile: (TellmeUser) -> Unit,
     onStartVoiceCallFromLog: (TellmeUser) -> Unit,
     onStartVideoCallFromLog: (TellmeUser) -> Unit,
+    onBlockedCallAttempt: (TellmeUser) -> Unit = {},
     onDeleteCallLog: (String) -> Unit,
-    onDeleteRecentChats: (Set<String>) -> Unit
+    onPinOrUnpinChat: (String) -> Unit = {},
+    onDeleteRecentChats: (Set<String>, Boolean) -> Unit
 ) {
     val context = LocalContext.current
     var showCallLogs by remember { mutableStateOf(false) }
@@ -552,6 +566,9 @@ private fun ChatsTabContent(
     var isSelectionMode by remember { mutableStateOf(false) }
     var selectedRecentUids by remember { mutableStateOf(setOf<String>()) }
     var pendingDeleteUids by remember { mutableStateOf<Set<String>?>(null) }
+    var deleteMediaWithChat by remember { mutableStateOf(false) }
+    var longPressActionFriend by remember { mutableStateOf<TellmeUser?>(null) }
+    var callLogPopupPeer by remember { mutableStateOf<TellmeUser?>(null) }
 
     val recentFriends = remember(friends, hiddenRecentChatUids, lastMessageTimestamps) {
         val visible = if (hiddenRecentChatUids.isEmpty()) friends
@@ -577,6 +594,22 @@ private fun ChatsTabContent(
                     presenceText.contains(q) ||
                     msgBlob.contains(q)
             }
+        }
+    }
+    val pinnedFriends = remember(filteredRecentFriends, pinnedChatOrder) {
+        if (pinnedChatOrder.isEmpty()) emptyList()
+        else {
+            val orderMap = pinnedChatOrder.withIndex().associate { (idx, uid) -> uid to idx }
+            filteredRecentFriends
+                .filter { it.uid in orderMap }
+                .sortedBy { orderMap[it.uid] ?: Int.MAX_VALUE }
+        }
+    }
+    val unpinnedFriends = remember(filteredRecentFriends, pinnedChatOrder) {
+        if (pinnedChatOrder.isEmpty()) filteredRecentFriends
+        else {
+            val pinnedSet = pinnedChatOrder.toSet()
+            filteredRecentFriends.filterNot { it.uid in pinnedSet }
         }
     }
 
@@ -756,48 +789,57 @@ private fun ChatsTabContent(
                 }
             } else {
                 items(items = callLogs, key = { "call_log_${it.id}" }) { log ->
-                    val peerFriend = friends.firstOrNull { it.uid == log.peerUid } ?: TellmeUser(
-                        uid = log.peerUid,
-                        username = log.peerName,
-                        nama = log.peerName,
-                        foto = log.peerFoto
-                    )
+                    val peerFriend = friends.firstOrNull { it.uid == log.peerUid }
+                        ?: blockedUsers.firstOrNull { it.uid == log.peerUid }
+                        ?: TellmeUser(
+                            uid = log.peerUid,
+                            username = log.peerName,
+                            nama = log.peerName,
+                            foto = log.peerFoto
+                        )
+                    val isPeerBlocked = blockedUsers.any { it.uid == log.peerUid }
                     CallLogListRow(
                         entry = log,
-                        onVoiceCallback = {
+                        onAvatarClick = {
                             if (log.peerUid.isNotBlank()) {
-                                val micOk = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.RECORD_AUDIO
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (micOk) {
-                                    onStartVoiceCallFromLog(peerFriend)
-                                } else {
-                                    pendingLogCall = peerFriend to VoipCallType.AUDIO
-                                    voicePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                }
+                                callLogPopupPeer = peerFriend
                             }
                         },
-                        onVideoCallback = {
+                        onCallback = {
                             if (log.peerUid.isNotBlank()) {
-                                val micOk = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.RECORD_AUDIO
-                                ) == PackageManager.PERMISSION_GRANTED
-                                val camOk = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.CAMERA
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (micOk && camOk) {
-                                    onStartVideoCallFromLog(peerFriend)
-                                } else {
-                                    pendingLogCall = peerFriend to VoipCallType.VIDEO
-                                    videoPermLauncher.launch(
-                                        arrayOf(
-                                            Manifest.permission.RECORD_AUDIO,
-                                            Manifest.permission.CAMERA
+                                if (isPeerBlocked) {
+                                    onBlockedCallAttempt(peerFriend)
+                                } else if (log.callType == VoipCallType.VIDEO) {
+                                    val micOk = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    val camOk = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.CAMERA
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (micOk && camOk) {
+                                        onStartVideoCallFromLog(peerFriend)
+                                    } else {
+                                        pendingLogCall = peerFriend to VoipCallType.VIDEO
+                                        videoPermLauncher.launch(
+                                            arrayOf(
+                                                Manifest.permission.RECORD_AUDIO,
+                                                Manifest.permission.CAMERA
+                                            )
                                         )
-                                    )
+                                    }
+                                } else {
+                                    val micOk = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (micOk) {
+                                        onStartVoiceCallFromLog(peerFriend)
+                                    } else {
+                                        pendingLogCall = peerFriend to VoipCallType.AUDIO
+                                        voicePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
                                 }
                             }
                         },
@@ -1133,13 +1175,115 @@ private fun ChatsTabContent(
             }
 
             else -> {
-                items(items = filteredRecentFriends, key = { it.uid }) { friend ->
+                if (pinnedFriends.isNotEmpty()) {
+                    item(key = "pinned_chats_section_header") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PushPin,
+                                contentDescription = null,
+                                tint = TellmeSendGreen,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Chat yang Disematkan",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.4.sp
+                                ),
+                                color = TellmeSendGreen,
+                                modifier = Modifier.testTag("pinned_chats_header")
+                            )
+                        }
+                    }
+
+                    items(items = pinnedFriends, key = { "pin_${it.uid}" }) { friend ->
+                        val isSelected = friend.uid in selectedRecentUids
+                        val isHighlighted = longPressActionFriend?.uid == friend.uid
+                        FriendChatListRow(
+                            friend = friend,
+                            unreadCount = unreadCounts[friend.uid] ?: 0,
+                            isPinned = true,
+                            isSelectionMode = isSelectionMode,
+                            isSelected = isSelected,
+                            isHighlighted = isHighlighted,
+                            onClick = {
+                                if (isSelectionMode) {
+                                    selectedRecentUids = if (isSelected) {
+                                        selectedRecentUids - friend.uid
+                                    } else {
+                                        selectedRecentUids + friend.uid
+                                    }
+                                    if (selectedRecentUids.isEmpty()) isSelectionMode = false
+                                } else {
+                                    onFriendClick(friend)
+                                }
+                            },
+                            onLongClick = {
+                                if (isSelectionMode) {
+                                    selectedRecentUids = selectedRecentUids + friend.uid
+                                } else {
+                                    longPressActionFriend = friend
+                                }
+                            },
+                            onAvatarClick = {
+                                if (isSelectionMode) {
+                                    selectedRecentUids = if (isSelected) {
+                                        selectedRecentUids - friend.uid
+                                    } else {
+                                        selectedRecentUids + friend.uid
+                                    }
+                                    if (selectedRecentUids.isEmpty()) isSelectionMode = false
+                                } else {
+                                    onInspectFriendProfile(friend)
+                                }
+                            },
+                            onTogglePin = { onPinOrUnpinChat(friend.uid) },
+                            onDeleteSingle = {
+                                deleteMediaWithChat = false
+                                pendingDeleteUids = setOf(friend.uid)
+                            },
+                            onEnterSelectMode = {
+                                isSelectionMode = true
+                                selectedRecentUids = setOf(friend.uid)
+                            }
+                        )
+                        HorizontalDivider(
+                            color = TellmeThemeColors.divider,
+                            modifier = Modifier.padding(start = 80.dp)
+                        )
+                    }
+                }
+
+                if (pinnedFriends.isNotEmpty() && unpinnedFriends.isNotEmpty()) {
+                    item(key = "unpinned_chats_section_header") {
+                        Text(
+                            text = "Semua Chat",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.4.sp
+                            ),
+                            color = TellmeTealGreen,
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 4.dp)
+                        )
+                    }
+                }
+
+                items(items = unpinnedFriends, key = { it.uid }) { friend ->
                     val isSelected = friend.uid in selectedRecentUids
+                    val isHighlighted = longPressActionFriend?.uid == friend.uid
                     FriendChatListRow(
                         friend = friend,
                         unreadCount = unreadCounts[friend.uid] ?: 0,
+                        isPinned = false,
                         isSelectionMode = isSelectionMode,
                         isSelected = isSelected,
+                        isHighlighted = isHighlighted,
                         onClick = {
                             if (isSelectionMode) {
                                 selectedRecentUids = if (isSelected) {
@@ -1153,8 +1297,11 @@ private fun ChatsTabContent(
                             }
                         },
                         onLongClick = {
-                            isSelectionMode = true
-                            selectedRecentUids = selectedRecentUids + friend.uid
+                            if (isSelectionMode) {
+                                selectedRecentUids = selectedRecentUids + friend.uid
+                            } else {
+                                longPressActionFriend = friend
+                            }
                         },
                         onAvatarClick = {
                             if (isSelectionMode) {
@@ -1168,7 +1315,11 @@ private fun ChatsTabContent(
                                 onInspectFriendProfile(friend)
                             }
                         },
-                        onDeleteSingle = { pendingDeleteUids = setOf(friend.uid) },
+                        onTogglePin = { onPinOrUnpinChat(friend.uid) },
+                        onDeleteSingle = {
+                            deleteMediaWithChat = false
+                            pendingDeleteUids = setOf(friend.uid)
+                        },
                         onEnterSelectMode = {
                             isSelectionMode = true
                             selectedRecentUids = setOf(friend.uid)
@@ -1183,6 +1334,192 @@ private fun ChatsTabContent(
         }
     }
 
+    val popupPeer = callLogPopupPeer
+    if (popupPeer != null) {
+        AlertDialog(
+            onDismissRequest = { callLogPopupPeer = null },
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TellmeUserAvatar(
+                        photoUrl = popupPeer.foto,
+                        displayName = popupPeer.username.ifBlank { popupPeer.nama },
+                        size = 56.dp
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = popupPeer.nama.ifBlank { popupPeer.username },
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = TellmeThemeColors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "@${popupPeer.username.ifBlank { popupPeer.nama }}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TellmeThemeColors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            },
+            text = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            callLogPopupPeer = null
+                            showCallLogs = false
+                            onFriendClick(popupPeer)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = TellmeSendGreen,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("call_log_popup_chat_button")
+                    ) {
+                        Text("Chat", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            callLogPopupPeer = null
+                            onInspectFriendProfile(popupPeer)
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("call_log_popup_profile_button")
+                    ) {
+                        Text(
+                            text = "Profile",
+                            color = TellmeThemeColors.accentDarkOrMint,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { callLogPopupPeer = null }) {
+                    Text("Tutup")
+                }
+            }
+        )
+    }
+
+    // Long-press quick options menu (Pin / Unpin, Hapus Chat, Pilih Banyak)
+    val actionFriend = longPressActionFriend
+    if (actionFriend != null) {
+        val isActionPinned = actionFriend.uid in pinnedChatOrder
+        AlertDialog(
+            onDismissRequest = { longPressActionFriend = null },
+            title = {
+                Text(
+                    text = actionFriend.username.ifBlank { actionFriend.nama },
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                longPressActionFriend = null
+                                onPinOrUnpinChat(actionFriend.uid)
+                            }
+                            .padding(horizontal = 8.dp, vertical = 10.dp)
+                            .testTag("longpress_pin_chat_button"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PushPin,
+                            contentDescription = null,
+                            tint = TellmeSendGreen,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = if (isActionPinned) "Lepas Sematan" else "Pin Chat",
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = TellmeThemeColors.textPrimary
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                longPressActionFriend = null
+                                deleteMediaWithChat = false
+                                pendingDeleteUids = setOf(actionFriend.uid)
+                            }
+                            .padding(horizontal = 8.dp, vertical = 10.dp)
+                            .testTag("longpress_delete_chat_button"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = null,
+                            tint = TellmeErrorRed,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = "Hapus Chat",
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = TellmeErrorRed
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                longPressActionFriend = null
+                                isSelectionMode = true
+                                selectedRecentUids = setOf(actionFriend.uid)
+                            }
+                            .padding(horizontal = 8.dp, vertical = 10.dp)
+                            .testTag("longpress_multiselect_button"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = TellmeTealGreen,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = stringResource(id = R.string.recent_chat_select_multiple),
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                            color = TellmeThemeColors.textPrimary
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { longPressActionFriend = null }) {
+                    Text(stringResource(id = R.string.confirm_cancel))
+                }
+            }
+        )
+    }
+
     val confirmUids = pendingDeleteUids
     if (!confirmUids.isNullOrEmpty()) {
         AlertDialog(
@@ -1190,27 +1527,116 @@ private fun ChatsTabContent(
             title = {
                 Text(
                     text = if (confirmUids.size == 1) {
-                        stringResource(id = R.string.recent_chat_delete_single) + "?"
+                        "Hapus Chat Ini?"
                     } else {
-                        "Hapus ${confirmUids.size} Recent chats?"
+                        "Hapus ${confirmUids.size} Chat?"
                     },
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                 )
             },
             text = {
-                Text(
-                    text = "Daftar ini hanya dihapus dari Recent chats (pertemanan di tab Teman tetap tersimpan, dan chat dapat dibuka kembali kapan saja).",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TellmeThemeColors.textSecondary
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (deleteMediaWithChat) {
+                            TellmeErrorRed.copy(alpha = 0.08f)
+                        } else {
+                            Color.Transparent
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                1.dp,
+                                if (deleteMediaWithChat) TellmeErrorRed.copy(alpha = 0.45f) else TellmeThemeColors.divider,
+                                RoundedCornerShape(12.dp)
+                            )
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { deleteMediaWithChat = true }
+                            .testTag("delete_option_include_media")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            RadioButton(
+                                selected = deleteMediaWithChat,
+                                onClick = { deleteMediaWithChat = true },
+                                colors = RadioButtonDefaults.colors(selectedColor = TellmeErrorRed)
+                            )
+                            Column(modifier = Modifier.padding(start = 4.dp, top = 4.dp)) {
+                                Text(
+                                    text = "Hapus Semua Termasuk Media yang Sudah di Save",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = TellmeThemeColors.textPrimary
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "Semua chat dan media yang sudah tersimpan di perangkat akan ikut terhapus permanen.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TellmeErrorRed
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (!deleteMediaWithChat) {
+                            TellmeSendGreen.copy(alpha = 0.1f)
+                        } else {
+                            Color.Transparent
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                1.dp,
+                                if (!deleteMediaWithChat) TellmeSendGreen.copy(alpha = 0.5f) else TellmeThemeColors.divider,
+                                RoundedCornerShape(12.dp)
+                            )
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { deleteMediaWithChat = false }
+                            .testTag("delete_option_keep_media")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            RadioButton(
+                                selected = !deleteMediaWithChat,
+                                onClick = { deleteMediaWithChat = false },
+                                colors = RadioButtonDefaults.colors(selectedColor = TellmeSendGreen)
+                            )
+                            Column(modifier = Modifier.padding(start = 4.dp, top = 4.dp)) {
+                                Text(
+                                    text = "Hapus Chat Saja, Skip Media yang Sudah Tersimpan",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = TellmeThemeColors.textPrimary
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "Media yang sudah kamu simpan di perangkat tidak akan dihapus.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TellmeThemeColors.textSecondary
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Pertemanan di tab Teman tidak akan terhapus.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TellmeThemeColors.textSecondary
+                    )
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
+                        val removeMedia = deleteMediaWithChat
                         pendingDeleteUids = null
                         isSelectionMode = false
                         selectedRecentUids = emptySet()
-                        onDeleteRecentChats(confirmUids)
+                        onDeleteRecentChats(confirmUids, removeMedia)
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = TellmeErrorRed,
@@ -1233,8 +1659,8 @@ private fun ChatsTabContent(
 @Composable
 private fun CallLogListRow(
     entry: CallLogEntry,
-    onVoiceCallback: () -> Unit,
-    onVideoCallback: () -> Unit,
+    onAvatarClick: () -> Unit,
+    onCallback: () -> Unit,
     onDelete: () -> Unit
 ) {
     val isMissed = entry.direction == CallLogDirection.MISSED
@@ -1253,7 +1679,8 @@ private fun CallLogListRow(
         CallLogDirection.OUTGOING -> "Keluar"
         CallLogDirection.MISSED -> "Tak terjawab (Misscall)"
     }
-    val typeLabel = if (entry.callType == VoipCallType.VIDEO) "Video Call" else "Voice Call"
+    val isVideoEntry = entry.callType == VoipCallType.VIDEO
+    val typeLabel = if (isVideoEntry) "Video Call" else "Voice Call"
     val durationLabel = if (entry.durationSec > 0) {
         val m = entry.durationSec / 60
         val s = entry.durationSec % 60
@@ -1277,11 +1704,18 @@ private fun CallLogListRow(
             .testTag("call_log_row_${entry.id}"),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        TellmeUserAvatar(
-            photoUrl = entry.peerFoto,
-            displayName = entry.peerName,
-            size = 46.dp
-        )
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(onClick = onAvatarClick)
+                .testTag("call_log_avatar_${entry.id}")
+        ) {
+            TellmeUserAvatar(
+                photoUrl = entry.peerFoto,
+                displayName = entry.peerName,
+                size = 46.dp
+            )
+        }
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1333,20 +1767,15 @@ private fun CallLogListRow(
                 )
             }
         }
-        IconButton(onClick = onVoiceCallback) {
+        IconButton(
+            onClick = onCallback,
+            modifier = Modifier.testTag("call_log_callback_${entry.id}")
+        ) {
             Icon(
-                imageVector = Icons.Rounded.Call,
-                contentDescription = "Panggil suara",
-                tint = TellmeSendGreen,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-        IconButton(onClick = onVideoCallback) {
-            Icon(
-                imageVector = Icons.Rounded.Videocam,
-                contentDescription = "Video Call",
-                tint = TellmeTealGreen,
-                modifier = Modifier.size(20.dp)
+                imageVector = if (isVideoEntry) Icons.Rounded.Videocam else Icons.Rounded.Call,
+                contentDescription = if (isVideoEntry) "Panggil balik Video Call" else "Panggil balik suara",
+                tint = if (isVideoEntry) TellmeTealGreen else TellmeSendGreen,
+                modifier = Modifier.size(22.dp)
             )
         }
         IconButton(onClick = onDelete) {
@@ -1365,11 +1794,14 @@ private fun CallLogListRow(
 private fun FriendChatListRow(
     friend: TellmeUser,
     unreadCount: Int = 0,
+    isPinned: Boolean = false,
     isSelectionMode: Boolean = false,
     isSelected: Boolean = false,
+    isHighlighted: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit = {},
     onAvatarClick: () -> Unit,
+    onTogglePin: () -> Unit = {},
     onDeleteSingle: () -> Unit = {},
     onEnterSelectMode: () -> Unit = {}
 ) {
@@ -1380,8 +1812,8 @@ private fun FriendChatListRow(
         modifier = Modifier
             .fillMaxWidth()
             .then(
-                if (isSelected) {
-                    Modifier.background(TellmeSendGreen.copy(alpha = 0.14f))
+                if (isSelected || isHighlighted) {
+                    Modifier.background(TellmeSendGreen.copy(alpha = 0.16f))
                 } else {
                     Modifier
                 }
@@ -1441,6 +1873,15 @@ private fun FriendChatListRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
+                if (isPinned) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.PushPin,
+                        contentDescription = "Disematkan",
+                        tint = TellmeSendGreen,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
                 if (unreadCount > 0) {
                     Spacer(modifier = Modifier.width(8.dp))
                     Surface(
@@ -1502,6 +1943,20 @@ private fun FriendChatListRow(
                     expanded = showMenu,
                     onDismissRequest = { showMenu = false }
                 ) {
+                    DropdownMenuItem(
+                        text = { Text(if (isPinned) "Lepas Sematan" else "Pin Chat") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.PushPin,
+                                contentDescription = null,
+                                tint = TellmeSendGreen
+                            )
+                        },
+                        onClick = {
+                            showMenu = false
+                            onTogglePin()
+                        }
+                    )
                     DropdownMenuItem(
                         text = { Text(stringResource(id = R.string.recent_chat_select_multiple)) },
                         leadingIcon = {
@@ -2018,6 +2473,7 @@ private fun FriendsTabContent(
     isAddingFriend: Boolean,
     addFriendFeedback: String?,
     addFriendIsError: Boolean,
+    addFriendBlockedTarget: TellmeUser? = null,
     onInputChanged: (String) -> Unit,
     onAddFriendClick: () -> Unit,
     onAcceptRequest: (FriendRequest) -> Unit,
@@ -2211,30 +2667,49 @@ private fun FriendsTabContent(
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = if (addFriendIsError) {
-                                        Icons.Rounded.ErrorOutline
-                                    } else {
-                                        Icons.Rounded.CheckCircle
-                                    },
-                                    contentDescription = null,
-                                    tint = if (addFriendIsError) TellmeErrorRed else TellmeSendGreen,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = addFriendFeedback,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (addFriendIsError) {
-                                        TellmeErrorRed
-                                    } else {
-                                        TellmeThemeColors.accentDarkOrMint
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = if (addFriendIsError) {
+                                            Icons.Rounded.ErrorOutline
+                                        } else {
+                                            Icons.Rounded.CheckCircle
+                                        },
+                                        contentDescription = null,
+                                        tint = if (addFriendIsError) TellmeErrorRed else TellmeSendGreen,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = addFriendFeedback,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (addFriendIsError) {
+                                            TellmeErrorRed
+                                        } else {
+                                            TellmeThemeColors.accentDarkOrMint
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                if (addFriendBlockedTarget != null) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Button(
+                                        onClick = { onUnblockUser(addFriendBlockedTarget) },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = TellmeSendGreen,
+                                            contentColor = Color.White
+                                        ),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("add_friend_inline_unblock_button")
+                                    ) {
+                                        Text(
+                                            text = "Unblock",
+                                            fontWeight = FontWeight.Bold
+                                        )
                                     }
-                                )
+                                }
                             }
                         }
                     }
@@ -2628,7 +3103,7 @@ private fun FriendsTabContent(
             onDismissRequest = { friendPendingBlock = null },
             title = { Text("Blokir ${targetToBlock.username}?") },
             text = {
-                Text("Pengguna ini akan dihapus dari daftar teman dan dipindahkan ke daftar blokir.")
+                Text("Pengguna ini akan dipindahkan ke daftar blokir. Status pertemanan tetap tersimpan dan otomatis kembali saat blokir dibuka.")
             },
             confirmButton = {
                 Button(

@@ -123,12 +123,20 @@ class TellmePreferences(private val context: Context) {
     private val keyLastBackupMillis = longPreferencesKey("gdrive_last_backup_millis")
     private val keyExplicitSignedOut = booleanPreferencesKey("explicit_signed_out")
     private val keySparkleMode = booleanPreferencesKey("sparkle_mode_enabled")
+    private val keyVibrateEnabled = booleanPreferencesKey("notif_vibrate_enabled")
+    private val keyLastActiveUid = stringPreferencesKey("last_active_uid")
 
     private fun hiddenMessagesKey(uid: String) =
         stringSetPreferencesKey("hidden_msgs_${uid.ifBlank { "anon" }}")
 
     private fun hiddenRecentChatsKey(uid: String) =
         stringSetPreferencesKey("hidden_recent_chats_${uid.ifBlank { "anon" }}")
+
+    private fun pinnedChatsOrderKey(uid: String) =
+        stringPreferencesKey("pinned_chats_order_${uid.ifBlank { "anon" }}")
+
+    private fun savedMediaUrisKey(uid: String, friendUid: String) =
+        stringSetPreferencesKey("saved_media_${uid.ifBlank { "anon" }}_${friendUid.ifBlank { "none" }}")
 
     val selectedRingtoneFlow: Flow<TellmeRingtone> = context.tellmeDataStore.data.map { prefs ->
         TellmeRingtone.fromId(prefs[keyMessageRingtone], TellmeRingtone.DEFAULT_MESSAGE)
@@ -149,6 +157,20 @@ class TellmePreferences(private val context: Context) {
     val sparkleModeFlow: Flow<Boolean> = context.tellmeDataStore.data.map { prefs ->
         prefs[keySparkleMode] ?: false
     }
+
+    val vibrateEnabledFlow: Flow<Boolean> = context.tellmeDataStore.data.map { prefs ->
+        prefs[keyVibrateEnabled] ?: true
+    }
+
+    fun pinnedChatOrderFlow(uid: String): Flow<List<String>> =
+        context.tellmeDataStore.data.map { prefs ->
+            prefs[pinnedChatsOrderKey(uid)]
+                .orEmpty()
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+        }
 
     val appLockConfigFlow: Flow<AppLockConfig> = context.tellmeDataStore.data.map { prefs ->
         val enabled = prefs[keyLockEnabled] ?: false
@@ -289,5 +311,64 @@ class TellmePreferences(private val context: Context) {
         context.tellmeDataStore.edit { prefs ->
             prefs[keyLastBackupMillis] = millis
         }
+    }
+
+    suspend fun setVibrateEnabled(enabled: Boolean) {
+        context.tellmeDataStore.edit { prefs ->
+            prefs[keyVibrateEnabled] = enabled
+        }
+    }
+
+    suspend fun setLastActiveUid(uid: String) {
+        context.tellmeDataStore.edit { prefs ->
+            if (uid.isBlank()) prefs.remove(keyLastActiveUid)
+            else prefs[keyLastActiveUid] = uid
+        }
+    }
+
+    suspend fun getLastActiveUid(): String {
+        return runCatching {
+            context.tellmeDataStore.data.first()[keyLastActiveUid].orEmpty()
+        }.getOrDefault("")
+    }
+
+    suspend fun getPinnedChatOrderSnapshot(uid: String): List<String> {
+        return runCatching {
+            context.tellmeDataStore.data.first()[pinnedChatsOrderKey(uid)]
+                .orEmpty()
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun savePinnedChatOrder(uid: String, orderedFriendUids: List<String>) {
+        val clean = orderedFriendUids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        context.tellmeDataStore.edit { prefs ->
+            if (clean.isEmpty()) prefs.remove(pinnedChatsOrderKey(uid))
+            else prefs[pinnedChatsOrderKey(uid)] = clean.joinToString(",")
+        }
+    }
+
+    suspend fun recordSavedMediaUri(uid: String, friendUid: String, uriString: String) {
+        if (uid.isBlank() || friendUid.isBlank() || uriString.isBlank()) return
+        context.tellmeDataStore.edit { prefs ->
+            val key = savedMediaUrisKey(uid, friendUid)
+            val existing = prefs[key] ?: emptySet()
+            prefs[key] = existing + uriString
+        }
+    }
+
+    suspend fun getAndClearSavedMediaUris(uid: String, friendUid: String): Set<String> {
+        if (uid.isBlank() || friendUid.isBlank()) return emptySet()
+        val key = savedMediaUrisKey(uid, friendUid)
+        val existing = runCatching {
+            context.tellmeDataStore.data.first()[key] ?: emptySet()
+        }.getOrDefault(emptySet())
+        if (existing.isNotEmpty()) {
+            context.tellmeDataStore.edit { prefs -> prefs.remove(key) }
+        }
+        return existing
     }
 }

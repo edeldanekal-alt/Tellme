@@ -169,6 +169,19 @@ class TellmeOfflineCache(private val context: Context) {
         }
     }
 
+    suspend fun deletePrivateChat(uid: String, friendUid: String, roomId: String) {
+        updateSnapshot(uid) { current ->
+            val chats = current.privateChats.toMutableMap().apply { remove(roomId) }
+            val timestamps = current.privateChatTimestamps.toMutableMap().apply { remove(friendUid) }
+            val unread = current.privateChatUnreadCounts.toMutableMap().apply { remove(friendUid) }
+            current.copy(
+                privateChats = chats,
+                privateChatTimestamps = timestamps,
+                privateChatUnreadCounts = unread
+            )
+        }
+    }
+
     private suspend fun updateSnapshot(
         uid: String,
         transform: (OfflineSnapshot) -> OfflineSnapshot
