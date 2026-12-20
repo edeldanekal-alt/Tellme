@@ -22,7 +22,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -76,9 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -107,7 +104,7 @@ import com.example.ui.components.ForwardMessageDialog
 import com.example.ui.components.FriendProfilePhotoDialog
 import com.example.ui.components.TellmeUserAvatar
 import com.example.ui.screens.AppLockGateScreen
-import com.example.ui.screens.CameraXLocalPreviewAndStream
+import com.example.ui.screens.WebRtcVideoSurface
 import com.example.ui.screens.CreateProfileScreen
 import com.example.ui.screens.GroupChatScreen
 import com.example.ui.screens.HomeScreen
@@ -255,7 +252,10 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-            val remoteVideoBitmap by viewModel.remoteVideoBitmap.collectAsStateWithLifecycle()
+            val eglContext by viewModel.eglContext.collectAsStateWithLifecycle()
+            val localVideoTrack by viewModel.localVideoTrack.collectAsStateWithLifecycle()
+            val remoteVideoTrack by viewModel.remoteVideoTrack.collectAsStateWithLifecycle()
+            val iceConnected by viewModel.iceConnected.collectAsStateWithLifecycle()
             val voipNetworkQuality by viewModel.voipNetworkQuality.collectAsStateWithLifecycle()
             val isDarkMode = uiState.themeMode == AppThemeMode.DARK
 
@@ -583,7 +583,10 @@ class MainActivity : ComponentActivity() {
                                         myUid = me.uid,
                                         isMuted = uiState.isCallMuted,
                                         isSpeakerOn = uiState.isCallSpeakerOn,
-                                        remoteVideoBitmap = remoteVideoBitmap,
+                                        eglContext = eglContext,
+                                        localVideoTrack = localVideoTrack,
+                                        remoteVideoTrack = remoteVideoTrack,
+                                        iceConnected = iceConnected,
                                         isCameraEnabled = uiState.isVideoCallCameraOn,
                                         useFrontCamera = uiState.useFrontCamera,
                                         isInPipMode = isInPipMode,
@@ -620,8 +623,7 @@ class MainActivity : ComponentActivity() {
                                         onToggleMute = viewModel::toggleCallMute,
                                         onToggleSpeaker = viewModel::toggleCallSpeaker,
                                         onToggleCamera = viewModel::toggleCallCamera,
-                                        onFlipCamera = viewModel::flipCallCamera,
-                                        onSendVideoFrame = viewModel::sendLocalVideoFrame
+                                        onFlipCamera = viewModel::flipCallCamera
                                     )
                                 }
                             }
@@ -1022,21 +1024,12 @@ class MainActivity : ComponentActivity() {
                                     .testTag("voip_inapp_pip_overlay")
                             ) {
                                 Box(modifier = Modifier.fillMaxSize()) {
-                                    // Keep local camera streaming while minimized in-app
-                                    if (isVideo && minCall.status == VoipCallStatus.CONNECTED && uiState.isVideoCallCameraOn) {
-                                        Box(modifier = Modifier.size(1.dp)) {
-                                            CameraXLocalPreviewAndStream(
-                                                useFrontCamera = uiState.useFrontCamera,
-                                                onSendVideoFrame = viewModel::sendLocalVideoFrame
-                                            )
-                                        }
-                                    }
-
-                                    if (isVideo && remoteVideoBitmap != null) {
-                                        Image(
-                                            bitmap = remoteVideoBitmap!!.asImageBitmap(),
-                                            contentDescription = peerName,
-                                            contentScale = ContentScale.Crop,
+                                    if (isVideo && remoteVideoTrack != null && eglContext != null) {
+                                        WebRtcVideoSurface(
+                                            track = remoteVideoTrack,
+                                            eglContext = eglContext,
+                                            mirror = false,
+                                            isOverlay = true,
                                             modifier = Modifier.fillMaxSize()
                                         )
                                     } else {

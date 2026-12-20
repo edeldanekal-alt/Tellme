@@ -21,6 +21,7 @@ import com.example.data.VoipCallStatus
 import com.example.data.VoipCallType
 import com.example.data.resolveEnglishGreeting
 import com.example.data.resolveMessageDeliveryState
+import com.example.voip.TellmeWebRtcEngine
 import java.net.ConnectException
 import java.net.UnknownHostException
 import org.junit.Assert.assertArrayEquals
@@ -470,6 +471,51 @@ class TellmeParserTest {
         assertEquals("application/vnd.rar", MediaAttachmentHelper.guessMimeType("bundle.rar", AttachmentType.FILE))
         assertEquals("application/octet-stream", MediaAttachmentHelper.guessMimeType("setup.exe", AttachmentType.FILE))
         assertEquals(30L * 1024L * 1024L, MediaAttachmentHelper.MAX_ATTACHMENT_BYTES)
+    }
+
+    @Test
+    fun `prioritizeSdpCodecs promotes Opus with FEC and DTX for audio`() {
+        val rawSdp = listOf(
+            "v=0",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 0 8 111",
+            "a=rtpmap:0 PCMU/8000",
+            "a=rtpmap:8 PCMA/8000",
+            "a=rtpmap:111 opus/48000/2",
+            "a=fmtp:111 minptime=10"
+        ).joinToString("\r\n")
+
+        val tuned = TellmeWebRtcEngine.prioritizeSdpCodecs(
+            sdp = rawSdp,
+            mediaType = "audio",
+            preferredCodecs = TellmeWebRtcEngine.AUDIO_CODEC_PRIORITY
+        )
+        val lines = tuned.split("\r\n")
+        assertEquals("m=audio 9 UDP/TLS/RTP/SAVPF 111 0 8", lines[1])
+        val fmtpLine = lines.first { it.startsWith("a=fmtp:111 ") }
+        assertTrue(fmtpLine.contains("useinbandfec=1"))
+        assertTrue(fmtpLine.contains("usedtx=1"))
+        assertTrue(fmtpLine.contains("maxaveragebitrate=32000"))
+    }
+
+    @Test
+    fun `prioritizeSdpCodecs promotes VP9 then H264 then AV1 then VP8 for video`() {
+        val rawSdp = listOf(
+            "v=0",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99 100",
+            "a=rtpmap:96 VP8/90000",
+            "a=rtpmap:97 AV1/90000",
+            "a=rtpmap:98 H264/90000",
+            "a=rtpmap:99 VP9/90000",
+            "a=rtpmap:100 rtx/90000"
+        ).joinToString("\r\n")
+
+        val tuned = TellmeWebRtcEngine.prioritizeSdpCodecs(
+            sdp = rawSdp,
+            mediaType = "video",
+            preferredCodecs = TellmeWebRtcEngine.VIDEO_CODEC_PRIORITY
+        )
+        val mLine = tuned.split("\r\n").first { it.startsWith("m=video ") }
+        assertEquals("m=video 9 UDP/TLS/RTP/SAVPF 99 98 97 96 100", mLine)
     }
 }
 

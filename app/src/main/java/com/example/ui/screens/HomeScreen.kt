@@ -337,7 +337,7 @@ fun HomeScreen(
                                 Text(
                                     text = stringResource(id = R.string.tab_chats),
                                     style = MaterialTheme.typography.titleMedium.copy(
-                                        fontSize = 12.5.sp,
+                                        fontSize = 12.sp,
                                         fontWeight = if (uiState.selectedTab == MainTab.CHATS) {
                                             FontWeight.Bold
                                         } else {
@@ -367,7 +367,7 @@ fun HomeScreen(
                                 Text(
                                     text = groupsLabel,
                                     style = MaterialTheme.typography.titleMedium.copy(
-                                        fontSize = 12.5.sp,
+                                        fontSize = 12.sp,
                                         fontWeight = if (uiState.selectedTab == MainTab.GROUPS) {
                                             FontWeight.Bold
                                         } else {
@@ -397,7 +397,7 @@ fun HomeScreen(
                                 Text(
                                     text = friendsLabel,
                                     style = MaterialTheme.typography.titleMedium.copy(
-                                        fontSize = 12.5.sp,
+                                        fontSize = 12.sp,
                                         fontWeight = if (uiState.selectedTab == MainTab.FRIENDS) {
                                             FontWeight.Bold
                                         } else {
@@ -415,16 +415,16 @@ fun HomeScreen(
                         )
                     }
 
-                    // Setting option directly next to Teman on frontpage top bar
+                    // Compact Setting icon+label directly next to Friends on frontpage top bar
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .heightIn(min = 48.dp)
-                            .padding(end = 6.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .padding(end = 4.dp)
+                            .clip(RoundedCornerShape(12.dp))
                             .background(Color.White.copy(alpha = 0.14f))
                             .clickable(onClick = onOpenSettings)
-                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                            .padding(horizontal = 6.dp, vertical = 6.dp)
                             .testTag("top_settings_button")
                     ) {
                         Icon(
@@ -433,12 +433,12 @@ fun HomeScreen(
                             tint = Color.White,
                             modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
                         Text(
                             text = stringResource(id = R.string.settings_title),
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp
+                                fontSize = 11.sp
                             ),
                             color = Color.White,
                             maxLines = 1,
@@ -687,7 +687,7 @@ private fun ChatsTabContent(
                         .testTag("chats_subtab_conversations")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -695,13 +695,19 @@ private fun ChatsTabContent(
                             imageVector = Icons.AutoMirrored.Rounded.Chat,
                             contentDescription = null,
                             tint = if (!showCallLogs) Color.White else TellmeThemeColors.accentDarkOrMint,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
                         Text(
                             text = stringResource(id = R.string.call_logs_tab_chats),
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            color = if (!showCallLogs) Color.White else TellmeThemeColors.textPrimary
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp
+                            ),
+                            color = if (!showCallLogs) Color.White else TellmeThemeColors.textPrimary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -721,7 +727,7 @@ private fun ChatsTabContent(
                         .testTag("chats_subtab_call_logs")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -729,18 +735,22 @@ private fun ChatsTabContent(
                             imageVector = Icons.Rounded.History,
                             contentDescription = null,
                             tint = if (showCallLogs) Color.White else TellmeThemeColors.accentDarkOrMint,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
                         Text(
                             text = if (missedCount > 0) {
                                 "${stringResource(id = R.string.call_logs_tab_history)} ($missedCount)"
                             } else {
                                 stringResource(id = R.string.call_logs_tab_history)
                             },
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp
+                            ),
                             color = if (showCallLogs) Color.White else TellmeThemeColors.textPrimary,
                             maxLines = 1,
+                            softWrap = false,
                             overflow = TextOverflow.Ellipsis
                         )
                     }

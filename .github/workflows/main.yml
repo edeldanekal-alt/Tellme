@@ -49,6 +49,10 @@ jobs:
           fi
 
       - name: Build Debug APK
+        env:
+          TURN_URLS: ${{ secrets.TURN_URLS }}
+          TURN_USERNAME: ${{ secrets.TURN_USERNAME }}
+          TURN_CREDENTIAL: ${{ secrets.TURN_CREDENTIAL }}
         run: |
           set -o pipefail
           if ! ./gradlew :app:assembleDebug \

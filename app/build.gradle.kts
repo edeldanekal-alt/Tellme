@@ -20,6 +20,32 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val dotEnv = mutableMapOf<String, String>()
+    val envFile = rootProject.file(".env")
+    if (envFile.exists()) {
+      envFile.readLines().forEach { line ->
+        val trimmed = line.trim()
+        if (trimmed.isNotEmpty() && !trimmed.startsWith("#") && trimmed.contains("=")) {
+          val idx = trimmed.indexOf('=')
+          val k = trimmed.substring(0, idx).trim()
+          val v = trimmed.substring(idx + 1).trim().removeSurrounding("\"").removeSurrounding("'")
+          dotEnv[k] = v
+        }
+      }
+    }
+    fun resolveQuotedConfig(key: String): String {
+      val raw = (dotEnv[key] ?: System.getenv(key).orEmpty())
+        .trim()
+        .removeSurrounding("\"")
+        .removeSurrounding("'")
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+      return "\"$raw\""
+    }
+    buildConfigField("String", "TURN_URLS", resolveQuotedConfig("TURN_URLS"))
+    buildConfigField("String", "TURN_USERNAME", resolveQuotedConfig("TURN_USERNAME"))
+    buildConfigField("String", "TURN_CREDENTIAL", resolveQuotedConfig("TURN_CREDENTIAL"))
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -76,6 +102,9 @@ secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.add("TURN_URLS")
+  ignoreList.add("TURN_USERNAME")
+  ignoreList.add("TURN_CREDENTIAL")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
@@ -87,10 +116,10 @@ dependencies {
   implementation(platform(libs.firebase.bom))
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
-  implementation(libs.androidx.camera.camera2)
-  implementation(libs.androidx.camera.core)
-  implementation(libs.androidx.camera.lifecycle)
-  implementation(libs.androidx.camera.view)
+  // implementation(libs.androidx.camera.camera2)
+  // implementation(libs.androidx.camera.core)
+  // implementation(libs.androidx.camera.lifecycle)
+  // implementation(libs.androidx.camera.view)
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
@@ -127,6 +156,7 @@ dependencies {
   implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation(libs.stream.webrtc.android)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

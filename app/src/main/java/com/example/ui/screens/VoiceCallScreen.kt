@@ -1,20 +1,5 @@
 package com.example.ui.screens
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageFormat
-import android.graphics.Matrix
-import android.graphics.Rect
-import android.graphics.YuvImage
-import android.util.Size
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateOffsetAsState
@@ -22,7 +7,6 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -66,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,9 +62,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -90,8 +73,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aistudio.tellme.kqmtxz.R
 import com.example.data.VoipCallSession
 import com.example.data.VoipCallStatus
@@ -104,8 +85,10 @@ import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeTealGreen
 import com.example.voip.VoipNetworkQuality
 import kotlinx.coroutines.delay
-import java.io.ByteArrayOutputStream
-import java.util.concurrent.Executors
+import org.webrtc.EglBase
+import org.webrtc.RendererCommon
+import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoTrack
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -122,7 +105,10 @@ fun VoiceCallScreen(
     myUid: String,
     isMuted: Boolean,
     isSpeakerOn: Boolean,
-    remoteVideoBitmap: Bitmap? = null,
+    eglContext: EglBase.Context? = null,
+    localVideoTrack: VideoTrack? = null,
+    remoteVideoTrack: VideoTrack? = null,
+    iceConnected: Boolean = false,
     isCameraEnabled: Boolean = true,
     useFrontCamera: Boolean = true,
     isInPipMode: Boolean = false,
@@ -135,7 +121,6 @@ fun VoiceCallScreen(
     onToggleSpeaker: () -> Unit,
     onToggleCamera: () -> Unit = {},
     onFlipCamera: () -> Unit = {},
-    onSendVideoFrame: (ByteArray) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isVideoCall = session.callType == VoipCallType.VIDEO
@@ -180,9 +165,12 @@ fun VoiceCallScreen(
         else -> stringResource(id = R.string.voip_outgoing_status)
     }
 
-    val hasRemoteVideo = isVideoCall && session.status == VoipCallStatus.CONNECTED && remoteVideoBitmap != null
+    val hasRemoteVideo = isVideoCall && session.status == VoipCallStatus.CONNECTED &&
+        remoteVideoTrack != null && eglContext != null
+    val hasLocalVideo = isVideoCall && session.status == VoipCallStatus.CONNECTED &&
+        isCameraEnabled && localVideoTrack != null && eglContext != null
     val hasFullscreenVideo = isVideoCall && session.status == VoipCallStatus.CONNECTED &&
-        (isLocalFullscreen || remoteVideoBitmap != null)
+        (isLocalFullscreen || hasRemoteVideo)
 
     Box(
         modifier = modifier
@@ -198,13 +186,16 @@ fun VoiceCallScreen(
             )
             .testTag("voip_call_screen")
     ) {
-        // Fullscreen Video Canvas: either remote peer or swapped local CameraX preview
+        // Fullscreen Video Canvas: either remote peer or swapped local WebRTC video track
         if (!isInPipMode && isVideoCall && session.status == VoipCallStatus.CONNECTED) {
             if (isLocalFullscreen) {
-                if (isCameraEnabled) {
-                    CameraXLocalPreviewAndStream(
-                        useFrontCamera = useFrontCamera,
-                        onSendVideoFrame = onSendVideoFrame
+                if (hasLocalVideo) {
+                    WebRtcVideoSurface(
+                        track = localVideoTrack,
+                        eglContext = eglContext,
+                        mirror = useFrontCamera,
+                        isOverlay = false,
+                        modifier = Modifier.fillMaxSize()
                     )
                 } else {
                     Box(
@@ -229,11 +220,12 @@ fun VoiceCallScreen(
                         }
                     }
                 }
-            } else if (remoteVideoBitmap != null) {
-                Image(
-                    bitmap = remoteVideoBitmap.asImageBitmap(),
-                    contentDescription = "Video $peerName",
-                    contentScale = ContentScale.Crop,
+            } else if (hasRemoteVideo) {
+                WebRtcVideoSurface(
+                    track = remoteVideoTrack,
+                    eglContext = eglContext,
+                    mirror = false,
+                    isOverlay = false,
                     modifier = Modifier
                         .fillMaxSize()
                         .testTag("voip_remote_video")
@@ -254,11 +246,12 @@ fun VoiceCallScreen(
                         )
                 )
             }
-        } else if (isInPipMode && hasRemoteVideo && remoteVideoBitmap != null) {
-            Image(
-                bitmap = remoteVideoBitmap.asImageBitmap(),
-                contentDescription = "Video $peerName",
-                contentScale = ContentScale.Crop,
+        } else if (isInPipMode && hasRemoteVideo) {
+            WebRtcVideoSurface(
+                track = remoteVideoTrack,
+                eglContext = eglContext,
+                mirror = false,
+                isOverlay = false,
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("voip_remote_video")
@@ -267,14 +260,6 @@ fun VoiceCallScreen(
 
         // Pure full-bleed video mode when inside Android System PiP
         if (isInPipMode) {
-            if (isVideoCall && session.status == VoipCallStatus.CONNECTED && isCameraEnabled) {
-                Box(modifier = Modifier.size(1.dp)) {
-                    CameraXLocalPreviewAndStream(
-                        useFrontCamera = useFrontCamera,
-                        onSendVideoFrame = onSendVideoFrame
-                    )
-                }
-            }
             if (!hasRemoteVideo) {
                 Column(
                     modifier = Modifier.align(Alignment.Center),
@@ -414,7 +399,7 @@ fun VoiceCallScreen(
         }
 
         // Center Peer Avatar (for Audio Calls, Ringing Video Calls, or while waiting remote video when not swapped)
-        if (!isVideoCall || session.status != VoipCallStatus.CONNECTED || (!isLocalFullscreen && remoteVideoBitmap == null)) {
+        if (!isVideoCall || session.status != VoipCallStatus.CONNECTED || (!isLocalFullscreen && !hasRemoteVideo)) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -457,10 +442,10 @@ fun VoiceCallScreen(
                 if (isVideoCall && session.status == VoipCallStatus.CONNECTED) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = if (networkQuality == VoipNetworkQuality.AUDIO_ONLY) {
-                            "Jaringan melambat, mempertahankan audio…"
-                        } else {
-                            "Menghubungkan video kamera jernih…"
+                        text = when {
+                            networkQuality == VoipNetworkQuality.AUDIO_ONLY -> "Jaringan melambat, mempertahankan audio…"
+                            !iceConnected -> "Membangun koneksi P2P…"
+                            else -> "Menghubungkan video kamera jernih…"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White.copy(alpha = 0.78f)
@@ -550,10 +535,13 @@ fun VoiceCallScreen(
                 ) {
                     Box(modifier = Modifier.fillMaxSize()) {
                         if (!isLocalFullscreen) {
-                            if (isCameraEnabled) {
-                                CameraXLocalPreviewAndStream(
-                                    useFrontCamera = useFrontCamera,
-                                    onSendVideoFrame = onSendVideoFrame
+                            if (hasLocalVideo) {
+                                WebRtcVideoSurface(
+                                    track = localVideoTrack,
+                                    eglContext = eglContext,
+                                    mirror = useFrontCamera,
+                                    isOverlay = true,
+                                    modifier = Modifier.fillMaxSize()
                                 )
                             } else {
                                 Box(
@@ -577,11 +565,12 @@ fun VoiceCallScreen(
                                 }
                             }
                         } else {
-                            if (remoteVideoBitmap != null) {
-                                Image(
-                                    bitmap = remoteVideoBitmap.asImageBitmap(),
-                                    contentDescription = "Video $peerName",
-                                    contentScale = ContentScale.Crop,
+                            if (hasRemoteVideo) {
+                                WebRtcVideoSurface(
+                                    track = remoteVideoTrack,
+                                    eglContext = eglContext,
+                                    mirror = false,
+                                    isOverlay = true,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {
@@ -724,124 +713,48 @@ fun VoiceCallScreen(
 }
 
 @Composable
-fun CameraXLocalPreviewAndStream(
-    useFrontCamera: Boolean,
-    onSendVideoFrame: (ByteArray) -> Unit
+fun WebRtcVideoSurface(
+    track: VideoTrack?,
+    eglContext: EglBase.Context?,
+    mirror: Boolean,
+    modifier: Modifier = Modifier,
+    isOverlay: Boolean = false
 ) {
+    if (track == null || eglContext == null) return
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val previewView = remember(context) {
-        PreviewView(context).apply {
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            scaleType = PreviewView.ScaleType.FILL_CENTER
-        }
-    }
-    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            runCatching { analysisExecutor.shutdown() }
-        }
-    }
-
-    DisposableEffect(lifecycleOwner, useFrontCamera) {
-        var providerRef: ProcessCameraProvider? = null
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-        val listener = Runnable {
-            runCatching {
-                val cameraProvider = cameraProviderFuture.get()
-                providerRef = cameraProvider
-                val preview = Preview.Builder().build().apply {
-                    surfaceProvider = previewView.surfaceProvider
-                }
-                val resolutionSelector = ResolutionSelector.Builder()
-                    .setResolutionStrategy(
-                        ResolutionStrategy(
-                            Size(640, 480),
-                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                        )
-                    )
-                    .build()
-                val analysis = ImageAnalysis.Builder()
-                    .setResolutionSelector(resolutionSelector)
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .build()
-
-                var lastSentAt = 0L
-                analysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                    try {
-                        val now = System.currentTimeMillis()
-                        if (now - lastSentAt >= 60L) {
-                            lastSentAt = now
-                            imageProxyToUprightJpeg(imageProxy, mirror = useFrontCamera)?.let { bytes ->
-                                onSendVideoFrame(bytes)
-                            }
-                        }
-                    } finally {
-                        imageProxy.close()
-                    }
-                }
-
-                val selector = if (useFrontCamera) {
-                    CameraSelector.DEFAULT_FRONT_CAMERA
-                } else {
-                    CameraSelector.DEFAULT_BACK_CAMERA
-                }
-
-                cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+    key(eglContext, isOverlay) {
+        val renderer = remember(context, eglContext, isOverlay) {
+            SurfaceViewRenderer(context).apply {
+                init(eglContext, null)
+                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                setEnableHardwareScaler(true)
+                setZOrderMediaOverlay(isOverlay)
+                setMirror(mirror)
             }
         }
-        cameraProviderFuture.addListener(listener, ContextCompat.getMainExecutor(context))
 
-        onDispose {
-            runCatching { providerRef?.unbindAll() }
+        DisposableEffect(renderer, track) {
+            runCatching { track.addSink(renderer) }
+            onDispose {
+                runCatching { track.removeSink(renderer) }
+            }
         }
+
+        DisposableEffect(renderer) {
+            onDispose {
+                runCatching { renderer.release() }
+            }
+        }
+
+        AndroidView(
+            factory = { renderer },
+            update = { view ->
+                view.setMirror(mirror)
+            },
+            modifier = modifier
+        )
     }
-
-    AndroidView(
-        factory = { previewView },
-        modifier = Modifier.fillMaxSize()
-    )
-}
-
-private fun imageProxyToUprightJpeg(imageProxy: ImageProxy, mirror: Boolean): ByteArray? {
-    return runCatching {
-        val yBuffer = imageProxy.planes[0].buffer
-        val uBuffer = imageProxy.planes[1].buffer
-        val vBuffer = imageProxy.planes[2].buffer
-
-        val ySize = yBuffer.remaining()
-        val uSize = uBuffer.remaining()
-        val vSize = vBuffer.remaining()
-
-        val nv21 = ByteArray(ySize + uSize + vSize)
-        yBuffer.get(nv21, 0, ySize)
-        vBuffer.get(nv21, ySize, vSize)
-        uBuffer.get(nv21, ySize + vSize, uSize)
-
-        val yuvImage = YuvImage(nv21, ImageFormat.NV21, imageProxy.width, imageProxy.height, null)
-        val rawOut = ByteArrayOutputStream()
-        yuvImage.compressToJpeg(Rect(0, 0, imageProxy.width, imageProxy.height), 74, rawOut)
-        val rawJpeg = rawOut.toByteArray()
-
-        val rotation = imageProxy.imageInfo.rotationDegrees
-        if (rotation == 0 && !mirror) {
-            return rawJpeg
-        }
-
-        val src = BitmapFactory.decodeByteArray(rawJpeg, 0, rawJpeg.size) ?: return rawJpeg
-        val matrix = Matrix().apply {
-            if (rotation != 0) postRotate(rotation.toFloat())
-            if (mirror) postScale(-1f, 1f)
-        }
-        val rotated = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
-        val finalOut = ByteArrayOutputStream()
-        rotated.compress(Bitmap.CompressFormat.JPEG, 72, finalOut)
-        if (rotated != src) src.recycle()
-        rotated.recycle()
-        finalOut.toByteArray()
-    }.getOrNull()
 }
 
 @Composable

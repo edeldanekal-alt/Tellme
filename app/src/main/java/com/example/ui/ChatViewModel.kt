@@ -41,11 +41,14 @@ import com.example.data.resolveMessageDeliveryState
 import com.example.notifications.CallNotificationDismissReceiver
 import com.example.notifications.TellmeNotificationHelper
 import com.example.notifications.TellmeSoundPlayer
-import com.example.voip.TellmeVoipEngine
+import com.example.voip.TellmeWebRtcEngine
 import com.example.voip.VoipNetworkQuality
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
+import org.webrtc.EglBase
+import org.webrtc.VideoTrack
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -196,9 +199,12 @@ class ChatViewModel @JvmOverloads constructor(
     private val _uiState = MutableStateFlow(TellmeUiState())
     val uiState: StateFlow<TellmeUiState> = _uiState.asStateFlow()
 
-    private val voipEngine = TellmeVoipEngine(application.applicationContext, repository)
-    val remoteVideoBitmap: StateFlow<Bitmap?> = voipEngine.remoteVideoBitmap
+    private val voipEngine = TellmeWebRtcEngine(application.applicationContext, repository)
+    val eglContext: StateFlow<EglBase.Context?> = voipEngine.eglContext
+    val localVideoTrack: StateFlow<VideoTrack?> = voipEngine.localVideoTrack
+    val remoteVideoTrack: StateFlow<VideoTrack?> = voipEngine.remoteVideoTrack
     val voipNetworkQuality: StateFlow<VoipNetworkQuality> = voipEngine.networkQuality
+    val iceConnected: StateFlow<Boolean> = voipEngine.iceConnected
     private var voipStartedCallId: String? = null
     private var callConnectedAtMillis: Long = 0L
     private val loggedCallIds = mutableSetOf<String>()
@@ -769,9 +775,9 @@ class ChatViewModel @JvmOverloads constructor(
                         viewModelScope.launch {
                             repository.refreshAndSaveUserFcmToken(onlineProfile.uid)
                         }
-                        refreshCallLogs(onlineProfile.uid)
-                        refreshFriendsAndRequests(onlineProfile.uid)
                         startRealtimeObservers(onlineProfile)
+                        viewModelScope.launch { refreshCallLogs(onlineProfile.uid) }
+                        viewModelScope.launch { refreshFriendsAndRequests(onlineProfile.uid) }
                     }
                 },
                 onFailure = { error ->
@@ -1603,180 +1609,215 @@ class ChatViewModel @JvmOverloads constructor(
         if (_uiState.value.friends.isEmpty()) {
             _uiState.update { it.copy(isLoadingFriends = true) }
         }
-        val (tuple5, outgoingRes) = coroutineScope {
-            val fDeferred = async { repository.fetchFriends(myUid, useProfileCache = true) }
-            val rDeferred = async { repository.fetchIncomingFriendRequests(myUid) }
-            val bDeferred = async { repository.fetchBlockedUsers(myUid) }
-            val gDeferred = async { repository.fetchUserGroups(myUid) }
-            val iDeferred = async { repository.fetchIncomingGroupInvites(myUid) }
-            val outDeferred = async { repository.fetchOutgoingFriendRequests(myUid) }
-            Tuple5(
-                fDeferred.await(),
-                rDeferred.await(),
-                bDeferred.await(),
-                gDeferred.await(),
-                iDeferred.await()
-            ) to outDeferred.await()
-        }
-        val (friendsRes, reqRes, blockedRes, groupsRes, invitesRes) = tuple5
+        try {
+            // 1. Fetch friends FIRST with strict timeout so Recent Chats & Friends appear immediately!
+            val friendsRes = withTimeoutOrNull(9_000L) {
+                repository.fetchFriends(myUid, useProfileCache = true)
+            } ?: Result.failure(java.net.SocketTimeoutException("Timeout memuat daftar teman"))
 
-        friendsRes.fold(
-            onSuccess = { list ->
-                val activeFriendUid = _uiState.value.activePrivateFriend?.uid
-                val updatedActiveFriend = activeFriendUid?.let { uid ->
-                    list.firstOrNull { it.uid == uid }
-                }
-                val newReqs = reqRes.getOrElse { _uiState.value.incomingFriendRequests }
-                val outgoingReqs = outgoingRes.getOrElse { _uiState.value.outgoingFriendRequests }
-                val blocked = blockedRes.getOrElse { _uiState.value.blockedUsers }
-                val groupsList = groupsRes.getOrElse { _uiState.value.groups }
-                val groupInvites = invitesRes.getOrElse { _uiState.value.incomingGroupInvites }
-                val appCtx = getApplication<Application>().applicationContext
-                val msgTone = _uiState.value.selectedRingtone
-                val vibrateOn = _uiState.value.vibrateEnabled
+            friendsRes.fold(
+                onSuccess = { list ->
+                    val activeFriendUid = _uiState.value.activePrivateFriend?.uid
+                    val updatedActiveFriend = activeFriendUid?.let { uid ->
+                        list.firstOrNull { it.uid == uid }
+                    }
+                    val appCtx = getApplication<Application>().applicationContext
+                    val msgTone = _uiState.value.selectedRingtone
+                    val vibrateOn = _uiState.value.vibrateEnabled
 
-                if (!friendReqInitialized) {
-                    friendReqInitialized = true
-                    seenFriendRequestUids.addAll(newReqs.map { it.fromUid })
-                } else {
-                    val unseenReq = newReqs.firstOrNull { it.fromUid !in seenFriendRequestUids }
-                    seenFriendRequestUids.addAll(newReqs.map { it.fromUid })
-                    if (unseenReq != null) {
-                        TellmeNotificationHelper.showIncomingFriendRequestNotification(
-                            context = appCtx,
-                            fromUsername = unseenReq.fromUsername,
-                            notificationId = 3000 + unseenReq.fromUid.hashCode(),
-                            ringtone = msgTone,
-                            silentInNotification = isAppInForeground,
-                            vibrateEnabled = vibrateOn
-                        )
-                        if (isAppInForeground) {
-                            TellmeSoundPlayer.playIncomingMessageTone(appCtx, msgTone)
+                    if (!friendsListInitialized) {
+                        friendsListInitialized = true
+                        seenFriendUids.addAll(list.map { it.uid })
+                    } else {
+                        val confirmedFriend = list.firstOrNull {
+                            it.uid !in seenFriendUids && it.uid !in selfAcceptedFriendUids
                         }
-                        showTopBanner(
-                            InAppBannerAlert(
-                                id = "req_${unseenReq.fromUid}_${unseenReq.createdAt}",
-                                kind = BannerKind.FRIEND_REQUEST,
-                                title = "Permintaan Pertemanan Baru",
-                                body = "${unseenReq.fromUsername} ingin menambahkan Anda sebagai teman."
+                        seenFriendUids.addAll(list.map { it.uid })
+                        selfAcceptedFriendUids.retainAll(list.map { it.uid }.toSet())
+                        if (confirmedFriend != null) {
+                            val name = confirmedFriend.username.ifBlank { confirmedFriend.nama }
+                            TellmeNotificationHelper.showFriendRequestConfirmedNotification(
+                                context = appCtx,
+                                friendUsername = name,
+                                notificationId = 4000 + confirmedFriend.uid.hashCode(),
+                                ringtone = msgTone,
+                                silentInNotification = isAppInForeground,
+                                vibrateEnabled = vibrateOn
                             )
-                        )
-                    }
-                }
-
-                if (!friendsListInitialized) {
-                    friendsListInitialized = true
-                    seenFriendUids.addAll(list.map { it.uid })
-                } else {
-                    val confirmedFriend = list.firstOrNull {
-                        it.uid !in seenFriendUids && it.uid !in selfAcceptedFriendUids
-                    }
-                    seenFriendUids.addAll(list.map { it.uid })
-                    selfAcceptedFriendUids.retainAll(list.map { it.uid }.toSet())
-                    if (confirmedFriend != null) {
-                        val name = confirmedFriend.username.ifBlank { confirmedFriend.nama }
-                        TellmeNotificationHelper.showFriendRequestConfirmedNotification(
-                            context = appCtx,
-                            friendUsername = name,
-                            notificationId = 4000 + confirmedFriend.uid.hashCode(),
-                            ringtone = msgTone,
-                            silentInNotification = isAppInForeground,
-                            vibrateEnabled = vibrateOn
-                        )
-                        if (isAppInForeground) {
-                            TellmeSoundPlayer.playIncomingMessageTone(appCtx, msgTone)
+                            if (isAppInForeground) {
+                                TellmeSoundPlayer.playIncomingMessageTone(appCtx, msgTone)
+                            }
+                            showTopBanner(
+                                InAppBannerAlert(
+                                    id = "confirmed_${confirmedFriend.uid}_${System.currentTimeMillis()}",
+                                    kind = BannerKind.FRIEND_CONFIRMED,
+                                    title = "Permintaan Pertemanan Disetujui",
+                                    body = "$name telah menyetujui permintaan pertemanan Anda.",
+                                    targetFriend = confirmedFriend
+                                )
+                            )
                         }
-                        showTopBanner(
-                            InAppBannerAlert(
-                                id = "confirmed_${confirmedFriend.uid}_${System.currentTimeMillis()}",
-                                kind = BannerKind.FRIEND_CONFIRMED,
-                                title = "Permintaan Pertemanan Disetujui",
-                                body = "$name telah menyetujui permintaan pertemanan Anda.",
-                                targetFriend = confirmedFriend
-                            )
-                        )
                     }
-                }
 
-                handleGroupInvitesNotification(groupInvites)
-
-                val latestCallLogs = if (pollTick % 4 == 0 || _uiState.value.callLogs.isEmpty()) {
-                    repository.fetchCallLogs(myUid).getOrElse { _uiState.value.callLogs }
-                } else {
-                    _uiState.value.callLogs
-                }
-
-                offlineCache.saveFriends(myUid, list)
-                offlineCache.saveGroups(myUid, groupsList)
-                offlineCache.saveCallLogs(myUid, latestCallLogs)
-
-                _uiState.value.currentUser?.let { activeUser ->
-                    syncPrivateRoomObservers(activeUser, list)
-                    syncGroupChatObservers(activeUser, groupsList)
-                    if (!initialPrivateCheckDone) {
-                        initialPrivateCheckDone = true
-                        checkFriendsPrivateNotifications(
-                            user = activeUser,
+                    // Publish friends IMMEDIATELY and clear loading spinner — never block frontpage on secondary calls!
+                    _uiState.update { state ->
+                        state.copy(
                             friends = list,
-                            openFriendUid = _uiState.value.activePrivateFriend?.uid
+                            activePrivateFriend = updatedActiveFriend ?: state.activePrivateFriend,
+                            isLoadingFriends = false,
+                            isOnline = true,
+                            isOfflineMode = false
                         )
                     }
-                }
+                    viewModelScope.launch { offlineCache.saveFriends(myUid, list) }
 
-                val activeGroupUpdated = _uiState.value.activeGroup?.let { cur ->
-                    groupsList.firstOrNull { it.groupId == cur.groupId }
-                }
+                    _uiState.value.currentUser?.let { activeUser ->
+                        syncPrivateRoomObservers(activeUser, list)
+                    }
 
-                _uiState.update { state ->
-                    state.copy(
-                        friends = list,
-                        incomingFriendRequests = newReqs,
-                        outgoingFriendRequests = outgoingReqs,
-                        blockedUsers = blocked,
-                        groups = groupsList,
-                        incomingGroupInvites = groupInvites,
-                        callLogs = latestCallLogs,
-                        activePrivateFriend = updatedActiveFriend ?: state.activePrivateFriend,
-                        activeGroup = activeGroupUpdated ?: state.activeGroup,
-                        isLoadingFriends = false,
-                        isOnline = true,
-                        isOfflineMode = false
-                    )
-                }
+                    if (!pendingNotificationChatId.isNullOrBlank() || !pendingNotificationSenderUid.isNullOrBlank()) {
+                        handleNotificationChatIntent(pendingNotificationChatId, pendingNotificationSenderUid)
+                    } else if (!pendingNotificationTab.isNullOrBlank() || pendingOpenRequests) {
+                        handleNotificationTabIntent(pendingNotificationTab, pendingOpenRequests)
+                    }
 
-                if (!pendingNotificationChatId.isNullOrBlank() || !pendingNotificationSenderUid.isNullOrBlank()) {
-                    handleNotificationChatIntent(pendingNotificationChatId, pendingNotificationSenderUid)
-                } else if (!pendingNotificationTab.isNullOrBlank() || pendingOpenRequests) {
-                    handleNotificationTabIntent(pendingNotificationTab, pendingOpenRequests)
-                }
+                    // 2. Run secondary fetches (requests, blocked, groups, invites, call logs, unread check) asynchronously
+                    viewModelScope.launch {
+                        val (tuple4, outRes) = coroutineScope {
+                            val rDeferred = async { withTimeoutOrNull(6_000L) { repository.fetchIncomingFriendRequests(myUid) } }
+                            val bDeferred = async { withTimeoutOrNull(6_000L) { repository.fetchBlockedUsers(myUid) } }
+                            val gDeferred = async { withTimeoutOrNull(6_000L) { repository.fetchUserGroups(myUid) } }
+                            val iDeferred = async { withTimeoutOrNull(6_000L) { repository.fetchIncomingGroupInvites(myUid) } }
+                            val outDeferred = async { withTimeoutOrNull(6_000L) { repository.fetchOutgoingFriendRequests(myUid) } }
+                            listOf(
+                                rDeferred.await(),
+                                bDeferred.await(),
+                                gDeferred.await(),
+                                iDeferred.await()
+                            ) to outDeferred.await()
+                        }
+                        @Suppress("UNCHECKED_CAST")
+                        val newReqs = (tuple4[0] as? Result<List<FriendRequest>>)?.getOrElse { _uiState.value.incomingFriendRequests }
+                            ?: _uiState.value.incomingFriendRequests
+                        @Suppress("UNCHECKED_CAST")
+                        val blocked = (tuple4[1] as? Result<List<TellmeUser>>)?.getOrElse { _uiState.value.blockedUsers }
+                            ?: _uiState.value.blockedUsers
+                        @Suppress("UNCHECKED_CAST")
+                        val groupsList = (tuple4[2] as? Result<List<TellmeGroup>>)?.getOrElse { _uiState.value.groups }
+                            ?: _uiState.value.groups
+                        @Suppress("UNCHECKED_CAST")
+                        val groupInvites = (tuple4[3] as? Result<List<GroupInvite>>)?.getOrElse { _uiState.value.incomingGroupInvites }
+                            ?: _uiState.value.incomingGroupInvites
+                        val outgoingReqs = outRes?.getOrElse { _uiState.value.outgoingFriendRequests }
+                            ?: _uiState.value.outgoingFriendRequests
 
-                // One-time repair for friendships previously dropped by old block/call bugs
-                if (friendshipRepairDoneForUid != myUid) {
-                    friendshipRepairDoneForUid = myUid
-                    val blockedSet = blocked.map { it.uid }.toSet()
-                    val knownPeers = (latestCallLogs.map { it.peerUid } + _uiState.value.privateChatLastTimestamp.keys)
-                        .filter { it.isNotBlank() && it != myUid && it !in blockedSet }
-                        .toSet()
-                    if (knownPeers.isNotEmpty()) {
-                        viewModelScope.launch {
-                            val repaired = repository.repairFriendshipsOneTime(myUid, knownPeers).getOrDefault(0)
-                            if (repaired > 0) {
-                                refreshFriendsAndRequests(myUid)
+                        if (!friendReqInitialized) {
+                            friendReqInitialized = true
+                            seenFriendRequestUids.addAll(newReqs.map { it.fromUid })
+                        } else {
+                            val unseenReq = newReqs.firstOrNull { it.fromUid !in seenFriendRequestUids }
+                            seenFriendRequestUids.addAll(newReqs.map { it.fromUid })
+                            if (unseenReq != null) {
+                                TellmeNotificationHelper.showIncomingFriendRequestNotification(
+                                    context = appCtx,
+                                    fromUsername = unseenReq.fromUsername,
+                                    notificationId = 3000 + unseenReq.fromUid.hashCode(),
+                                    ringtone = msgTone,
+                                    silentInNotification = isAppInForeground,
+                                    vibrateEnabled = vibrateOn
+                                )
+                                if (isAppInForeground) {
+                                    TellmeSoundPlayer.playIncomingMessageTone(appCtx, msgTone)
+                                }
+                                showTopBanner(
+                                    InAppBannerAlert(
+                                        id = "req_${unseenReq.fromUid}_${unseenReq.createdAt}",
+                                        kind = BannerKind.FRIEND_REQUEST,
+                                        title = "Permintaan Pertemanan Baru",
+                                        body = "${unseenReq.fromUsername} ingin menambahkan Anda sebagai teman."
+                                    )
+                                )
+                            }
+                        }
+
+                        handleGroupInvitesNotification(groupInvites)
+
+                        val latestCallLogs = if (pollTick % 4 == 0 || _uiState.value.callLogs.isEmpty()) {
+                            withTimeoutOrNull(6_000L) { repository.fetchCallLogs(myUid) }
+                                ?.getOrElse { _uiState.value.callLogs } ?: _uiState.value.callLogs
+                        } else {
+                            _uiState.value.callLogs
+                        }
+
+                        offlineCache.saveGroups(myUid, groupsList)
+                        offlineCache.saveCallLogs(myUid, latestCallLogs)
+
+                        _uiState.value.currentUser?.let { activeUser ->
+                            syncGroupChatObservers(activeUser, groupsList)
+                        }
+
+                        val activeGroupUpdated = _uiState.value.activeGroup?.let { cur ->
+                            groupsList.firstOrNull { it.groupId == cur.groupId }
+                        }
+
+                        _uiState.update { state ->
+                            state.copy(
+                                incomingFriendRequests = newReqs,
+                                outgoingFriendRequests = outgoingReqs,
+                                blockedUsers = blocked,
+                                groups = groupsList,
+                                incomingGroupInvites = groupInvites,
+                                callLogs = latestCallLogs,
+                                activeGroup = activeGroupUpdated ?: state.activeGroup
+                            )
+                        }
+
+                        // Compute unread counts & private notifications in background without delaying frontpage
+                        _uiState.value.currentUser?.let { activeUser ->
+                            if (!initialPrivateCheckDone) {
+                                initialPrivateCheckDone = true
+                                launch {
+                                    checkFriendsPrivateNotifications(
+                                        user = activeUser,
+                                        friends = list,
+                                        openFriendUid = _uiState.value.activePrivateFriend?.uid
+                                    )
+                                }
+                            }
+                        }
+
+                        // One-time repair for friendships previously dropped by old block/call bugs
+                        if (friendshipRepairDoneForUid != myUid) {
+                            friendshipRepairDoneForUid = myUid
+                            val blockedSet = blocked.map { it.uid }.toSet()
+                            val knownPeers = (latestCallLogs.map { it.peerUid } + _uiState.value.privateChatLastTimestamp.keys)
+                                .filter { it.isNotBlank() && it != myUid && it !in blockedSet }
+                                .toSet()
+                            if (knownPeers.isNotEmpty()) {
+                                launch {
+                                    val repaired = repository.repairFriendshipsOneTime(myUid, knownPeers).getOrDefault(0)
+                                    if (repaired > 0) {
+                                        refreshFriendsAndRequests(myUid)
+                                    }
+                                }
                             }
                         }
                     }
+                },
+                onFailure = { err ->
+                    Log.w("TellmeFriends", "refreshFriendsAndRequests failed: ${err.message}")
+                    _uiState.update {
+                        it.copy(
+                            isLoadingFriends = false,
+                            isOnline = false,
+                            isOfflineMode = true
+                        )
+                    }
                 }
-            },
-            onFailure = {
-                _uiState.update {
-                    it.copy(
-                        isLoadingFriends = false,
-                        isOnline = false,
-                        isOfflineMode = true
-                    )
-                }
-            }
-        )
+            )
+        } finally {
+            _uiState.update { if (it.isLoadingFriends) it.copy(isLoadingFriends = false) else it }
+        }
     }
 
     private suspend fun refreshGroupsAndInvites(myUid: String) {
@@ -3361,6 +3402,27 @@ class ChatViewModel @JvmOverloads constructor(
             if (!initializedPrivateRooms.contains(friend.uid)) {
                 initializedPrivateRooms.add(friend.uid)
                 seenSet.addAll(msgs.map { it.id })
+                // Compute real unread count from Firebase lastRead/{myUid} so badges survive app restarts!
+                val myLastReadTs = repository.fetchMyLastReadTs(user.uid, friend.uid)
+                val unreadMsgs = if (myLastReadTs > 0L) {
+                    msgs.filter { it.senderUid != user.uid && it.timestampMillis > myLastReadTs }
+                } else {
+                    emptyList()
+                }
+                if (unreadMsgs.isNotEmpty()) {
+                    var updatedUnreadCounts: Map<String, Int> = emptyMap()
+                    _uiState.update { state ->
+                        val existing = state.privateChatUnreadCounts[friend.uid] ?: 0
+                        val nextCount = maxOf(existing, unreadMsgs.size)
+                        updatedUnreadCounts = state.privateChatUnreadCounts + (friend.uid to nextCount)
+                        state.copy(privateChatUnreadCounts = updatedUnreadCounts)
+                    }
+                    offlineCache.savePrivateChatUnreadCounts(user.uid, updatedUnreadCounts)
+                    val maxTs = unreadMsgs.maxOfOrNull { it.timestampMillis } ?: 0L
+                    if (maxTs > 0L) {
+                        repository.markPrivateChatDelivered(user.uid, friend.uid, maxTs)
+                    }
+                }
             } else {
                 val incoming = msgs.filter {
                     it.id !in seenSet && it.senderUid != user.uid
@@ -3533,8 +3595,12 @@ class ChatViewModel @JvmOverloads constructor(
         // Signal call to Firebase RTDB in background without delaying the popup.
         viewModelScope.launch {
             repository.initiateVoipCall(user, friend, callType, presetCallId = callId)
-                .onSuccess {
+                .onSuccess { createdSession ->
                     outgoingCallWriteCompleted = true
+                    // Caller immediately creates WebRTC PeerConnection + SDP Offer in calls/{callId}/offer
+                    if (_uiState.value.activeCall?.callId == callId) {
+                        startVoipEngineIfNeeded(createdSession, user.uid)
+                    }
                     if (_uiState.value.activeCall?.callId == callId &&
                         _uiState.value.activeCall?.status == VoipCallStatus.RINGING
                     ) {
@@ -3731,19 +3797,16 @@ class ChatViewModel @JvmOverloads constructor(
     fun toggleCallCamera() {
         val next = !_uiState.value.isVideoCallCameraOn
         _uiState.update { it.copy(isVideoCallCameraOn = next) }
-        if (!next) {
-            voipEngine.notifyLocalVideoPaused()
-        }
+        voipEngine.setCameraEnabled(next)
     }
 
     fun flipCallCamera() {
         _uiState.update { it.copy(useFrontCamera = !it.useFrontCamera) }
+        voipEngine.switchCamera()
     }
 
     fun sendLocalVideoFrame(jpegBytes: ByteArray) {
-        if (_uiState.value.isVideoCallCameraOn) {
-            voipEngine.sendLocalVideoFrame(jpegBytes)
-        }
+        // Legacy no-op: media now streams P2P directly via WebRTC DTLS-SRTP
     }
 
     private fun startActiveCallObserver(user: TellmeUser, callId: String) {
@@ -3885,14 +3948,16 @@ class ChatViewModel @JvmOverloads constructor(
         voipStartedCallId = session.callId
         callConnectedAtMillis = System.currentTimeMillis()
         val isVideo = session.callType == VoipCallType.VIDEO
+        val isCaller = session.callerUid == myUid
         voipEngine.start(
             scope = viewModelScope,
             callId = session.callId,
-            roomId = session.roomId,
-            myUid = myUid,
-            peerUid = session.peerUid(myUid),
+            isCaller = isCaller,
+            isVideoCall = isVideo,
             speakerOn = _uiState.value.isCallSpeakerOn || isVideo,
-            isVideoCall = isVideo
+            useFrontCamera = _uiState.value.useFrontCamera,
+            isMuted = _uiState.value.isCallMuted,
+            isCameraEnabled = _uiState.value.isVideoCallCameraOn
         )
     }
 

@@ -19,6 +19,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -354,7 +355,9 @@ class TellmeRepository(
                 }
             }
             val database = requireDatabase()
-            val snap = database.getReference("users").child(uid).get().awaitResult()
+            val snap = withTimeoutOrNull(6_000L) {
+                database.getReference("users").child(uid).get().awaitResult()
+            } ?: return@withContext Result.failure(SocketTimeoutException("Timeout membaca profil $uid"))
             if (!snap.exists()) {
                 return@withContext Result.success(null)
             }
@@ -1108,12 +1111,16 @@ class TellmeRepository(
             val database = requireDatabase()
             val (blockedSnap, friendsSnap) = coroutineScope {
                 val blockedDeferred = async {
-                    runCatching {
-                        database.getReference("users").child(myUid).child("blocked").get().awaitResult()
-                    }.getOrNull()
+                    withTimeoutOrNull(4_500L) {
+                        runCatching {
+                            database.getReference("users").child(myUid).child("blocked").get().awaitResult()
+                        }.getOrNull()
+                    }
                 }
                 val friendsDeferred = async {
-                    database.getReference("users").child(myUid).child("friends").get().awaitResult()
+                    withTimeoutOrNull(8_000L) {
+                        database.getReference("users").child(myUid).child("friends").get().awaitResult()
+                    } ?: throw SocketTimeoutException("Timeout memuat daftar teman")
                 }
                 blockedDeferred.await() to friendsDeferred.await()
             }
@@ -1140,12 +1147,17 @@ class TellmeRepository(
             }
             val profiles = coroutineScope {
                 friendUids.map { friendUid ->
-                    async { fetchUserProfile(friendUid, useCache = useProfileCache).getOrNull() }
+                    async {
+                        withTimeoutOrNull(6_000L) {
+                            fetchUserProfile(friendUid, useCache = useProfileCache).getOrNull()
+                        }
+                    }
                 }.awaitAll()
             }.filterNotNull().sortedBy { it.username.lowercase() }
 
             Result.success(profiles)
         } catch (e: Exception) {
+            Log.w("TellmeFriends", "fetchFriends failed myUid=$myUid: ${e.message}")
             Result.failure(e)
         }
     }
@@ -1181,6 +1193,26 @@ class TellmeRepository(
             metaRef.child("lastDelivered").child(myUid).setValue(upToMillis).awaitResult()
             metaRef.child("lastRead").child(myUid).setValue(upToMillis).awaitResult()
         }
+    }
+
+    suspend fun fetchMyLastReadTs(
+        myUid: String,
+        friendUid: String
+    ): Long = withContext(Dispatchers.IO) {
+        if (myUid.isBlank() || friendUid.isBlank()) return@withContext 0L
+        val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
+        val database = databaseOrNull() ?: return@withContext 0L
+        withTimeoutOrNull(4_000L) {
+            runCatching {
+                val snap = database.getReference("private_chat_meta")
+                    .child(roomId)
+                    .child("lastRead")
+                    .child(myUid)
+                    .get()
+                    .awaitResult()
+                (snap.value as? Number)?.toLong() ?: snap.value?.toString()?.toLongOrNull() ?: 0L
+            }.getOrDefault(0L)
+        } ?: 0L
     }
 
     suspend fun setPrivateTypingStatus(
@@ -2131,6 +2163,11 @@ class TellmeRepository(
             logCallDebug(callRef, activeDb)
             callRef.setValue(payload).awaitResult()
 
+            // WebRTC signaling root at calls/{callId} (Firebase used ONLY for signaling, never media)
+            val signalRef = activeDb.getReference("calls").child(callId)
+            runCatching { signalRef.updateChildren(payload).awaitResult() }
+                .onFailure { err -> Log.w("TellmeWebRTC", "calls/$callId metadata mirror failed: ${err.message}") }
+
             val incomingRef = activeDb.getReference("users").child(callee.uid).child("incoming_call")
             logCallDebug(incomingRef, activeDb)
             incomingRef.setValue(callId).awaitResult()
@@ -2210,6 +2247,9 @@ class TellmeRepository(
                 .child(session.callId)
                 .updateChildren(updates)
                 .awaitResult()
+            runCatching {
+                activeDb.getReference("calls").child(session.callId).updateChildren(updates)
+            }
             Log.d("TellmeCall", "updateCallStatus OK callId=${session.callId} status=$newStatus reason=$endReason")
 
             if (newStatus == VoipCallStatus.ENDED || newStatus == VoipCallStatus.DECLINED) {
@@ -2218,18 +2258,192 @@ class TellmeRepository(
                 }.onFailure { err ->
                     Log.w("TellmeCall", "remove incoming_call failed callId=${session.callId}: ${err.message}")
                 }
+                // Clean up ephemeral signaling candidates once call ends
                 runCatching {
-                    activeDb.getReference("voip_audio").child(session.callId).removeValue()
+                    activeDb.getReference("calls").child(session.callId).child("callerCandidates").removeValue()
+                    activeDb.getReference("calls").child(session.callId).child("calleeCandidates").removeValue()
                 }
-                runCatching {
-                    activeDb.getReference("voip_video").child(session.callId).removeValue()
-                }
+                // Legacy cleanup (no longer used for media)
+                runCatching { activeDb.getReference("voip_audio").child(session.callId).removeValue() }
+                runCatching { activeDb.getReference("voip_video").child(session.callId).removeValue() }
             }
             Result.success(Unit)
         } catch (e: Exception) {
             Log.e("TellmeCall", "updateCallStatus FAILED callId=${session.callId} status=$newStatus: ${e.message}", e)
             Result.failure(e)
         }
+    }
+
+    // =====================================================================
+    // WEBRTC P2P SIGNALING ONLY (calls/{callId} — NO MEDIA OVER FIREBASE!)
+    // =====================================================================
+
+    data class WebRtcSdpSignal(
+        val type: String,
+        val sdp: String,
+        val version: Long
+    )
+
+    data class WebRtcIceSignal(
+        val id: String,
+        val sdpMid: String,
+        val sdpMLineIndex: Int,
+        val candidate: String
+    )
+
+    suspend fun saveCallOffer(
+        callId: String,
+        type: String,
+        sdp: String,
+        version: Long
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val activeDb = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val offerMap = mapOf(
+                "type" to type,
+                "sdp" to sdp,
+                "version" to version,
+                "updatedAt" to ServerValue.TIMESTAMP
+            )
+            activeDb.getReference("calls").child(callId).child("offer").setValue(offerMap).awaitResult()
+            Log.d("TellmeWebRTC", "saveCallOffer OK callId=$callId v=$version sdpLen=${sdp.length}")
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e("TellmeWebRTC", "saveCallOffer FAILED callId=$callId: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    fun observeCallOffer(callId: String): Flow<WebRtcSdpSignal> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || callId.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference("calls").child(callId).child("offer")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val type = snapshot.child("type").getValue(String::class.java).orEmpty()
+                val sdp = snapshot.child("sdp").getValue(String::class.java).orEmpty()
+                val version = (snapshot.child("version").value as? Number)?.toLong() ?: 1L
+                if (type.isNotBlank() && sdp.isNotBlank()) {
+                    trySend(WebRtcSdpSignal(type = type, sdp = sdp, version = version))
+                }
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                Log.w("TellmeWebRTC", "observeCallOffer cancelled callId=$callId: ${error.message}")
+            }
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
+
+    suspend fun saveCallAnswer(
+        callId: String,
+        type: String,
+        sdp: String,
+        version: Long
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val activeDb = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val answerMap = mapOf(
+                "type" to type,
+                "sdp" to sdp,
+                "version" to version,
+                "updatedAt" to ServerValue.TIMESTAMP
+            )
+            activeDb.getReference("calls").child(callId).child("answer").setValue(answerMap).awaitResult()
+            Log.d("TellmeWebRTC", "saveCallAnswer OK callId=$callId v=$version sdpLen=${sdp.length}")
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e("TellmeWebRTC", "saveCallAnswer FAILED callId=$callId: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    fun observeCallAnswer(callId: String): Flow<WebRtcSdpSignal> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || callId.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference("calls").child(callId).child("answer")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val type = snapshot.child("type").getValue(String::class.java).orEmpty()
+                val sdp = snapshot.child("sdp").getValue(String::class.java).orEmpty()
+                val version = (snapshot.child("version").value as? Number)?.toLong() ?: 1L
+                if (type.isNotBlank() && sdp.isNotBlank()) {
+                    trySend(WebRtcSdpSignal(type = type, sdp = sdp, version = version))
+                }
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                Log.w("TellmeWebRTC", "observeCallAnswer cancelled callId=$callId: ${error.message}")
+            }
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
+
+    fun pushIceCandidate(
+        callId: String,
+        isCaller: Boolean,
+        sdpMid: String?,
+        sdpMLineIndex: Int,
+        candidate: String
+    ) {
+        runCatching {
+            val activeDb = databaseOrNull() ?: return
+            val bucket = if (isCaller) "callerCandidates" else "calleeCandidates"
+            val payload = mapOf(
+                "sdpMid" to (sdpMid ?: ""),
+                "sdpMLineIndex" to sdpMLineIndex,
+                "candidate" to candidate
+            )
+            activeDb.getReference("calls").child(callId).child(bucket).push().setValue(payload)
+                .addOnFailureListener { err ->
+                    Log.w("TellmeWebRTC", "pushIceCandidate FAILED callId=$callId bucket=$bucket: ${err.message}")
+                }
+        }.onFailure { err ->
+            Log.w("TellmeWebRTC", "pushIceCandidate exception: ${err.message}")
+        }
+    }
+
+    fun observeIceCandidates(
+        callId: String,
+        fromCaller: Boolean
+    ): Flow<WebRtcIceSignal> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || callId.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        val bucket = if (fromCaller) "callerCandidates" else "calleeCandidates"
+        val ref = db.getReference("calls").child(callId).child(bucket)
+        val listener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                val id = snapshot.key.orEmpty()
+                val sdpMid = snapshot.child("sdpMid").getValue(String::class.java).orEmpty()
+                val idx = (snapshot.child("sdpMLineIndex").value as? Number)?.toInt() ?: 0
+                val cand = snapshot.child("candidate").getValue(String::class.java).orEmpty()
+                if (id.isNotBlank() && cand.isNotBlank()) {
+                    trySend(WebRtcIceSignal(id = id, sdpMid = sdpMid, sdpMLineIndex = idx, candidate = cand))
+                }
+            }
+
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onChildRemoved(snapshot: DataSnapshot) = Unit
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onCancelled(error: DatabaseError) {
+                Log.w("TellmeWebRTC", "observeIceCandidates cancelled callId=$callId bucket=$bucket: ${error.message}")
+            }
+        }
+        ref.addChildEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
     }
 
     fun pushVoipAudioFrame(callId: String, senderUid: String, seq: Long, encryptedPayload: String) {

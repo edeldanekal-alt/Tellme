@@ -101,6 +101,11 @@
         ".write": "auth != null"
       }
     },
+    "calls": {
+      ".read": "auth != null",
+      ".write": "auth != null",
+      ".indexOn": ["calleeUid"]
+    },
     "voip_calls": {
       ".read": "auth != null",
       ".write": "auth != null",
