@@ -188,10 +188,15 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingNotificationIntent(intent: android.content.Intent?) {
         val chatId = intent?.getStringExtra("chatId")
         val senderUid = intent?.getStringExtra("senderUid")
+        val callId = intent?.getStringExtra("callId")
         val targetTab = intent?.getStringExtra("target_tab")
         val openRequests = intent?.getBooleanExtra("open_requests", false) == true
-        if (intent?.getBooleanExtra("wake_for_call", false) == true) {
+        val wakeForCall = intent?.getBooleanExtra("wake_for_call", false) == true
+        if (wakeForCall) {
             applyLockscreenWakeFlags()
+            if (!callId.isNullOrBlank()) {
+                viewModel.handleIncomingCallIntent(callId)
+            }
         }
         if (!chatId.isNullOrBlank() || !senderUid.isNullOrBlank()) {
             viewModel.handleNotificationChatIntent(chatId, senderUid)

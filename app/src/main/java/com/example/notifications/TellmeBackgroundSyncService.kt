@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.aistudio.tellme.kqmtxz.R
@@ -25,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -186,9 +188,23 @@ class TellmeBackgroundSyncService : Service() {
         listenersJob = serviceScope.launch {
             TellmeFirebaseBootstrap.ensureInitialized(applicationContext)
 
+            // Sync server time offset so call & message freshness checks resist phone clock skew
+            launch {
+                repository.observeServerTimeOffset()
+                    .catch { err -> Log.w("TellmeSync", "serverTimeOffset observer failed: ${err.message}") }
+                    .collect { }
+            }
+
+            // Keep FCM token fresh while background service starts
+            launch {
+                repository.refreshAndSaveUserFcmToken(uid)
+            }
+
             // 1. Incoming calls while idle / screen off
             launch {
-                repository.observeIncomingCall(uid).collect { call ->
+                repository.observeIncomingCall(uid)
+                    .catch { err -> Log.e("TellmeSync", "observeIncomingCall failed: ${err.message}", err) }
+                    .collect { call ->
                     if (call != null && call.status == VoipCallStatus.RINGING) {
                         if (call.callId != lastNotifiedCallId &&
                             !CallNotificationDismissReceiver.isDismissed(call.callId)
@@ -225,9 +241,11 @@ class TellmeBackgroundSyncService : Service() {
 
             // 2. Incoming friend requests while idle / screen off (ChildEventListener, zero .get() delay)
             launch {
-                val startedAt = System.currentTimeMillis()
-                repository.observeIncomingFriendRequestAdded(uid).collect { req ->
-                    val isNew = req.fromUid !in seenRequestIds && (req.createdAt <= 0L || req.createdAt >= startedAt - 5_000L)
+                val startedAt = repository.serverNowMillis()
+                repository.observeIncomingFriendRequestAdded(uid)
+                    .catch { err -> Log.e("TellmeSync", "observeIncomingFriendRequestAdded failed: ${err.message}", err) }
+                    .collect { req ->
+                        val isNew = req.fromUid !in seenRequestIds && (req.createdAt <= 0L || req.createdAt >= startedAt - 60_000L)
                     if (seenRequestIds.add(req.fromUid) && isNew && initializedRequests) {
                         val msgTone = runCatching { preferences.selectedRingtoneFlow.first() }
                             .getOrDefault(TellmeRingtone.DEFAULT_MESSAGE)
@@ -246,48 +264,60 @@ class TellmeBackgroundSyncService : Service() {
 
             // 3. Incoming private messages across all friends (ChildEventListener limitToLast(1), zero .get() delay)
             launch {
-                val startedAt = System.currentTimeMillis()
+                val startedAt = repository.serverNowMillis()
                 var activeRoomJobs = mapOf<String, Job>()
-                repository.observeFriendsSignal(uid).collect {
-                    val friends = repository.fetchFriends(uid).getOrNull().orEmpty()
-                    val desiredRooms = friends.associateBy { PinGenerator.buildPrivateRoomId(uid, it.uid) }
+                repository.observeFriendsSignal(uid)
+                    .catch { err -> Log.e("TellmeSync", "observeFriendsSignal failed: ${err.message}", err) }
+                    .collect {
+                        val friends = repository.fetchFriends(uid)
+                            .onFailure { err -> Log.e("TellmeSync", "fetchFriends failed: ${err.message}", err) }
+                            .getOrNull().orEmpty()
+                        val desiredRooms = friends.associateBy { PinGenerator.buildPrivateRoomId(uid, it.uid) }
 
-                    // Cancel removed rooms
-                    activeRoomJobs.keys.filterNot { it in desiredRooms.keys }.forEach { removed ->
-                        activeRoomJobs[removed]?.cancel()
-                    }
+                        // Cancel removed rooms
+                        activeRoomJobs.keys.filterNot { it in desiredRooms.keys }.forEach { removed ->
+                            activeRoomJobs[removed]?.cancel()
+                        }
 
-                    val updatedJobs = activeRoomJobs.filterKeys { it in desiredRooms.keys }.toMutableMap()
-                    desiredRooms.forEach { (roomId, friend) ->
-                        if (roomId !in updatedJobs) {
-                            updatedJobs[roomId] = launch {
-                                repository.observeLatestPrivateMessage(roomId).collect { latest ->
-                                    val seen = seenMessageIdsByRoom.getOrPut(roomId) { mutableSetOf() }
-                                    val added = seen.add(latest.id)
-                                    val isFresh = latest.timestampMillis >= startedAt - 8_000L
-                                    if (added && isFresh && latest.senderUid != uid) {
-                                        val msgTone = runCatching { preferences.selectedRingtoneFlow.first() }
-                                            .getOrDefault(TellmeRingtone.DEFAULT_MESSAGE)
-                                        val vibrate = runCatching { preferences.vibrateEnabledFlow.first() }.getOrDefault(true)
-                                        val body = latest.text.ifBlank { "Pesan baru masuk" }
-                                        TellmeNotificationHelper.showIncomingMessageNotification(
-                                            context = applicationContext,
-                                            title = "Pesan dari ${friend.username.ifBlank { friend.nama }}",
-                                            body = body,
-                                            notificationId = 2000 + friend.uid.hashCode(),
-                                            ringtone = msgTone,
-                                            chatId = roomId,
-                                            senderUid = friend.uid,
-                                            useTellmeChatChannel = true,
-                                            vibrateEnabled = vibrate
-                                        )
-                                    }
+                        val updatedJobs = activeRoomJobs.filterKeys { it in desiredRooms.keys }.toMutableMap()
+                        desiredRooms.forEach { (roomId, friend) ->
+                            if (roomId !in updatedJobs) {
+                                updatedJobs[roomId] = launch {
+                                    repository.observeLatestPrivateMessage(roomId)
+                                        .catch { err -> Log.e("TellmeSync", "observeLatestPrivateMessage($roomId) failed: ${err.message}", err) }
+                                        .collect { latest ->
+                                            val seen = seenMessageIdsByRoom.getOrPut(roomId) { mutableSetOf() }
+                                            val added = seen.add(latest.id)
+                                            if (latest.senderUid != uid && latest.timestampMillis > 0L) {
+                                                // Real recipient-side delivered ACK so sender sees Ceklis 2 honestly
+                                                launch {
+                                                    repository.markPrivateChatDelivered(uid, friend.uid, latest.timestampMillis)
+                                                }
+                                            }
+                                            val isFresh = latest.timestampMillis >= startedAt - 60_000L
+                                            if (added && isFresh && latest.senderUid != uid) {
+                                                val msgTone = runCatching { preferences.selectedRingtoneFlow.first() }
+                                                    .getOrDefault(TellmeRingtone.DEFAULT_MESSAGE)
+                                                val vibrate = runCatching { preferences.vibrateEnabledFlow.first() }.getOrDefault(true)
+                                                val body = latest.text.ifBlank { "Pesan baru masuk" }
+                                                TellmeNotificationHelper.showIncomingMessageNotification(
+                                                    context = applicationContext,
+                                                    title = "Pesan dari ${friend.username.ifBlank { friend.nama }}",
+                                                    body = body,
+                                                    notificationId = 2000 + friend.uid.hashCode(),
+                                                    ringtone = msgTone,
+                                                    chatId = roomId,
+                                                    senderUid = friend.uid,
+                                                    useTellmeChatChannel = true,
+                                                    vibrateEnabled = vibrate
+                                                )
+                                            }
+                                        }
                                 }
                             }
                         }
+                        activeRoomJobs = updatedJobs
                     }
-                    activeRoomJobs = updatedJobs
-                }
             }
         }
     }

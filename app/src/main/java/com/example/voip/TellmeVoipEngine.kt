@@ -14,6 +14,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import android.util.Log
 import com.example.data.TellmeCrypto
 import com.example.data.TellmeRepository
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +45,7 @@ class TellmeVoipEngine(
     private val repository: TellmeRepository
 ) {
     companion object {
+        private const val TAG = "TellmeCall"
         private const val SAMPLE_RATE = 16_000
         private const val CHUNK_SAMPLES = 960 // 60ms ultra-low-latency packet at 16 kHz
     }
@@ -134,9 +136,12 @@ class TellmeVoipEngine(
                     AudioFormat.ENCODING_PCM_16BIT,
                     minRecBuf
                 )
+            }.onFailure { err ->
+                Log.e(TAG, "AudioRecord creation failed (callId=$callId): ${err.message}", err)
             }.getOrNull() ?: return@launch
 
             if (record.state != AudioRecord.STATE_INITIALIZED) {
+                Log.e(TAG, "AudioRecord not initialized (state=${record.state}, callId=$callId) — check RECORD_AUDIO permission")
                 runCatching { record.release() }
                 return@launch
             }
@@ -179,7 +184,10 @@ class TellmeVoipEngine(
                         delay(30L)
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (isRunning) {
+                    Log.e(TAG, "Audio capture loop failed (callId=$callId): ${t.message}", t)
+                }
             } finally {
                 runCatching { record.stop() }
                 runCatching { record.release() }
@@ -220,9 +228,18 @@ class TellmeVoipEngine(
                     builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 }
                 builder.build()
+            }.onFailure { err ->
+                Log.e(TAG, "AudioTrack creation failed (callId=$callId): ${err.message}", err)
             }.getOrNull() ?: return@launch
 
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                Log.e(TAG, "AudioTrack not initialized (state=${track.state}, callId=$callId)")
+                runCatching { track.release() }
+                return@launch
+            }
+
             var lastSeq = 0L
+            var decryptFailCount = 0
             try {
                 track.play()
                 repository.observeVoipAudioFrame(callId, peerUid).collect { packet ->
@@ -233,10 +250,18 @@ class TellmeVoipEngine(
                         if (decodedMuLaw != null && decodedMuLaw.isNotEmpty()) {
                             val pcm = decodeMuLaw(decodedMuLaw)
                             track.write(pcm, 0, pcm.size)
+                        } else {
+                            decryptFailCount++
+                            if (decryptFailCount == 1 || decryptFailCount % 25 == 0) {
+                                Log.w(TAG, "VoIP audio decrypt returned null/empty (count=$decryptFailCount, callId=$callId, seq=${packet.first})")
+                            }
                         }
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (isRunning) {
+                    Log.e(TAG, "Audio playback loop failed (callId=$callId): ${t.message}", t)
+                }
             } finally {
                 runCatching { track.stop() }
                 runCatching { track.release() }
@@ -269,11 +294,16 @@ class TellmeVoipEngine(
                                             _networkQuality.value = VoipNetworkQuality.GOOD
                                         }
                                     }
+                                } else {
+                                    Log.w(TAG, "VoIP video decrypt returned null/empty (callId=$callId, seq=${packet.first})")
                                 }
                             }
                         }
                     }
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    if (isRunning) {
+                        Log.e(TAG, "Video playback loop failed (callId=$callId): ${t.message}", t)
+                    }
                 }
             }
 
@@ -353,8 +383,9 @@ class TellmeVoipEngine(
                 } else {
                     slowUploadStreak = (slowUploadStreak - 1).coerceAtLeast(0)
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
                 slowUploadStreak = (slowUploadStreak + 1).coerceAtMost(8)
+                Log.w(TAG, "Video frame upload failed (callId=$callId, streak=$slowUploadStreak): ${t.message}")
             } finally {
                 videoUploadBusy.set(false)
             }

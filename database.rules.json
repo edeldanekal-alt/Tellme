@@ -103,7 +103,8 @@
     },
     "voip_calls": {
       ".read": "auth != null",
-      ".write": "auth != null"
+      ".write": "auth != null",
+      ".indexOn": ["calleeUid"]
     },
     "voip_audio": {
       ".read": "auth != null",

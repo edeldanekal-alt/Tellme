@@ -11,6 +11,7 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.os.Build
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -143,6 +144,8 @@ object TellmeNotificationHelper {
                 }
                 manager.createNotificationChannel(callChannel)
             }
+        }.onFailure { err ->
+            Log.e("TellmeNotif", "ensureChannels failed: ${err.message}", err)
         }
     }
 
@@ -166,6 +169,8 @@ object TellmeNotificationHelper {
             )
             screenWl.setReferenceCounted(false)
             screenWl.acquire(durationMs)
+        }.onFailure { err ->
+            Log.w("TellmeNotif", "WakeLock pulse failed: ${err.message}")
         }
     }
 
@@ -247,6 +252,8 @@ object TellmeNotificationHelper {
 
             pulseWakeLockForNotification(context)
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        }.onFailure { err ->
+            Log.e("TellmeNotif", "showIncomingMessageNotification failed: ${err.message}", err)
         }
     }
 
@@ -314,6 +321,8 @@ object TellmeNotificationHelper {
 
             pulseWakeLockForNotification(context)
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        }.onFailure { err ->
+            Log.e("TellmeNotif", "showIncomingFriendRequestNotification failed: ${err.message}", err)
         }
     }
 
@@ -381,6 +390,8 @@ object TellmeNotificationHelper {
 
             pulseWakeLockForNotification(context)
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        }.onFailure { err ->
+            Log.e("TellmeNotif", "showFriendRequestConfirmedNotification failed: ${err.message}", err)
         }
     }
 
@@ -405,6 +416,7 @@ object TellmeNotificationHelper {
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
                     Intent.FLAG_ACTIVITY_NEW_TASK
                 putExtra("wake_for_call", true)
+                if (callId.isNotBlank()) putExtra("callId", callId)
             }
             val pendingIntent = PendingIntent.getActivity(
                 context,
@@ -468,6 +480,8 @@ object TellmeNotificationHelper {
 
             pulseWakeLockForNotification(context, durationMs = 15_000L)
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        }.onFailure { err ->
+            Log.e("TellmeNotif", "showIncomingCallNotification failed: ${err.message}", err)
         }
     }
 

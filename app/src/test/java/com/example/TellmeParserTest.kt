@@ -16,6 +16,7 @@ import com.example.data.ChatBackgroundStyle
 import com.example.data.GroupInvite
 import com.example.data.OutgoingFriendRequest
 import com.example.data.TellmeGroup
+import com.example.data.VoipCallSession
 import com.example.data.VoipCallStatus
 import com.example.data.VoipCallType
 import com.example.data.resolveEnglishGreeting
@@ -198,7 +199,7 @@ class TellmeParserTest {
     }
 
     @Test
-    fun `resolveMessageDeliveryState returns all 4 delivery states accurately`() {
+    fun `resolveMessageDeliveryState returns honest delivery states including FAILED`() {
         val msgTs = 1_750_000_000_000L
 
         assertEquals(
@@ -212,7 +213,20 @@ class TellmeParserTest {
             )
         )
 
-        // Single gray tick when recipient is offline or in invisible/stealth mode
+        // Failed state takes priority when server rejected or write failed
+        assertEquals(
+            MessageDeliveryState.FAILED,
+            resolveMessageDeliveryState(
+                isPending = false,
+                messageTs = msgTs,
+                recipientVisibleOnline = true,
+                recipientLastDeliveredTs = msgTs + 100,
+                recipientLastReadTs = msgTs + 100,
+                isFailed = true
+            )
+        )
+
+        // Single gray tick when recipient has NOT confirmed delivery (even if online!)
         assertEquals(
             MessageDeliveryState.SENT_OFFLINE_SINGLE,
             resolveMessageDeliveryState(
@@ -223,10 +237,8 @@ class TellmeParserTest {
                 recipientLastReadTs = msgTs - 1_000L
             )
         )
-
-        // Double gray ticks when recipient is online & visible (not stealth) or delivered
         assertEquals(
-            MessageDeliveryState.DELIVERED_DOUBLE_GRAY,
+            MessageDeliveryState.SENT_OFFLINE_SINGLE,
             resolveMessageDeliveryState(
                 isPending = false,
                 messageTs = msgTs,
@@ -235,6 +247,8 @@ class TellmeParserTest {
                 recipientLastReadTs = 0L
             )
         )
+
+        // Double gray ticks ONLY when recipient device explicitly wrote lastDelivered >= msgTs
         assertEquals(
             MessageDeliveryState.DELIVERED_DOUBLE_GRAY,
             resolveMessageDeliveryState(
@@ -246,7 +260,7 @@ class TellmeParserTest {
             )
         )
 
-        // Double blue ticks when recipient has read up to or past messageTs
+        // Double blue ticks ONLY when recipient has read up to or past messageTs
         assertEquals(
             MessageDeliveryState.READ_DOUBLE_BLUE,
             resolveMessageDeliveryState(
@@ -257,6 +271,41 @@ class TellmeParserTest {
                 recipientLastReadTs = msgTs
             )
         )
+    }
+
+    @Test
+    fun `extractPeerUid handles underscores and symmetric roomIds accurately`() {
+        val uidA = "user_alpha_1"
+        val uidB = "user_beta_2"
+        val roomId = PinGenerator.buildPrivateRoomId(uidA, uidB)
+        assertEquals(uidB, PinGenerator.extractPeerUid(uidA, roomId))
+        assertEquals(uidA, PinGenerator.extractPeerUid(uidB, roomId))
+    }
+
+    @Test
+    fun `cross-user private room messages encrypt and decrypt with identical roomId`() {
+        val uidA = "alice_01"
+        val uidB = "bob_02"
+        val roomFromA = PinGenerator.buildPrivateRoomId(uidA, uidB)
+        val roomFromB = PinGenerator.buildPrivateRoomId(uidB, uidA)
+        assertEquals(roomFromA, roomFromB)
+
+        val cipher = TellmeCrypto.encryptText("Tes masuk real-time!", TellmeCrypto.privateRoomScope(roomFromA))
+        val plainOnB = TellmeCrypto.decryptText(cipher, TellmeCrypto.privateRoomScope(roomFromB))
+        assertEquals("Tes masuk real-time!", plainOnB)
+    }
+
+    @Test
+    fun `voipCallSession stores endReason cleanly`() {
+        val session = VoipCallSession(
+            callId = "call_1",
+            roomId = "a_b",
+            callerUid = "a",
+            calleeUid = "b",
+            status = VoipCallStatus.ENDED,
+            endReason = "TIMEOUT"
+        )
+        assertEquals("TIMEOUT", session.endReason)
     }
 
     @Test

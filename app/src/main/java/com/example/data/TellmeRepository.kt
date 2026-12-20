@@ -103,9 +103,40 @@ class TellmeRepository(
         }
     }
 
+    @Volatile
+    private var cachedServerTimeOffsetMs: Long = 0L
+
+    @Volatile
+    private var lastFrameErrorLogAtMs: Long = 0L
+
     private fun databaseOrNull(): FirebaseDatabase? = TellmeDatabase.dbOrNull()
 
     private fun requireDatabase(): FirebaseDatabase = TellmeDatabase.requireDb()
+
+    fun serverNowMillis(): Long = System.currentTimeMillis() + cachedServerTimeOffsetMs
+
+    fun observeServerTimeOffset(): Flow<Long> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null) {
+            trySend(0L)
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference(".info/serverTimeOffset")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val offset = (snapshot.value as? Number)?.toLong() ?: 0L
+                cachedServerTimeOffsetMs = offset
+                trySend(offset)
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                Log.w("TellmeChat", "serverTimeOffset listener cancelled: ${error.message}")
+            }
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
+    }
 
     private fun anyToJsonValue(raw: Any?): Any? {
         return when (raw) {
@@ -945,15 +976,23 @@ class TellmeRepository(
                     }
                 }
             }
-            // 2. Restore peers from call logs / prior chats that are not blocked and missing in friends
+            // 2. Restore peers from call logs / prior chats that are not blocked either way and missing in friends
             knownPeerUids.forEach { peerUid ->
                 if (peerUid.isNotBlank() && peerUid != myUid && peerUid !in blockedSet && peerUid !in currentFriends) {
+                    val blockedByPeer = isUserBlocked(peerUid, myUid)
+                    if (blockedByPeer) {
+                        Log.d("TellmeFriends", "Skip repair for $peerUid (blocked by peer)")
+                        return@forEach
+                    }
                     runCatching {
                         database.getReference("users").child(myUid).child("friends")
                             .child(peerUid).setValue(true).awaitResult()
                         database.getReference("users").child(peerUid).child("friends")
                             .child(myUid).setValue(true).awaitResult()
                         repaired++
+                        Log.i("TellmeFriends", "Repaired 2-way friendship: $myUid <-> $peerUid")
+                    }.onFailure { err ->
+                        Log.w("TellmeFriends", "Failed to repair friendship $myUid <-> $peerUid: ${err.message}")
                     }
                 }
             }
@@ -1283,13 +1322,7 @@ class TellmeRepository(
                     "v" to 2
                 )
             ).awaitResult()
-
-            if (friendVisibleOnline) {
-                runCatching {
-                    database.getReference("private_chat_meta").child(roomId)
-                        .child("lastDelivered").child(friendUid).setValue(ServerValue.TIMESTAMP)
-                }
-            }
+            Log.d("TellmeChat", "sendPrivateMessage ack OK roomId=$roomId msgId=$key sender=$myUid receiver=$friendUid")
 
             // Enqueue FCM HTTP v1 notification trigger for backend Cloud Function (no Server Key on client).
             // The Cloud Function immediately deletes /fcm_outbox/{key} after dispatching.
@@ -1304,19 +1337,22 @@ class TellmeRepository(
                         "createdAt" to ServerValue.TIMESTAMP
                     )
                     database.getReference("fcm_outbox").child(key).setValue(outboxPayload)
+                }.onFailure { err ->
+                    Log.w("TellmeFCM", "fcm_outbox write failed msgId=$key: ${err.message}")
                 }
             }
 
             Result.success(key)
         } catch (e: Exception) {
+            Log.e("TellmeChat", "sendPrivateMessage failed sender=$myUid receiver=$friendUid: ${e.message}", e)
             Result.failure(e)
         }
     }
 
     /**
      * Ultra-fast, offline-safe private message write using Firebase RTDB disk persistence.
-     * Queues locally in <10ms without blocking on network roundtrips; invokes [onServerAck]
-     * as soon as the server confirms receipt (instant online, or auto-flushed on reconnect).
+     * Queues locally without claiming delivery until the server confirms receipt.
+     * Never writes fake `lastDelivered` on behalf of the recipient!
      */
     fun enqueuePrivateMessageOfflineSafe(
         myUid: String,
@@ -1326,17 +1362,30 @@ class TellmeRepository(
         attachment: ChatAttachment? = null,
         friendVisibleOnline: Boolean = false,
         presetMessageId: String,
-        onServerAck: (Boolean) -> Unit
+        onServerAck: (Boolean) -> Unit,
+        onServerResult: ((Boolean, String?) -> Unit)? = null
     ) {
+        fun reportResult(ok: Boolean, errorMsg: String? = null) {
+            onServerAck(ok)
+            onServerResult?.invoke(ok, errorMsg)
+        }
         try {
             val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
             if (!isParticipant(myUid, roomId)) {
-                onServerAck(false)
+                Log.e("TellmeChat", "enqueue aborted: not participant myUid=$myUid roomId=$roomId")
+                reportResult(false, "Akses chat pribadi ditolak")
+                return
+            }
+            val authUid = runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull()
+            if (authUid.isNullOrBlank() || authUid != myUid) {
+                Log.e("TellmeChat", "enqueue aborted: auth mismatch authUid=$authUid myUid=$myUid")
+                reportResult(false, "Sesi login tidak aktif. Silakan login ulang.")
                 return
             }
             val database = databaseOrNull()
             if (database == null) {
-                onServerAck(false)
+                Log.e("TellmeChat", "enqueue aborted: FirebaseDatabase null")
+                reportResult(false, "Database belum siap")
                 return
             }
             val cleanText = text.trim()
@@ -1361,26 +1410,23 @@ class TellmeRepository(
                 "timestamp" to ServerValue.TIMESTAMP,
                 "v" to 2
             )
+            Log.d("TellmeChat", "enqueuePrivateMessage roomId=$roomId msgId=$presetMessageId sender=$myUid receiver=$friendUid")
             val handler = android.os.Handler(android.os.Looper.getMainLooper())
             val backoffMs = longArrayOf(1_200L, 3_000L, 7_000L, 15_000L)
             fun attemptSend(attempt: Int) {
                 msgRef.setValue(payload)
                     .addOnSuccessListener {
-                        if (friendVisibleOnline) {
-                            runCatching {
-                                database.getReference("private_chat_meta").child(roomId)
-                                    .child("lastDelivered").child(friendUid).setValue(ServerValue.TIMESTAMP)
-                            }
-                        }
-                        onServerAck(true)
+                        Log.d("TellmeChat", "private_chat ACK OK roomId=$roomId msgId=$presetMessageId attempt=$attempt")
+                        reportResult(true, null)
                     }
                     .addOnFailureListener { err ->
-                        Log.w("TellmeChat", "private_chat setValue attempt $attempt failed: ${err.message}")
-                        val isPermDenied = err.message?.contains("Permission denied", ignoreCase = true) == true
+                        val errMsg = err.message.orEmpty()
+                        Log.e("TellmeChat", "private_chat setValue attempt=$attempt FAILED roomId=$roomId msgId=$presetMessageId err=$errMsg", err)
+                        val isPermDenied = errMsg.contains("Permission denied", ignoreCase = true)
                         if (!isPermDenied && attempt < backoffMs.size) {
                             handler.postDelayed({ attemptSend(attempt + 1) }, backoffMs[attempt])
                         } else {
-                            onServerAck(false)
+                            reportResult(false, if (isPermDenied) "Akses ditolak server" else errMsg.ifBlank { "Gagal mengirim pesan" })
                         }
                     }
             }
@@ -1397,11 +1443,14 @@ class TellmeRepository(
                         "createdAt" to ServerValue.TIMESTAMP
                     )
                     database.getReference("fcm_outbox").child(presetMessageId).setValue(outboxPayload)
+                        .addOnFailureListener { err ->
+                            Log.w("TellmeFCM", "fcm_outbox write failed msgId=$presetMessageId: ${err.message}")
+                        }
                 }
             }
         } catch (e: Exception) {
-            Log.w("TellmeChat", "enqueuePrivateMessageOfflineSafe failed: ${e.message}")
-            onServerAck(false)
+            Log.e("TellmeChat", "enqueuePrivateMessageOfflineSafe exception: ${e.message}", e)
+            reportResult(false, e.message ?: "Gagal mengirim pesan")
         }
     }
 
@@ -1467,10 +1516,16 @@ class TellmeRepository(
 
     suspend fun saveUserFcmToken(uid: String, token: String) = withContext(Dispatchers.IO) {
         if (uid.isBlank() || token.isBlank()) return@withContext
+        val authUid = runCatching { FirebaseAuth.getInstance().currentUser?.uid }.getOrNull()
+        if (authUid.isNullOrBlank() || authUid != uid) {
+            Log.w("TellmeFCM", "Skip saving FCM token: authUid=$authUid != uid=$uid")
+            return@withContext
+        }
         runCatching {
             databaseOrNull()?.getReference("userTokens")?.child(uid)?.setValue(token)?.awaitResult()
+            Log.d("TellmeFCM", "Saved FCM token at /userTokens/$uid (len=${token.length})")
         }.onFailure { err ->
-            Log.w("TellmeFCM", "Failed to save FCM token at /userTokens/$uid", err)
+            Log.e("TellmeFCM", "Failed to save FCM token at /userTokens/$uid: ${err.message}", err)
         }
     }
 
@@ -1478,6 +1533,8 @@ class TellmeRepository(
         if (uid.isBlank()) return@withContext
         val token = runCatching {
             FirebaseMessaging.getInstance().token.awaitResult()
+        }.onFailure { err ->
+            Log.e("TellmeFCM", "Failed to fetch FCM token: ${err.message}", err)
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: return@withContext
         saveUserFcmToken(uid, token)
     }
@@ -1487,7 +1544,21 @@ class TellmeRepository(
         val url = database?.databaseURL ?: TellmeDatabase.DATABASE_URL
         val msg = "CALL DEBUG path=${ref.path} uid=${currentUser?.uid} email=${currentUser?.email} dbUrl=$url"
         Log.d("TellmeCall", msg)
-        println(msg)
+    }
+
+    private fun isCallSessionFresh(session: VoipCallSession): Boolean {
+        if (session.createdAt <= 0L) return true
+        val ageMs = serverNowMillis() - session.createdAt
+        return ageMs <= 180_000L && ageMs >= -180_000L
+    }
+
+    private fun readIncomingCallId(snapshot: DataSnapshot): String {
+        val raw = snapshot.value ?: return ""
+        return when (raw) {
+            is String -> raw.trim()
+            is Map<*, *> -> raw["callId"]?.toString()?.trim().orEmpty()
+            else -> ""
+        }
     }
 
     fun observeIncomingCall(myUid: String): Flow<VoipCallSession?> = callbackFlow {
@@ -1496,7 +1567,6 @@ class TellmeRepository(
             val currentUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
             val msg = "CALL DEBUG path=/voip_calls uid=${currentUser?.uid} email=${currentUser?.email} dbUrl=${TellmeDatabase.DATABASE_URL} (listener skipped: myUidBlank=${myUid.isBlank()} dbNull=${db == null})"
             Log.w("TellmeCall", msg)
-            println(msg)
             close()
             return@callbackFlow
         }
@@ -1510,15 +1580,16 @@ class TellmeRepository(
             if (session != null &&
                 session.calleeUid == myUid &&
                 session.status == VoipCallStatus.RINGING &&
-                System.currentTimeMillis() - session.createdAt <= 90_000L
+                isCallSessionFresh(session)
             ) {
+                Log.d("TellmeCall", "Incoming call matched callId=${session.callId} from=${session.callerUid} type=${session.callType}")
                 trySend(session)
             }
         }
 
         val incomingListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                val callId = snapshot.getValue(String::class.java)?.trim().orEmpty()
+                val callId = readIncomingCallId(snapshot)
                 if (callId.isBlank()) {
                     trySend(null)
                     return
@@ -1530,7 +1601,7 @@ class TellmeRepository(
                         val session = parseCallSnapshot(callSnap)
                         if (session != null &&
                             session.status == VoipCallStatus.RINGING &&
-                            System.currentTimeMillis() - session.createdAt <= 90_000L
+                            isCallSessionFresh(session)
                         ) {
                             trySend(session)
                         } else if (session == null ||
@@ -1862,7 +1933,9 @@ class TellmeRepository(
 
             override fun onChildRemoved(snapshot: DataSnapshot) = Unit
             override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
-            override fun onCancelled(error: DatabaseError) = Unit
+            override fun onCancelled(error: DatabaseError) {
+                Log.e("TellmeChat", "observePrivateRoomSignal cancelled roomId=$roomId code=${error.code} msg=${error.message}")
+            }
         }
         query.addChildEventListener(listener)
         awaitClose { runCatching { query.removeEventListener(listener) } }
@@ -1894,7 +1967,9 @@ class TellmeRepository(
             override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) = Unit
             override fun onChildRemoved(snapshot: DataSnapshot) = Unit
             override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
-            override fun onCancelled(error: DatabaseError) = Unit
+            override fun onCancelled(error: DatabaseError) {
+                Log.e("TellmeChat", "observeLatestPrivateMessage cancelled roomId=$roomId code=${error.code} msg=${error.message}")
+            }
         }
         query.addChildEventListener(listener)
         awaitClose { runCatching { query.removeEventListener(listener) } }
@@ -1960,9 +2035,10 @@ class TellmeRepository(
             ?: snapshot.child("type").getValue(String::class.java)
             ?: "AUDIO"
         val statusRaw = snapshot.child("status").getValue(String::class.java).orEmpty()
-        val createdAtVal = snapshot.child("createdAt").getValue(Long::class.java)
-            ?: snapshot.child("createdAt").getValue(Double::class.java)?.toLong()
-            ?: 0L
+        val serverCreatedAt = snapshot.readLong("serverCreatedAt", 0L)
+        val localCreatedAt = snapshot.readLong("createdAt", 0L)
+        val createdAtVal = serverCreatedAt.takeIf { it > 0L } ?: localCreatedAt
+        val endReason = snapshot.readStr("endReason")
 
         return VoipCallSession(
             callId = callId,
@@ -1978,7 +2054,8 @@ class TellmeRepository(
             calleeFoto = snapshot.child("calleeFoto").getValue(String::class.java).orEmpty(),
             callType = VoipCallType.fromWire(typeRaw),
             status = VoipCallStatus.fromWire(statusRaw),
-            createdAt = createdAtVal
+            createdAt = createdAtVal,
+            endReason = endReason
         )
     }
 
@@ -2010,10 +2087,14 @@ class TellmeRepository(
                 )
             }
 
+            if (isBlockedEitherWay(caller.uid, callee.uid)) {
+                return@withContext Result.failure(IllegalStateException("Panggilan tidak dapat terhubung (diblokir)"))
+            }
+
             val roomId = PinGenerator.buildPrivateRoomId(caller.uid, callee.uid)
             val callId = presetCallId?.takeIf { it.isNotBlank() }
                 ?: "call_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
-            val createdAt = System.currentTimeMillis()
+            val createdAt = serverNowMillis()
 
             val session = VoipCallSession(
                 callId = callId,
@@ -2041,7 +2122,9 @@ class TellmeRepository(
                 "type" to session.callType.name,
                 "callType" to session.callType.name,
                 "status" to session.status.name,
-                "createdAt" to session.createdAt
+                "createdAt" to session.createdAt,
+                "serverCreatedAt" to ServerValue.TIMESTAMP,
+                "endReason" to ""
             )
 
             val callRef = activeDb.getReference("voip_calls").child(callId)
@@ -2050,18 +2133,12 @@ class TellmeRepository(
 
             val incomingRef = activeDb.getReference("users").child(callee.uid).child("incoming_call")
             logCallDebug(incomingRef, activeDb)
-            runCatching {
-                incomingRef.setValue(callId).awaitResult()
-            }.onFailure { err ->
-                val msg = "CALL DEBUG secondary incoming_call write failed path=${incomingRef.path} error=${err.message}"
-                Log.w("TellmeCall", msg, err)
-                println(msg)
-            }
+            incomingRef.setValue(callId).awaitResult()
+            Log.d("TellmeCall", "initiateVoipCall OK callId=$callId roomId=$roomId caller=${caller.uid} callee=${callee.uid} type=$callType")
             Result.success(session)
         } catch (e: Exception) {
             val msg = "CALL DEBUG initiateVoipCall failed error=${e.message}"
             Log.e("TellmeCall", msg, e)
-            println(msg)
             Result.failure(e)
         }
     }
@@ -2074,14 +2151,14 @@ class TellmeRepository(
                 }
                 val activeDb = databaseOrNull() ?: return@withContext Result.success(null)
                 val incomingSnap = activeDb.getReference("users").child(myUid).child("incoming_call").get().awaitResult()
-                val callId = incomingSnap.getValue(String::class.java)?.trim().orEmpty()
+                val callId = readIncomingCallId(incomingSnap)
                 if (callId.isBlank()) return@withContext Result.success(null)
 
                 val session = fetchCallSession(callId).getOrNull()
                 if (session == null ||
                     session.status == VoipCallStatus.ENDED ||
                     session.status == VoipCallStatus.DECLINED ||
-                    (System.currentTimeMillis() - session.createdAt > 90_000L && session.status == VoipCallStatus.RINGING)
+                    (!isCallSessionFresh(session) && session.status == VoipCallStatus.RINGING)
                 ) {
                     runCatching {
                         activeDb.getReference("users").child(myUid).child("incoming_call").removeValue()
@@ -2090,6 +2167,7 @@ class TellmeRepository(
                 }
                 Result.success(session)
             } catch (e: Exception) {
+                Log.e("TellmeCall", "fetchIncomingCall failed uid=$myUid: ${e.message}", e)
                 Result.failure(e)
             }
         }
@@ -2104,13 +2182,15 @@ class TellmeRepository(
                 val snapshot = activeDb.getReference("voip_calls").child(callId).get().awaitResult()
                 Result.success(parseCallSnapshot(snapshot))
             } catch (e: Exception) {
+                Log.e("TellmeCall", "fetchCallSession failed callId=$callId: ${e.message}", e)
                 Result.failure(e)
             }
         }
 
     suspend fun updateCallStatus(
         session: VoipCallSession,
-        newStatus: VoipCallStatus
+        newStatus: VoipCallStatus,
+        endReason: String = ""
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             if (runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull() == null) {
@@ -2119,14 +2199,24 @@ class TellmeRepository(
             val activeDb = databaseOrNull()
                 ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
 
+            val updates = hashMapOf<String, Any>("status" to newStatus.name)
+            if (endReason.isNotBlank()) {
+                updates["endReason"] = endReason
+            } else if (newStatus == VoipCallStatus.DECLINED) {
+                updates["endReason"] = "DECLINED"
+            }
+
             activeDb.getReference("voip_calls")
                 .child(session.callId)
-                .updateChildren(mapOf("status" to newStatus.name))
+                .updateChildren(updates)
                 .awaitResult()
+            Log.d("TellmeCall", "updateCallStatus OK callId=${session.callId} status=$newStatus reason=$endReason")
 
             if (newStatus == VoipCallStatus.ENDED || newStatus == VoipCallStatus.DECLINED) {
                 runCatching {
                     activeDb.getReference("users").child(session.calleeUid).child("incoming_call").removeValue()
+                }.onFailure { err ->
+                    Log.w("TellmeCall", "remove incoming_call failed callId=${session.callId}: ${err.message}")
                 }
                 runCatching {
                     activeDb.getReference("voip_audio").child(session.callId).removeValue()
@@ -2137,6 +2227,7 @@ class TellmeRepository(
             }
             Result.success(Unit)
         } catch (e: Exception) {
+            Log.e("TellmeCall", "updateCallStatus FAILED callId=${session.callId} status=$newStatus: ${e.message}", e)
             Result.failure(e)
         }
     }
@@ -2149,6 +2240,13 @@ class TellmeRepository(
                 .child(callId)
                 .child(senderUid)
                 .setValue(mapOf("seq" to seq, "data" to encryptedPayload))
+                .addOnFailureListener { err ->
+                    val now = System.currentTimeMillis()
+                    if (now - lastFrameErrorLogAtMs > 5_000L) {
+                        lastFrameErrorLogAtMs = now
+                        Log.w("TellmeCall", "pushVoipAudioFrame failed callId=$callId: ${err.message}")
+                    }
+                }
         }
     }
 
@@ -2386,7 +2484,15 @@ class TellmeRepository(
                 val enc = rawValue.optString("enc", "")
                 if (TellmeCrypto.isEncrypted(enc)) {
                     val dec = TellmeCrypto.decryptText(enc, TellmeCrypto.privateRoomScope(roomId))
-                    runCatching { JSONObject(dec) }.getOrNull() ?: return null
+                    if (dec.isBlank()) {
+                        Log.e("TellmeChat", "parsePrivateEntry decrypt FAILED roomId=$roomId msgId=$key")
+                        return null
+                    }
+                    runCatching { JSONObject(dec) }
+                        .onFailure { err ->
+                            Log.e("TellmeChat", "parsePrivateEntry JSON parse FAILED roomId=$roomId msgId=$key: ${err.message}")
+                        }
+                        .getOrNull() ?: return null
                 } else {
                     rawValue
                 }

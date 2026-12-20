@@ -296,7 +296,7 @@ fun WhatsAppBubbleItem(
     deliveryState: MessageDeliveryState = when {
         isFailed -> MessageDeliveryState.FAILED
         isPending -> MessageDeliveryState.PENDING
-        else -> MessageDeliveryState.DELIVERED_DOUBLE_GRAY
+        else -> MessageDeliveryState.SENT_OFFLINE_SINGLE
     },
     canDeleteForEveryone: Boolean = isMine,
     isSelectionMode: Boolean = false,
@@ -657,7 +657,7 @@ fun WhatsAppBubbleItem(
                             Spacer(modifier = Modifier.width(4.dp))
                             val effectiveState = when {
                                 isFailed -> MessageDeliveryState.FAILED
-                                isPending && deliveryState != MessageDeliveryState.SENT_OFFLINE_SINGLE -> MessageDeliveryState.PENDING
+                                isPending -> MessageDeliveryState.PENDING
                                 else -> deliveryState
                             }
                             when (effectiveState) {

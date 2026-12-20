@@ -98,7 +98,8 @@ data class VoipCallSession(
     val calleeFoto: String = "",
     val callType: VoipCallType = VoipCallType.AUDIO,
     val status: VoipCallStatus = VoipCallStatus.NONE,
-    val createdAt: Long = 0L
+    val createdAt: Long = 0L,
+    val endReason: String = ""
 ) {
     fun peerUid(myUid: String): String = if (myUid == callerUid) calleeUid else callerUid
     fun peerName(myUid: String): String = if (myUid == callerUid) calleeName else callerName
@@ -136,6 +137,14 @@ enum class MessageDeliveryState {
     READ_DOUBLE_BLUE
 }
 
+/**
+ * Honest WhatsApp-style delivery state:
+ * - FAILED: server rejected write or failed after retry
+ * - PENDING: still queued locally / waiting for server ack (clock icon)
+ * - SENT_OFFLINE_SINGLE: confirmed saved on Firebase server (1 gray tick)
+ * - DELIVERED_DOUBLE_GRAY: ONLY when recipient device explicitly wrote lastDelivered >= messageTs (2 gray ticks)
+ * - READ_DOUBLE_BLUE: ONLY when recipient device explicitly wrote lastRead >= messageTs (2 blue ticks)
+ */
 fun resolveMessageDeliveryState(
     isPending: Boolean,
     messageTs: Long,
@@ -150,7 +159,7 @@ fun resolveMessageDeliveryState(
     if (recipientLastReadTs > 0L && effectiveTs <= recipientLastReadTs) {
         return MessageDeliveryState.READ_DOUBLE_BLUE
     }
-    if (recipientVisibleOnline || (recipientLastDeliveredTs > 0L && effectiveTs <= recipientLastDeliveredTs)) {
+    if (recipientLastDeliveredTs > 0L && effectiveTs <= recipientLastDeliveredTs) {
         return MessageDeliveryState.DELIVERED_DOUBLE_GRAY
     }
     return MessageDeliveryState.SENT_OFFLINE_SINGLE
@@ -196,7 +205,20 @@ object PinGenerator {
     }
 
     fun buildPrivateRoomId(uidA: String, uidB: String): String {
-        return listOf(uidA, uidB).sorted().joinToString("_")
+        return listOf(uidA.trim(), uidB.trim()).sorted().joinToString("_")
+    }
+
+    fun extractPeerUid(myUid: String, roomId: String): String? {
+        val cleanMy = myUid.trim()
+        val cleanRoom = roomId.trim()
+        if (cleanMy.isEmpty() || cleanRoom.isEmpty()) return null
+        return when {
+            cleanRoom.startsWith("${cleanMy}_") ->
+                cleanRoom.removePrefix("${cleanMy}_").takeIf { it.isNotBlank() && it != cleanMy }
+            cleanRoom.endsWith("_${cleanMy}") ->
+                cleanRoom.removeSuffix("_${cleanMy}").takeIf { it.isNotBlank() && it != cleanMy }
+            else -> null
+        }
     }
 }
 
