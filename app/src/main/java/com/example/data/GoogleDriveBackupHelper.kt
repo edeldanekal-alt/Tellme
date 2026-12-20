@@ -102,9 +102,11 @@ object GoogleDriveBackupHelper {
 
     suspend fun uploadEncryptedBackup(
         accessToken: String,
-        encryptedPayloadJson: String
+        encryptedPayloadJson: String,
+        onProgress: (Float, String) -> Unit = { _, _ -> }
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
+            onProgress(0.05f, "Memeriksa Google Drive…")
             val existingFileId = findExistingBackupFileId(accessToken)
             val boundary = "tellme_drive_boundary_${System.currentTimeMillis()}"
             val metadataJson = if (existingFileId == null) {
@@ -119,7 +121,7 @@ object GoogleDriveBackupHelper {
                 }.toString()
             }
 
-            val multipartBody = buildString {
+            val payloadBytes = buildString {
                 append("--$boundary\r\n")
                 append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
                 append(metadataJson)
@@ -127,7 +129,33 @@ object GoogleDriveBackupHelper {
                 append("Content-Type: application/json; charset=UTF-8\r\n\r\n")
                 append(encryptedPayloadJson)
                 append("\r\n--$boundary--")
-            }.toRequestBody("multipart/related; boundary=$boundary".toMediaType())
+            }.toByteArray(Charsets.UTF_8)
+
+            val mediaType = "multipart/related; boundary=$boundary".toMediaType()
+            val totalBytes = payloadBytes.size.toLong().coerceAtLeast(1L)
+            val multipartBody = object : okhttp3.RequestBody() {
+                override fun contentType() = mediaType
+                override fun contentLength() = totalBytes
+                override fun writeTo(sink: okio.BufferedSink) {
+                    var written = 0L
+                    val chunkSize = 8192
+                    var offset = 0
+                    var lastReportPct = -1
+                    while (offset < payloadBytes.size) {
+                        val len = minOf(chunkSize, payloadBytes.size - offset)
+                        sink.write(payloadBytes, offset, len)
+                        offset += len
+                        written += len
+                        val fraction = written.toFloat() / totalBytes.toFloat()
+                        val pct = (fraction * 100f).toInt()
+                        if (pct != lastReportPct && (pct % 2 == 0 || written == totalBytes)) {
+                            lastReportPct = pct
+                            onProgress(fraction.coerceIn(0.08f, 0.96f), "Mengunggah ke Google Drive…")
+                        }
+                    }
+                    sink.flush()
+                }
+            }
 
             val url = if (existingFileId == null) {
                 "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
@@ -144,21 +172,27 @@ object GoogleDriveBackupHelper {
                 reqBuilder.patch(multipartBody).build()
             }
 
+            onProgress(0.10f, "Mengunggah ke Google Drive…")
             client.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val errText = resp.body?.string().orEmpty()
                     throw IOException(parseDriveErrorMessage(resp.code, errText, "Gagal mengunggah backup Google Drive"))
                 }
             }
+            onProgress(1f, "Backup selesai")
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
-    suspend fun downloadEncryptedBackup(accessToken: String): Result<String> =
+    suspend fun downloadEncryptedBackup(
+        accessToken: String,
+        onProgress: (Float, String) -> Unit = { _, _ -> }
+    ): Result<String> =
         withContext(Dispatchers.IO) {
             try {
+                onProgress(0.05f, "Mencari file backup di Google Drive…")
                 val fileId = findExistingBackupFileId(accessToken)
                     ?: return@withContext Result.failure(
                         NoSuchElementException("Belum ada file backup Tellme di Google Drive Anda")
@@ -170,15 +204,41 @@ object GoogleDriveBackupHelper {
                     .get()
                     .build()
 
+                onProgress(0.15f, "Mengunduh backup terenkripsi…")
                 client.newCall(request).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         val errText = resp.body?.string().orEmpty()
                         throw IOException(parseDriveErrorMessage(resp.code, errText, "Gagal mengunduh backup Google Drive"))
                     }
-                    val content = resp.body?.string().orEmpty()
+                    val body = resp.body ?: throw IllegalStateException("File backup Google Drive kosong")
+                    val totalBytes = body.contentLength()
+                    val output = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(8192)
+                    var totalRead = 0L
+                    var lastReportPct = -1
+                    body.byteStream().use { input ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            totalRead += read
+                            if (totalBytes > 0L) {
+                                val fraction = totalRead.toFloat() / totalBytes.toFloat()
+                                val pct = (fraction * 100f).toInt()
+                                if (pct != lastReportPct && (pct % 3 == 0 || totalRead >= totalBytes)) {
+                                    lastReportPct = pct
+                                    onProgress(fraction.coerceIn(0.15f, 0.95f), "Mengunduh backup terenkripsi…")
+                                }
+                            } else {
+                                onProgress(0.55f, "Mengunduh backup terenkripsi…")
+                            }
+                        }
+                    }
+                    val content = output.toString(Charsets.UTF_8.name())
                     if (content.isBlank()) {
                         throw IllegalStateException("File backup Google Drive kosong")
                     }
+                    onProgress(1f, "Unduhan selesai")
                     Result.success(content)
                 }
             } catch (e: Exception) {

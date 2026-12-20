@@ -54,6 +54,26 @@ class TellmeRepository(
         const val NO_CONNECTION_TEXT = "No connection"
         private const val PROFILE_CACHE_TTL_MS = 20_000L
 
+        private val cancelledCallIds: MutableSet<String> =
+            java.util.Collections.synchronizedSet(linkedSetOf())
+
+        fun markCallCancelledLocally(callId: String) {
+            val clean = callId.trim()
+            if (clean.isEmpty()) return
+            synchronized(cancelledCallIds) {
+                if (cancelledCallIds.size > 200) {
+                    val first = cancelledCallIds.firstOrNull()
+                    if (first != null) cancelledCallIds.remove(first)
+                }
+                cancelledCallIds.add(clean)
+            }
+        }
+
+        fun isCallCancelledLocally(callId: String): Boolean {
+            val clean = callId.trim()
+            return clean.isNotEmpty() && cancelledCallIds.contains(clean)
+        }
+
         fun isConnectionError(error: Throwable?): Boolean {
             var cur: Throwable? = error
             var depth = 0
@@ -1471,26 +1491,24 @@ class TellmeRepository(
                 "v" to 2
             )
             Log.d("TellmeChat", "enqueuePrivateMessage roomId=$roomId msgId=$presetMessageId sender=$myUid receiver=$friendUid")
-            val handler = android.os.Handler(android.os.Looper.getMainLooper())
-            val backoffMs = longArrayOf(1_200L, 3_000L, 7_000L, 15_000L)
-            fun attemptSend(attempt: Int) {
-                msgRef.setValue(payload)
-                    .addOnSuccessListener {
-                        Log.d("TellmeChat", "private_chat ACK OK roomId=$roomId msgId=$presetMessageId attempt=$attempt")
-                        reportResult(true, null)
-                    }
-                    .addOnFailureListener { err ->
-                        val errMsg = err.message.orEmpty()
-                        Log.e("TellmeChat", "private_chat setValue attempt=$attempt FAILED roomId=$roomId msgId=$presetMessageId err=$errMsg", err)
-                        val isPermDenied = errMsg.contains("Permission denied", ignoreCase = true)
-                        if (!isPermDenied && attempt < backoffMs.size) {
-                            handler.postDelayed({ attemptSend(attempt + 1) }, backoffMs[attempt])
-                        } else {
-                            reportResult(false, if (isPermDenied) "Akses ditolak server" else errMsg.ifBlank { "Gagal mengirim pesan" })
-                        }
-                    }
+            // Firebase RTDB disk persistence queues writes offline automatically and delivers immediately once online.
+            msgRef.setValue(payload)
+                .addOnSuccessListener {
+                    Log.d("TellmeChat", "private_chat ACK OK roomId=$roomId msgId=$presetMessageId")
+                    reportResult(true, null)
+                }
+                .addOnFailureListener { err ->
+                    val errMsg = err.message.orEmpty()
+                    Log.e("TellmeChat", "private_chat setValue FAILED roomId=$roomId msgId=$presetMessageId err=$errMsg", err)
+                    val isPermDenied = errMsg.contains("Permission denied", ignoreCase = true)
+                    reportResult(false, if (isPermDenied) "Akses ditolak server" else errMsg.ifBlank { "Gagal mengirim pesan" })
+                }
+
+            // Update recent-chat metadata in parallel so Recent Chats reorders instantly on both devices.
+            runCatching {
+                database.getReference("private_chat_meta").child(roomId)
+                    .child("lastMessageTs").setValue(ServerValue.TIMESTAMP)
             }
-            attemptSend(0)
 
             if (presetMessageId.isNotBlank() && friendUid != myUid) {
                 runCatching {
@@ -1837,7 +1855,7 @@ class TellmeRepository(
         if (myUid.isBlank()) return
         runCatching { db.getReference("users").child(myUid).keepSynced(true) }
         runCatching { db.getReference("users").child(myUid).child("friends").keepSynced(true) }
-        friendUids.distinct().take(40).forEach { friendUid ->
+        friendUids.distinct().take(20).forEach { friendUid ->
             if (friendUid.isNotBlank() && friendUid != myUid) {
                 runCatching { db.getReference("users").child(friendUid).keepSynced(true) }
                 val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
@@ -2158,7 +2176,8 @@ class TellmeRepository(
         caller: TellmeUser,
         callee: TellmeUser,
         callType: VoipCallType = VoipCallType.AUDIO,
-        presetCallId: String? = null
+        presetCallId: String? = null,
+        skipServerBlockCheck: Boolean = false
     ): Result<VoipCallSession> = withContext(Dispatchers.IO) {
         try {
             val activeDb = databaseOrNull()
@@ -2171,13 +2190,19 @@ class TellmeRepository(
                 )
             }
 
-            if (isBlockedEitherWay(caller.uid, callee.uid)) {
+            if (!skipServerBlockCheck && isBlockedEitherWay(caller.uid, callee.uid)) {
                 return@withContext Result.failure(IllegalStateException("Panggilan tidak dapat terhubung (diblokir)"))
             }
 
             val roomId = PinGenerator.buildPrivateRoomId(caller.uid, callee.uid)
             val callId = presetCallId?.takeIf { it.isNotBlank() }
                 ?: "call_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+
+            if (isCallCancelledLocally(callId)) {
+                Log.d("TellmeCall", "initiateVoipCall aborted BEFORE write (caller hung up) callId=$callId")
+                return@withContext Result.failure(IllegalStateException("Panggilan dibatalkan"))
+            }
+
             val createdAt = serverNowMillis()
 
             val session = VoipCallSession(
@@ -2212,17 +2237,37 @@ class TellmeRepository(
             )
 
             val callRef = activeDb.getReference("voip_calls").child(callId)
-            logCallDebug(callRef, activeDb)
-            callRef.setValue(payload).awaitResult()
-
-            // WebRTC signaling root at calls/{callId} (Firebase used ONLY for signaling, never media)
             val signalRef = activeDb.getReference("calls").child(callId)
-            runCatching { signalRef.updateChildren(payload).awaitResult() }
-                .onFailure { err -> Log.w("TellmeWebRTC", "calls/$callId metadata mirror failed: ${err.message}") }
-
             val incomingRef = activeDb.getReference("users").child(callee.uid).child("incoming_call")
+            logCallDebug(callRef, activeDb)
             logCallDebug(incomingRef, activeDb)
-            incomingRef.setValue(callId).awaitResult()
+
+            // Write voip_calls, calls signaling mirror, and incoming_call in PARALLEL for <1s ring latency.
+            // Re-check cancellation guard before and immediately after so a quick hangup never causes ghost ringing.
+            coroutineScope {
+                val writeVoip = async { callRef.setValue(payload).awaitResult() }
+                val writeSignal = async {
+                    runCatching { signalRef.updateChildren(payload).awaitResult() }
+                        .onFailure { err -> Log.w("TellmeWebRTC", "calls/$callId metadata mirror failed: ${err.message}") }
+                }
+                val writeIncoming = async {
+                    if (!isCallCancelledLocally(callId)) {
+                        incomingRef.setValue(callId).awaitResult()
+                    }
+                }
+                writeVoip.await()
+                writeSignal.await()
+                writeIncoming.await()
+            }
+
+            if (isCallCancelledLocally(callId)) {
+                Log.d("TellmeCall", "initiateVoipCall cancelled MID-FLIGHT, cleaning up callId=$callId")
+                runCatching { incomingRef.removeValue() }
+                runCatching { callRef.updateChildren(mapOf("status" to VoipCallStatus.ENDED.name, "endReason" to "HANGUP")) }
+                runCatching { signalRef.updateChildren(mapOf("status" to VoipCallStatus.ENDED.name, "endReason" to "HANGUP")) }
+                return@withContext Result.failure(IllegalStateException("Panggilan dibatalkan"))
+            }
+
             Log.d("TellmeCall", "initiateVoipCall OK callId=$callId roomId=$roomId caller=${caller.uid} callee=${callee.uid} type=$callType")
             Result.success(session)
         } catch (e: Exception) {
@@ -2295,21 +2340,34 @@ class TellmeRepository(
                 updates["endReason"] = "DECLINED"
             }
 
-            activeDb.getReference("voip_calls")
-                .child(session.callId)
-                .updateChildren(updates)
-                .awaitResult()
-            runCatching {
-                activeDb.getReference("calls").child(session.callId).updateChildren(updates)
-            }
-            Log.d("TellmeCall", "updateCallStatus OK callId=${session.callId} status=$newStatus reason=$endReason")
-
             if (newStatus == VoipCallStatus.ENDED || newStatus == VoipCallStatus.DECLINED) {
+                markCallCancelledLocally(session.callId)
+                // Remove incoming_call immediately in parallel so callee stops ringing without waiting
                 runCatching {
                     activeDb.getReference("users").child(session.calleeUid).child("incoming_call").removeValue()
                 }.onFailure { err ->
                     Log.w("TellmeCall", "remove incoming_call failed callId=${session.callId}: ${err.message}")
                 }
+            }
+
+            coroutineScope {
+                val u1 = async {
+                    activeDb.getReference("voip_calls")
+                        .child(session.callId)
+                        .updateChildren(updates)
+                        .awaitResult()
+                }
+                val u2 = async {
+                    runCatching {
+                        activeDb.getReference("calls").child(session.callId).updateChildren(updates).awaitResult()
+                    }
+                }
+                u1.await()
+                u2.await()
+            }
+            Log.d("TellmeCall", "updateCallStatus OK callId=${session.callId} status=$newStatus reason=$endReason")
+
+            if (newStatus == VoipCallStatus.ENDED || newStatus == VoipCallStatus.DECLINED) {
                 // Clean up ephemeral signaling candidates once call ends
                 runCatching {
                     activeDb.getReference("calls").child(session.callId).child("callerCandidates").removeValue()
@@ -2920,14 +2978,19 @@ class TellmeRepository(
     // ENCRYPTED CLOUD BACKUP & RESTORE PAYLOAD (FOR GOOGLE DRIVE - SDK)
     // =====================================================================
 
-    suspend fun exportCloudBackupPayload(myUid: String): Result<String> =
+    suspend fun exportCloudBackupPayload(
+        myUid: String,
+        onProgress: (Float, String) -> Unit = { _, _ -> }
+    ): Result<String> =
         withContext(Dispatchers.IO) {
             try {
                 require(myUid.isNotBlank()) { "User belum login" }
+                onProgress(0.05f, "Membaca profil & daftar teman…")
                 val database = requireDatabase()
                 val userSnap = database.getReference("users").child(myUid).get().awaitResult()
                 val userObj = snapshotToJsonObject(userSnap) ?: JSONObject()
 
+                onProgress(0.18f, "Membaca riwayat chat umum…")
                 val publicSnap = runCatching {
                     database.getReference("chat-umum").get().awaitResult()
                 }.getOrNull()
@@ -2954,13 +3017,19 @@ class TellmeRepository(
                     .map { peerUid -> PinGenerator.buildPrivateRoomId(myUid, peerUid) }
                     .distinct()
 
+                onProgress(0.32f, "Membaca ${roomIds.size} ruang chat pribadi…")
                 val privateChatsObj = JSONObject()
+                val doneRooms = java.util.concurrent.atomic.AtomicInteger(0)
+                val totalRooms = roomIds.size.coerceAtLeast(1)
                 val roomPairs = coroutineScope {
                     roomIds.map { roomId ->
                         async {
                             val roomSnap = runCatching {
                                 database.getReference("private_chat").child(roomId).get().awaitResult()
                             }.getOrNull()
+                            val completed = doneRooms.incrementAndGet()
+                            val frac = 0.32f + 0.45f * (completed.toFloat() / totalRooms.toFloat())
+                            onProgress(frac, "Mengumpulkan chat ($completed/${roomIds.size})…")
                             roomId to roomSnap?.let(::snapshotToJsonObject)
                         }
                     }.awaitAll()
@@ -2971,6 +3040,7 @@ class TellmeRepository(
                     }
                 }
 
+                onProgress(0.84f, "Mengenkripsi data backup AES-256…")
                 val plainBackup = JSONObject().apply {
                     put("uid", myUid)
                     put("exportedAt", System.currentTimeMillis())
@@ -2990,6 +3060,7 @@ class TellmeRepository(
                     put("enc", TellmeCrypto.encryptText(plainBackup, TellmeCrypto.backupScope(myUid)))
                 }.toString()
 
+                onProgress(1f, "Siap diunggah")
                 Result.success(encryptedEnvelope)
             } catch (e: Exception) {
                 Result.failure(e)
@@ -2998,10 +3069,12 @@ class TellmeRepository(
 
     suspend fun restoreCloudBackupPayload(
         myUid: String,
-        rawEnvelopeJson: String
+        rawEnvelopeJson: String,
+        onProgress: (Float, String) -> Unit = { _, _ -> }
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             require(myUid.isNotBlank()) { "User belum login" }
+            onProgress(0.08f, "Mendekripsi file backup AES-256…")
             val database = requireDatabase()
             val envelope = JSONObject(rawEnvelopeJson)
             val enc = envelope.optString("enc", "")
@@ -3028,6 +3101,7 @@ class TellmeRepository(
             var restoredPrivateRooms = 0
             val userRef = database.getReference("users").child(myUid)
 
+            onProgress(0.24f, "Memulihkan kontak & preferensi…")
             val friendsObj = backup.optJSONObject("friends")
             if (friendsObj != null && friendsObj.length() > 0) {
                 userRef.child("friends").updateChildren(jsonObjectToMap(friendsObj)).awaitResult()
@@ -3057,6 +3131,7 @@ class TellmeRepository(
                 userRef.child("call_logs").updateChildren(jsonObjectToMap(callLogsObj)).awaitResult()
             }
 
+            onProgress(0.42f, "Memulihkan chat umum…")
             val publicObj = backup.optJSONObject("publicChat")
             if (publicObj != null && publicObj.length() > 0) {
                 val filteredPublic = JSONObject()
@@ -3077,9 +3152,12 @@ class TellmeRepository(
 
             val privateChats = backup.optJSONObject("privateChats")
             if (privateChats != null) {
+                val totalRooms = privateChats.length().coerceAtLeast(1)
+                var processed = 0
                 val iter = privateChats.keys()
                 while (iter.hasNext()) {
                     val roomId = iter.next()
+                    processed++
                     if (isParticipant(myUid, roomId)) {
                         val roomData = privateChats.optJSONObject(roomId)
                         if (roomData != null && roomData.length() > 0) {
@@ -3099,9 +3177,12 @@ class TellmeRepository(
                             }
                         }
                     }
+                    val frac = 0.45f + 0.50f * (processed.toFloat() / totalRooms.toFloat())
+                    onProgress(frac, "Memulihkan chat ($processed/$totalRooms)…")
                 }
             }
 
+            onProgress(1f, "Restore selesai")
             Result.success(
                 "Restore berhasil ($restoredPublic data & $restoredPrivateRooms ruang chat pribadi)"
             )

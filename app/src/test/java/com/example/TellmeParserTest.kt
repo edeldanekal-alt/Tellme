@@ -596,5 +596,16 @@ class TellmeParserTest {
         assertEquals("alice", custom.username)
         assertEquals("secret", custom.credential)
     }
+
+    @Test
+    fun `markCallCancelledLocally guards against ghost ringing for cancelled call ids`() {
+        val callId = "call_test_cancel_guard_123"
+        assertFalse(com.example.data.TellmeRepository.isCallCancelledLocally(callId))
+        com.example.data.TellmeRepository.markCallCancelledLocally(callId)
+        assertTrue(com.example.data.TellmeRepository.isCallCancelledLocally(callId))
+        assertFalse(com.example.data.TellmeRepository.isCallCancelledLocally("call_other_999"))
+        assertFalse(com.example.data.TellmeRepository.isCallCancelledLocally("   "))
+    }
 }
+
 

@@ -9,6 +9,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -59,6 +61,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -127,6 +130,8 @@ fun SettingsScreen(
     appLockConfig: AppLockConfig,
     blockedUsers: List<TellmeUser>,
     isDriveBusy: Boolean,
+    driveProgress: Float = 0f,
+    driveProgressLabel: String = "",
     driveStatusMessage: String?,
     lastBackupMillis: Long,
     onSelectRingtone: (TellmeRingtone) -> Unit,
@@ -536,6 +541,60 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                 color = TellmeSendGreen
                             )
+                        }
+
+                        if (isDriveBusy || (driveProgress >= 1f && !driveStatusMessage.isNullOrBlank())) {
+                            val targetProgress = if (driveProgress > 0f) driveProgress.coerceIn(0f, 1f) else 0.04f
+                            val animatedProgress by animateFloatAsState(
+                                targetValue = targetProgress,
+                                animationSpec = tween(durationMillis = 220),
+                                label = "drive_progress_anim"
+                            )
+                            val pct = (animatedProgress * 100f).toInt().coerceIn(0, 100)
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = TellmeThemeColors.softMint.copy(alpha = 0.7f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_drive_progress_container")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = driveProgressLabel.ifBlank { "Memproses backup Google Drive…" },
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = TellmeThemeColors.textPrimary,
+                                            maxLines = 1,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "$pct%",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = TellmeSendGreen,
+                                            modifier = Modifier.testTag("settings_drive_progress_percent")
+                                        )
+                                    }
+                                    LinearProgressIndicator(
+                                        progress = { animatedProgress },
+                                        color = TellmeSendGreen,
+                                        trackColor = TellmeSendGreen.copy(alpha = 0.20f),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(8.dp)
+                                            .clip(RoundedCornerShape(99.dp))
+                                            .testTag("settings_drive_progress_bar")
+                                    )
+                                }
+                            }
                         }
 
                         if (!driveStatusMessage.isNullOrBlank()) {

@@ -638,6 +638,8 @@ class MainActivity : ComponentActivity() {
                                 appLockConfig = uiState.appLockConfig,
                                 blockedUsers = uiState.blockedUsers,
                                 isDriveBusy = uiState.isDriveBusy,
+                                driveProgress = uiState.driveProgress,
+                                driveProgressLabel = uiState.driveProgressLabel,
                                 driveStatusMessage = uiState.driveStatusMessage,
                                 lastBackupMillis = uiState.lastBackupMillis,
                                 onSelectRingtone = viewModel::selectRingtone,

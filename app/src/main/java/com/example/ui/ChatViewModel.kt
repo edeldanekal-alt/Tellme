@@ -46,6 +46,7 @@ import com.example.data.resolveMessageDeliveryState
 import com.example.notifications.CallNotificationDismissReceiver
 import com.example.notifications.TellmeNotificationHelper
 import com.example.notifications.TellmeSoundPlayer
+import com.example.notifications.TellmeTransferService
 import com.example.voip.TellmeWebRtcEngine
 import com.example.voip.VoipNetworkQuality
 import com.google.firebase.auth.FirebaseAuth
@@ -127,6 +128,8 @@ data class TellmeUiState(
 
     // Google Drive Cloud Backup & Restore
     val isDriveBusy: Boolean = false,
+    val driveProgress: Float = 0f,
+    val driveProgressLabel: String = "",
     val driveStatusMessage: String? = null,
     val lastBackupMillis: Long = 0L,
 
@@ -368,32 +371,45 @@ class ChatViewModel @JvmOverloads constructor(
             }
         }
 
+        // Fast splash dismissal (cached UI appears immediately instead of blocking 2.1s)
         viewModelScope.launch {
-            delay(2100L)
+            delay(200L)
             _uiState.update { it.copy(showSplash = false) }
         }
 
-        // Lightweight sync loop for typing/read receipts & VoIP backup alongside Firebase SDK listeners
+        // Lightweight loop: only refreshes active group room or active call backup alongside realtime Firebase listeners.
+        // Friendlist polling removed (handled by realtime observeFriendsSignal). Presence heartbeat runs every 60s while foregrounded.
         viewModelScope.launch {
+            var lastPresenceHeartbeatMs = System.currentTimeMillis()
             while (isActive) {
                 val state = _uiState.value
                 val user = state.currentUser
                 if (user != null && !state.showProfileCreatedBanner) {
-                    pollTick++
-                    // Private chat uses dedicated real-time ChildEventListener (no polling!).
                     val activeGroup = state.activeGroup
                     if (activeGroup != null) {
                         refreshGroupMessages(user, activeGroup)
                     }
-                    if (pollTick % 7 == 0) {
-                        refreshFriendsAndRequests(user.uid)
+                    if (state.activeCall != null) {
+                        pollVoipCallState(user)
                     }
-                    pollVoipCallState(user)
+                    val nowMs = System.currentTimeMillis()
+                    if (isAppInForeground && nowMs - lastPresenceHeartbeatMs >= 60_000L) {
+                        lastPresenceHeartbeatMs = nowMs
+                        viewModelScope.launch {
+                            runCatching {
+                                repository.updateStealthAndPresence(
+                                    uid = user.uid,
+                                    isOnline = true,
+                                    stealthMode = user.stealthMode
+                                )
+                            }
+                        }
+                    }
                 }
-                val delayMs = if (_uiState.value.activeGroup != null) {
-                    1500L
-                } else {
-                    2500L
+                val delayMs = when {
+                    _uiState.value.activeCall != null -> 2000L
+                    _uiState.value.activeGroup != null -> 2000L
+                    else -> 10_000L
                 }
                 delay(delayMs)
             }
@@ -834,6 +850,7 @@ class ChatViewModel @JvmOverloads constructor(
                 repository.keepSyncedCoreData(uid, cached.friends.map { it.uid })
                 _uiState.update {
                     it.copy(
+                        showSplash = false,
                         isProfileLoading = false,
                         currentUser = cached.user.copy(isOnline = initialValidated),
                         friends = cached.friends,
@@ -1159,30 +1176,68 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     fun setDriveStatusError(message: String) {
-        _uiState.update { it.copy(isDriveBusy = false, driveStatusMessage = message) }
+        _uiState.update {
+            it.copy(
+                isDriveBusy = false,
+                driveProgress = 0f,
+                driveProgressLabel = "",
+                driveStatusMessage = message
+            )
+        }
     }
 
     fun backupChatsToGoogleDrive(accessToken: String) {
         val user = _uiState.value.currentUser ?: return
         if (_uiState.value.isDriveBusy) return
+        val appCtx = getApplication<Application>().applicationContext
         _uiState.update {
             it.copy(
                 isDriveBusy = true,
-                driveStatusMessage = "Mengenkripsi & mengunggah backup ke Google Drive…"
+                driveProgress = 0.02f,
+                driveProgressLabel = "Menyiapkan backup…",
+                driveStatusMessage = "Menyiapkan & mengenkripsi backup di latar belakang…"
             )
         }
-        viewModelScope.launch {
-            val exportRes = repository.exportCloudBackupPayload(user.uid)
+        TellmeTransferService.launchTask(
+            context = appCtx,
+            title = "Backup Google Drive Tellme",
+            initialDetail = "Menyiapkan data…"
+        ) { reportServiceProgress ->
+            val exportRes = repository.exportCloudBackupPayload(user.uid) { frac, label ->
+                val mapped = (frac * 0.45f).coerceIn(0.02f, 0.45f)
+                reportServiceProgress(mapped, label)
+                _uiState.update {
+                    it.copy(
+                        driveProgress = mapped,
+                        driveProgressLabel = label
+                    )
+                }
+            }
             exportRes.fold(
                 onSuccess = { envelope ->
-                    val uploadRes = GoogleDriveBackupHelper.uploadEncryptedBackup(accessToken, envelope)
+                    val uploadRes = GoogleDriveBackupHelper.uploadEncryptedBackup(
+                        accessToken = accessToken,
+                        encryptedPayloadJson = envelope
+                    ) { frac, label ->
+                        val mapped = (0.45f + frac * 0.55f).coerceIn(0.45f, 0.99f)
+                        reportServiceProgress(mapped, label)
+                        _uiState.update {
+                            it.copy(
+                                driveProgress = mapped,
+                                driveProgressLabel = label
+                            )
+                        }
+                    }
                     uploadRes.fold(
                         onSuccess = {
                             val now = System.currentTimeMillis()
                             preferences.setLastBackupMillis(now)
+                            reportServiceProgress(1f, "Backup selesai")
                             _uiState.update {
                                 it.copy(
                                     isDriveBusy = false,
+                                    driveProgress = 1f,
+                                    driveProgressLabel = "Selesai",
                                     lastBackupMillis = now,
                                     driveStatusMessage = "Backup terenkripsi berhasil disimpan di Google Drive Anda.",
                                     toastFeedback = "Backup Google Drive berhasil"
@@ -1193,6 +1248,8 @@ class ChatViewModel @JvmOverloads constructor(
                             _uiState.update {
                                 it.copy(
                                     isDriveBusy = false,
+                                    driveProgress = 0f,
+                                    driveProgressLabel = "",
                                     driveStatusMessage = err.message ?: "Gagal mengunggah backup ke Google Drive"
                                 )
                             }
@@ -1203,6 +1260,8 @@ class ChatViewModel @JvmOverloads constructor(
                     _uiState.update {
                         it.copy(
                             isDriveBusy = false,
+                            driveProgress = 0f,
+                            driveProgressLabel = "",
                             driveStatusMessage = err.message ?: "Gagal menyiapkan data backup"
                         )
                     }
@@ -1214,17 +1273,45 @@ class ChatViewModel @JvmOverloads constructor(
     fun restoreChatsFromGoogleDrive(accessToken: String) {
         val user = _uiState.value.currentUser ?: return
         if (_uiState.value.isDriveBusy) return
+        val appCtx = getApplication<Application>().applicationContext
         _uiState.update {
             it.copy(
                 isDriveBusy = true,
-                driveStatusMessage = "Mengunduh & memulihkan backup dari Google Drive…"
+                driveProgress = 0.02f,
+                driveProgressLabel = "Menghubungkan ke Google Drive…",
+                driveStatusMessage = "Mengunduh & memulihkan backup di latar belakang…"
             )
         }
-        viewModelScope.launch {
-            val downloadRes = GoogleDriveBackupHelper.downloadEncryptedBackup(accessToken)
+        TellmeTransferService.launchTask(
+            context = appCtx,
+            title = "Restore Google Drive Tellme",
+            initialDetail = "Mencari file backup…"
+        ) { reportServiceProgress ->
+            val downloadRes = GoogleDriveBackupHelper.downloadEncryptedBackup(accessToken) { frac, label ->
+                val mapped = (frac * 0.45f).coerceIn(0.02f, 0.45f)
+                reportServiceProgress(mapped, label)
+                _uiState.update {
+                    it.copy(
+                        driveProgress = mapped,
+                        driveProgressLabel = label
+                    )
+                }
+            }
             downloadRes.fold(
                 onSuccess = { encryptedJson ->
-                    val restoreRes = repository.restoreCloudBackupPayload(user.uid, encryptedJson)
+                    val restoreRes = repository.restoreCloudBackupPayload(
+                        myUid = user.uid,
+                        rawEnvelopeJson = encryptedJson
+                    ) { frac, label ->
+                        val mapped = (0.45f + frac * 0.55f).coerceIn(0.45f, 0.99f)
+                        reportServiceProgress(mapped, label)
+                        _uiState.update {
+                            it.copy(
+                                driveProgress = mapped,
+                                driveProgressLabel = label
+                            )
+                        }
+                    }
                     restoreRes.fold(
                         onSuccess = { summary ->
                             val remoteHidden = repository.fetchHiddenMessageIds(user.uid).getOrNull()
@@ -1232,9 +1319,12 @@ class ChatViewModel @JvmOverloads constructor(
                                 preferences.hideMessagesForUser(user.uid, remoteHidden)
                             }
                             refreshFriendsAndRequests(user.uid)
+                            reportServiceProgress(1f, "Restore selesai")
                             _uiState.update {
                                 it.copy(
                                     isDriveBusy = false,
+                                    driveProgress = 1f,
+                                    driveProgressLabel = "Selesai",
                                     driveStatusMessage = summary,
                                     toastFeedback = "Data chat berhasil dipulihkan"
                                 )
@@ -1244,6 +1334,8 @@ class ChatViewModel @JvmOverloads constructor(
                             _uiState.update {
                                 it.copy(
                                     isDriveBusy = false,
+                                    driveProgress = 0f,
+                                    driveProgressLabel = "",
                                     driveStatusMessage = err.message ?: "Gagal memulihkan data backup"
                                 )
                             }
@@ -1254,6 +1346,8 @@ class ChatViewModel @JvmOverloads constructor(
                     _uiState.update {
                         it.copy(
                             isDriveBusy = false,
+                            driveProgress = 0f,
+                            driveProgressLabel = "",
                             driveStatusMessage = err.message ?: "Gagal mengunduh backup dari Google Drive"
                         )
                     }
@@ -1448,11 +1542,13 @@ class ChatViewModel @JvmOverloads constructor(
         voipEngine.stop()
         TellmeSoundPlayer.stopCallRingTone()
         runCatching {
-            repository.updateStealthAndPresence(
-                uid = user.uid,
-                isOnline = false,
-                stealthMode = user.stealthMode
-            )
+            withTimeoutOrNull(1_000L) {
+                repository.updateStealthAndPresence(
+                    uid = user.uid,
+                    isOnline = false,
+                    stealthMode = user.stealthMode
+                )
+            }
         }
     }
 
@@ -2673,20 +2769,54 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun sendGroupMediaAttachment(uri: Uri, type: AttachmentType) {
         val context = getApplication<Application>().applicationContext
-        _uiState.update { it.copy(isSendingGroup = true, groupChatError = null) }
-        viewModelScope.launch {
+        val user = _uiState.value.currentUser ?: return
+        val group = _uiState.value.activeGroup ?: return
+        val caption = _uiState.value.groupMessageInput.trim()
+        _uiState.update { it.copy(groupMessageInput = "", isSendingGroup = true, groupChatError = null) }
+        TellmeTransferService.launchTask(
+            context = context,
+            title = "Mengirim media ke ${group.name}",
+            initialDetail = "Memproses lampiran…"
+        ) { reportProgress ->
+            reportProgress(0.25f, "Mengompresi media…")
             val encoded = when (type) {
                 AttachmentType.IMAGE -> MediaAttachmentHelper.encodeImageAttachment(context, uri)
                 AttachmentType.VIDEO, AttachmentType.OFFICE, AttachmentType.AUDIO, AttachmentType.FILE ->
                     MediaAttachmentHelper.encodeFileAttachment(context, uri, type)
                 else -> Result.failure(IllegalArgumentException("Tipe lampiran tidak didukung"))
             }
-            _uiState.update { it.copy(isSendingGroup = false) }
             encoded.fold(
-                onSuccess = { attachment -> sendGroupMessage(attachment) },
+                onSuccess = { attachment ->
+                    reportProgress(0.65f, "Mengunggah ke grup…")
+                    val sendRes = repository.sendGroupMessage(group.groupId, user, caption, attachment)
+                    _uiState.update { it.copy(isSendingGroup = false) }
+                    sendRes.fold(
+                        onSuccess = { createdKey ->
+                            reportProgress(1f, "Terkirim")
+                            if (createdKey.isNotBlank()) {
+                                seenGroupMessageIds.getOrPut(group.groupId) { mutableSetOf() }.add(createdKey)
+                            }
+                            TellmeSoundPlayer.playOutgoingSentPing(context)
+                            refreshGroupMessages(user, group)
+                        },
+                        onFailure = { err ->
+                            _uiState.update {
+                                it.copy(
+                                    groupChatError = TellmeRepository.friendlyNetworkMessage(
+                                        err,
+                                        TellmeRepository.NO_CONNECTION_TEXT
+                                    )
+                                )
+                            }
+                        }
+                    )
+                },
                 onFailure = { err ->
                     _uiState.update {
-                        it.copy(groupChatError = err.message ?: "Gagal melampirkan file")
+                        it.copy(
+                            isSendingGroup = false,
+                            groupChatError = err.message ?: "Gagal melampirkan file"
+                        )
                     }
                 }
             )
@@ -2694,16 +2824,50 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     fun sendGroupVoiceNote(file: File, durationSec: Int) {
+        val context = getApplication<Application>().applicationContext
+        val user = _uiState.value.currentUser ?: return
+        val group = _uiState.value.activeGroup ?: return
         _uiState.update { it.copy(isSendingGroup = true, groupChatError = null) }
-        viewModelScope.launch {
+        TellmeTransferService.launchTask(
+            context = context,
+            title = "Mengirim voice note",
+            initialDetail = "Memproses audio…"
+        ) { reportProgress ->
+            reportProgress(0.3f, "Mengenkripsi audio…")
             val encoded = MediaAttachmentHelper.encodeVoiceAttachment(file, durationSec)
             runCatching { file.delete() }
-            _uiState.update { it.copy(isSendingGroup = false) }
             encoded.fold(
-                onSuccess = { attachment -> sendGroupMessage(attachment) },
+                onSuccess = { attachment ->
+                    reportProgress(0.7f, "Mengunggah ke grup…")
+                    val sendRes = repository.sendGroupMessage(group.groupId, user, "", attachment)
+                    _uiState.update { it.copy(isSendingGroup = false) }
+                    sendRes.fold(
+                        onSuccess = { createdKey ->
+                            reportProgress(1f, "Terkirim")
+                            if (createdKey.isNotBlank()) {
+                                seenGroupMessageIds.getOrPut(group.groupId) { mutableSetOf() }.add(createdKey)
+                            }
+                            TellmeSoundPlayer.playOutgoingSentPing(context)
+                            refreshGroupMessages(user, group)
+                        },
+                        onFailure = { err ->
+                            _uiState.update {
+                                it.copy(
+                                    groupChatError = TellmeRepository.friendlyNetworkMessage(
+                                        err,
+                                        TellmeRepository.NO_CONNECTION_TEXT
+                                    )
+                                )
+                            }
+                        }
+                    )
+                },
                 onFailure = { err ->
                     _uiState.update {
-                        it.copy(groupChatError = err.message ?: "Gagal memproses voice note")
+                        it.copy(
+                            isSendingGroup = false,
+                            groupChatError = err.message ?: "Gagal memproses voice note"
+                        )
                     }
                 }
             )
@@ -3414,20 +3578,66 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun sendPrivateMediaAttachment(uri: Uri, type: AttachmentType) {
         val context = getApplication<Application>().applicationContext
-        _uiState.update { it.copy(isSendingPrivate = true, privateChatError = null) }
-        viewModelScope.launch {
+        val user = _uiState.value.currentUser ?: return
+        val friend = _uiState.value.activePrivateFriend ?: return
+        val caption = _uiState.value.privateMessageInput.trim()
+        _uiState.update { it.copy(privateMessageInput = "", isSendingPrivate = true, privateChatError = null) }
+        TellmeTransferService.launchTask(
+            context = context,
+            title = "Mengirim media ke ${friend.username.ifBlank { friend.nama }}",
+            initialDetail = "Memproses lampiran…"
+        ) { reportProgress ->
+            reportProgress(0.25f, "Mengompresi media…")
             val encoded = when (type) {
                 AttachmentType.IMAGE -> MediaAttachmentHelper.encodeImageAttachment(context, uri)
                 AttachmentType.VIDEO, AttachmentType.OFFICE, AttachmentType.AUDIO, AttachmentType.FILE ->
                     MediaAttachmentHelper.encodeFileAttachment(context, uri, type)
                 else -> Result.failure(IllegalArgumentException("Tipe lampiran tidak didukung"))
             }
-            _uiState.update { it.copy(isSendingPrivate = false) }
             encoded.fold(
-                onSuccess = { attachment -> sendPrivateMessage(attachment) },
+                onSuccess = { attachment ->
+                    reportProgress(0.68f, "Mengunggah media…")
+                    val now = System.currentTimeMillis()
+                    val messageKey = repository.preGeneratePrivateMessageId(user.uid, friend.uid)
+                    val summary = caption.ifBlank { attachmentSummary(attachment) }
+                    val pending = PrivateMessage(
+                        id = messageKey,
+                        senderUid = user.uid,
+                        senderName = user.username,
+                        text = summary,
+                        timestampMillis = now,
+                        formattedTime = FirebasePushIdDecoder.formatHourMinute(now),
+                        isPending = true,
+                        isFailed = false,
+                        attachment = attachment,
+                        deliveryState = MessageDeliveryState.PENDING
+                    )
+                    if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
+                        activePrivateMessagesMap[messageKey] = pending
+                        seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }.add(messageKey)
+                        publishActivePrivateMessages(user, friend)
+                    }
+                    _uiState.update { state ->
+                        state.copy(
+                            isSendingPrivate = false,
+                            privateChatLastTimestamp = state.privateChatLastTimestamp + (friend.uid to now)
+                        )
+                    }
+                    dispatchPrivateMessageSend(
+                        user = user,
+                        friend = friend,
+                        messageKey = messageKey,
+                        text = caption,
+                        attachment = attachment
+                    )
+                    reportProgress(1f, "Terkirim")
+                },
                 onFailure = { err ->
                     _uiState.update {
-                        it.copy(privateChatError = err.message ?: "Gagal melampirkan file")
+                        it.copy(
+                            isSendingPrivate = false,
+                            privateChatError = err.message ?: "Gagal melampirkan file"
+                        )
                     }
                 }
             )
@@ -3435,16 +3645,62 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     fun sendPrivateVoiceNote(file: File, durationSec: Int) {
+        val context = getApplication<Application>().applicationContext
+        val user = _uiState.value.currentUser ?: return
+        val friend = _uiState.value.activePrivateFriend ?: return
         _uiState.update { it.copy(isSendingPrivate = true, privateChatError = null) }
-        viewModelScope.launch {
+        TellmeTransferService.launchTask(
+            context = context,
+            title = "Mengirim voice note",
+            initialDetail = "Memproses audio…"
+        ) { reportProgress ->
+            reportProgress(0.3f, "Mengenkripsi audio…")
             val encoded = MediaAttachmentHelper.encodeVoiceAttachment(file, durationSec)
             runCatching { file.delete() }
-            _uiState.update { it.copy(isSendingPrivate = false) }
             encoded.fold(
-                onSuccess = { attachment -> sendPrivateMessage(attachment) },
+                onSuccess = { attachment ->
+                    reportProgress(0.7f, "Mengunggah audio…")
+                    val now = System.currentTimeMillis()
+                    val messageKey = repository.preGeneratePrivateMessageId(user.uid, friend.uid)
+                    val summary = attachmentSummary(attachment)
+                    val pending = PrivateMessage(
+                        id = messageKey,
+                        senderUid = user.uid,
+                        senderName = user.username,
+                        text = summary,
+                        timestampMillis = now,
+                        formattedTime = FirebasePushIdDecoder.formatHourMinute(now),
+                        isPending = true,
+                        isFailed = false,
+                        attachment = attachment,
+                        deliveryState = MessageDeliveryState.PENDING
+                    )
+                    if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
+                        activePrivateMessagesMap[messageKey] = pending
+                        seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }.add(messageKey)
+                        publishActivePrivateMessages(user, friend)
+                    }
+                    _uiState.update { state ->
+                        state.copy(
+                            isSendingPrivate = false,
+                            privateChatLastTimestamp = state.privateChatLastTimestamp + (friend.uid to now)
+                        )
+                    }
+                    dispatchPrivateMessageSend(
+                        user = user,
+                        friend = friend,
+                        messageKey = messageKey,
+                        text = "",
+                        attachment = attachment
+                    )
+                    reportProgress(1f, "Terkirim")
+                },
                 onFailure = { err ->
                     _uiState.update {
-                        it.copy(privateChatError = err.message ?: "Gagal memproses voice note")
+                        it.copy(
+                            isSendingPrivate = false,
+                            privateChatError = err.message ?: "Gagal memproses voice note"
+                        )
                     }
                 }
             )
@@ -3765,11 +4021,19 @@ class ChatViewModel @JvmOverloads constructor(
             isIncoming = false
         )
 
-        // Signal call to Firebase RTDB in background without delaying the popup.
+        // Signal call to Firebase RTDB in parallel without blocking the popup.
+        // Skip redundant 2x server block reads because blockedUsers was checked locally above.
         viewModelScope.launch {
-            repository.initiateVoipCall(user, friend, callType, presetCallId = callId)
+            repository.initiateVoipCall(
+                caller = user,
+                callee = friend,
+                callType = callType,
+                presetCallId = callId,
+                skipServerBlockCheck = true
+            )
                 .onSuccess { createdSession ->
                     outgoingCallWriteCompleted = true
+                    if (TellmeRepository.isCallCancelledLocally(callId)) return@onSuccess
                     // Caller immediately creates WebRTC PeerConnection + SDP Offer in calls/{callId}/offer
                     if (_uiState.value.activeCall?.callId == callId) {
                         startVoipEngineIfNeeded(createdSession, user.uid)
@@ -3898,6 +4162,7 @@ class ChatViewModel @JvmOverloads constructor(
         voipEngine.stop()
         voipStartedCallId = null
         callConnectedAtMillis = 0L
+        TellmeRepository.markCallCancelledLocally(session.callId)
         _uiState.update {
             it.copy(
                 activeCall = null,
@@ -3907,7 +4172,7 @@ class ChatViewModel @JvmOverloads constructor(
                 isCallMinimized = false
             )
         }
-        viewModelScope.launch {
+        TellmeTransferService.ioScope.launch {
             repository.updateCallStatus(session, VoipCallStatus.DECLINED)
         }
     }
@@ -3915,6 +4180,9 @@ class ChatViewModel @JvmOverloads constructor(
     fun endActiveCall() {
         val session = _uiState.value.activeCall ?: return
         val user = _uiState.value.currentUser
+        // Mark cancelled synchronously BEFORE any async work so an in-flight initiateVoipCall
+        // can NEVER finish writing incoming_call and cause ghost ringing on the callee!
+        TellmeRepository.markCallCancelledLocally(session.callId)
         outgoingCallTimeoutJob?.cancel()
         outgoingCallTimeoutJob = null
         activeCallObserverJob?.cancel()
@@ -3940,7 +4208,7 @@ class ChatViewModel @JvmOverloads constructor(
                 isCallMinimized = false
             )
         }
-        viewModelScope.launch {
+        TellmeTransferService.ioScope.launch {
             repository.updateCallStatus(session, VoipCallStatus.ENDED, endReason = "HANGUP")
         }
     }
