@@ -655,6 +655,10 @@ class MainActivity : ComponentActivity() {
                                 onDriveAuthError = viewModel::setDriveStatusError,
                                 onUnblockUser = viewModel::unblockUser,
                                 onBeforeExternalDriveAuth = viewModel::suppressNextBackgroundLockOnce,
+                                storageCacheBytes = uiState.storageCacheBytes,
+                                storageDbBytes = uiState.storageDbBytes,
+                                isClearingCache = uiState.isClearingCache,
+                                onClearCache = viewModel::clearAppCache,
                                 onBackClick = viewModel::closeSettings
                             )
 
@@ -730,7 +734,16 @@ class MainActivity : ComponentActivity() {
                                         onBlockFriend = viewModel::blockUser,
                                         onDismissError = viewModel::clearPrivateChatError,
                                         unreadCount = uiState.privateChatUnreadCounts[friend.uid] ?: 0,
-                                        onScrolledToBottomWithUnread = viewModel::markActiveChatReadAtBottom
+                                        onScrolledToBottomWithUnread = viewModel::markActiveChatReadAtBottom,
+                                        replyingToMessage = uiState.replyingToPrivateMessage,
+                                        editingMessage = uiState.editingPrivateMessage,
+                                        onStartReply = viewModel::startReplyPrivate,
+                                        onCancelReply = viewModel::cancelReplyPrivate,
+                                        onStartEdit = viewModel::startEditPrivate,
+                                        onCancelEdit = viewModel::cancelEditPrivate,
+                                        onSendSticker = viewModel::sendPrivateSticker,
+                                        onSendTrimmedVideo = viewModel::sendPrivateTrimmedVideo,
+                                        onTogglePauseVideoUpload = viewModel::togglePauseVideoUpload
                                     )
                                 }
                             }
@@ -766,7 +779,22 @@ class MainActivity : ComponentActivity() {
                                         onDeleteMultipleForEveryone = viewModel::deleteMultipleGroupMessagesForEveryone,
                                         onInviteFriendsToGroup = viewModel::inviteFriendsToGroup,
                                         onLeaveGroup = viewModel::leaveGroup,
-                                        onDismissError = viewModel::clearGroupChatError
+                                        onDismissError = viewModel::clearGroupChatError,
+                                        replyingToMessage = uiState.replyingToGroupMessage,
+                                        editingMessage = uiState.editingGroupMessage,
+                                        onStartReply = viewModel::startReplyGroup,
+                                        onCancelReply = viewModel::cancelReplyGroup,
+                                        onStartEdit = viewModel::startEditGroup,
+                                        onCancelEdit = viewModel::cancelEditGroup,
+                                        onSendSticker = viewModel::sendGroupSticker,
+                                        onSendTrimmedVideo = viewModel::sendGroupTrimmedVideo,
+                                        onTogglePauseVideoUpload = viewModel::togglePauseVideoUpload,
+                                        onToggleGroupAdmin = viewModel::toggleGroupAdmin,
+                                        onRemoveGroupMember = viewModel::removeGroupMember,
+                                        groupCallParticipants = uiState.groupCallParticipants,
+                                        isInGroupCall = uiState.isInGroupCall,
+                                        onJoinGroupCall = viewModel::joinGroupCall,
+                                        onLeaveGroupCall = viewModel::leaveGroupCall
                                     )
                                 }
                             }

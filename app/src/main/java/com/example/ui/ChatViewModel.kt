@@ -34,15 +34,18 @@ import com.example.data.PrivateMessage
 import com.example.data.TellmeCrypto
 import com.example.data.TellmeDatabase
 import com.example.data.TellmeGroup
+import com.example.data.TellmeMediaCacheManager
 import com.example.data.TellmeOfflineCache
 import com.example.data.TellmePreferences
 import com.example.data.TellmeRepository
 import com.example.data.TellmeRingtone
 import com.example.data.TellmeUser
+import com.example.data.VideoCompressor
 import com.example.data.VoipCallSession
 import com.example.data.VoipCallStatus
 import com.example.data.VoipCallType
 import com.example.data.resolveMessageDeliveryState
+import com.example.ui.components.CartoonSticker
 import com.example.notifications.CallNotificationDismissReceiver
 import com.example.notifications.TellmeNotificationHelper
 import com.example.notifications.TellmeSoundPlayer
@@ -193,7 +196,25 @@ data class TellmeUiState(
     val isLoadingOlderPrivateMessages: Boolean = false,
     val hasMoreOlderPrivateMessages: Boolean = false,
     val isPrivateFriendTyping: Boolean = false,
-    val privateChatError: String? = null
+    val privateChatError: String? = null,
+
+    // Storage management
+    val storageCacheBytes: Long = 0L,
+    val storageDbBytes: Long = 0L,
+    val isClearingCache: Boolean = false,
+
+    // Cleared-before timestamps ("Hapus chat ini untuk saya")
+    val privateChatClearedBeforeTs: Map<String, Long> = emptyMap(),
+
+    // Reply / Edit state (private & group)
+    val replyingToPrivateMessage: PrivateMessage? = null,
+    val editingPrivateMessage: PrivateMessage? = null,
+    val replyingToGroupMessage: PrivateMessage? = null,
+    val editingGroupMessage: PrivateMessage? = null,
+
+    // Group voice/video conference signaling
+    val groupCallParticipants: List<TellmeUser> = emptyList(),
+    val isInGroupCall: Boolean = false
 )
 
 class ChatViewModel @JvmOverloads constructor(
@@ -258,6 +279,9 @@ class ChatViewModel @JvmOverloads constructor(
     private var deliveryFallbackTickerJob: Job? = null
     private var serverTimeOffsetObserverJob: Job? = null
     private var privateCacheSaveJob: Job? = null
+    private var groupCallObserverJob: Job? = null
+    private val pausedUploadMsgIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val pausedVideoUploads = java.util.concurrent.ConcurrentHashMap<String, PausedVideoUploadState>()
     private var validatedNetworkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var firebaseInfoConnected = false
     @Volatile private var hasValidatedNetwork = false
@@ -862,6 +886,7 @@ class ChatViewModel @JvmOverloads constructor(
                         privateChatSearchIndex = cachedSearchIndex,
                         privateChatLastTimestamp = cachedTimestamps,
                         privateChatUnreadCounts = cached.privateChatUnreadCounts,
+                        privateChatClearedBeforeTs = cached.privateChatClearedBeforeTs,
                         isOnline = initialValidated,
                         isOfflineMode = !initialValidated,
                         showProfileCreatedBanner = false,
@@ -877,6 +902,7 @@ class ChatViewModel @JvmOverloads constructor(
                         privateChatSearchIndex = cachedSearchIndex,
                         privateChatLastTimestamp = cachedTimestamps,
                         privateChatUnreadCounts = cached?.privateChatUnreadCounts.orEmpty(),
+                        privateChatClearedBeforeTs = cached?.privateChatClearedBeforeTs.orEmpty(),
                         profileLoadError = null
                     )
                 }
@@ -1059,6 +1085,41 @@ class ChatViewModel @JvmOverloads constructor(
                 showMyProfile = false,
                 driveStatusMessage = null
             )
+        }
+        refreshStorageStats()
+    }
+
+    fun refreshStorageStats() {
+        viewModelScope.launch {
+            val stats = TellmeMediaCacheManager.getStorageStats(getApplication<Application>().applicationContext)
+            _uiState.update {
+                it.copy(
+                    storageCacheBytes = stats.cacheBytes,
+                    storageDbBytes = stats.databaseBytes
+                )
+            }
+        }
+    }
+
+    fun clearAppCache() {
+        if (_uiState.value.isClearingCache) return
+        _uiState.update { it.copy(isClearingCache = true) }
+        viewModelScope.launch {
+            val appCtx = getApplication<Application>().applicationContext
+            val freed = TellmeMediaCacheManager.clearCacheOnly(appCtx)
+            val stats = TellmeMediaCacheManager.getStorageStats(appCtx)
+            _uiState.update {
+                it.copy(
+                    isClearingCache = false,
+                    storageCacheBytes = stats.cacheBytes,
+                    storageDbBytes = stats.databaseBytes,
+                    toastFeedback = if (freed > 0L) {
+                        "Cache dibersihkan (${TellmeMediaCacheManager.formatBytes(freed)})"
+                    } else {
+                        "Cache sudah bersih"
+                    }
+                )
+            }
         }
     }
 
@@ -2426,6 +2487,11 @@ class ChatViewModel @JvmOverloads constructor(
         val nextUnread = _uiState.value.privateChatUnreadCounts.filterKeys { it !in clean }
         val nextTimestamps = _uiState.value.privateChatLastTimestamp.filterKeys { it !in clean }
 
+        val clearedNow = System.currentTimeMillis()
+        val nextClearedBefore = _uiState.value.privateChatClearedBeforeTs.toMutableMap().apply {
+            clean.forEach { put(it, clearedNow) }
+        }
+
         // Optimistic 0ms UI update: NEVER removes friendship in friends/*
         _uiState.update {
             it.copy(
@@ -2433,6 +2499,7 @@ class ChatViewModel @JvmOverloads constructor(
                 pinnedChatOrder = nextPinned,
                 privateChatUnreadCounts = nextUnread,
                 privateChatLastTimestamp = nextTimestamps,
+                privateChatClearedBeforeTs = nextClearedBefore,
                 toastFeedback = when {
                     deleteSavedMedia && clean.size == 1 -> "Chat & media tersimpan dihapus"
                     deleteSavedMedia -> "${clean.size} chat & media tersimpan dihapus"
@@ -2445,10 +2512,14 @@ class ChatViewModel @JvmOverloads constructor(
             preferences.hideRecentChatsForUser(user.uid, clean)
             preferences.savePinnedChatOrder(user.uid, nextPinned)
             offlineCache.savePrivateChatUnreadCounts(user.uid, nextUnread)
+            offlineCache.saveClearedBeforeTimestamps(user.uid, nextClearedBefore)
             val appCtx = getApplication<Application>().applicationContext
+            val snapshot = offlineCache.loadSnapshot(user.uid)
             clean.forEach { friendUid ->
                 val roomId = PinGenerator.buildPrivateRoomId(user.uid, friendUid)
-                offlineCache.deletePrivateChat(user.uid, friendUid, roomId)
+                val cachedMsgIds = snapshot?.privateChats?.get(roomId)?.map { it.id }.orEmpty()
+                offlineCache.deletePrivateChat(user.uid, friendUid, roomId, clearedAtTs = clearedNow)
+                TellmeMediaCacheManager.deleteRoomMediaCache(appCtx, roomId, cachedMsgIds)
                 if (deleteSavedMedia) {
                     val savedUris = preferences.getAndClearSavedMediaUris(user.uid, friendUid)
                     if (savedUris.isNotEmpty()) {
@@ -2456,6 +2527,7 @@ class ChatViewModel @JvmOverloads constructor(
                     }
                 }
             }
+            if (_uiState.value.showSettings) refreshStorageStats()
         }
     }
 
@@ -2633,6 +2705,18 @@ class ChatViewModel @JvmOverloads constructor(
             return
         }
         pendingGroupMessages = emptyList()
+        groupCallObserverJob?.cancel()
+        groupCallObserverJob = viewModelScope.launch {
+            repository.observeGroupCallParticipants(group.groupId).collect { participants ->
+                _uiState.update { state ->
+                    if (state.activeGroup?.groupId != group.groupId) return@update state
+                    state.copy(
+                        groupCallParticipants = participants,
+                        isInGroupCall = participants.any { it.uid == user.uid }
+                    )
+                }
+            }
+        }
         _uiState.update {
             it.copy(
                 activeGroup = group,
@@ -2641,6 +2725,10 @@ class ChatViewModel @JvmOverloads constructor(
                 showMyProfile = false,
                 groupMessages = emptyList(),
                 groupMessageInput = "",
+                replyingToGroupMessage = null,
+                editingGroupMessage = null,
+                groupCallParticipants = emptyList(),
+                isInGroupCall = false,
                 isInitialGroupLoading = true,
                 groupChatError = null
             )
@@ -2666,12 +2754,24 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     fun closeGroupChat() {
+        val user = _uiState.value.currentUser
+        val group = _uiState.value.activeGroup
+        val wasInCall = _uiState.value.isInGroupCall
+        groupCallObserverJob?.cancel()
+        groupCallObserverJob = null
+        if (wasInCall && user != null && group != null) {
+            viewModelScope.launch { repository.leaveGroupCall(group.groupId, user.uid) }
+        }
         pendingGroupMessages = emptyList()
         _uiState.update {
             it.copy(
                 activeGroup = null,
                 groupMessages = emptyList(),
                 groupMessageInput = "",
+                replyingToGroupMessage = null,
+                editingGroupMessage = null,
+                groupCallParticipants = emptyList(),
+                isInGroupCall = false,
                 groupChatError = null
             )
         }
@@ -2701,14 +2801,387 @@ class ChatViewModel @JvmOverloads constructor(
         _uiState.update { it.copy(groupChatError = null) }
     }
 
+    fun startReplyGroup(message: PrivateMessage) {
+        _uiState.update { it.copy(replyingToGroupMessage = message, editingGroupMessage = null) }
+    }
+
+    fun cancelReplyGroup() {
+        _uiState.update { it.copy(replyingToGroupMessage = null) }
+    }
+
+    fun startEditGroup(message: PrivateMessage) {
+        _uiState.update {
+            it.copy(
+                editingGroupMessage = message,
+                replyingToGroupMessage = null,
+                groupMessageInput = message.text
+            )
+        }
+    }
+
+    fun cancelEditGroup() {
+        _uiState.update { it.copy(editingGroupMessage = null, groupMessageInput = "") }
+    }
+
+    fun sendGroupSticker(sticker: CartoonSticker) {
+        val attachment = ChatAttachment(
+            type = AttachmentType.STICKER,
+            fileName = "${sticker.id}.sticker",
+            mimeType = "application/x-tellme-sticker",
+            stickerId = sticker.id
+        )
+        sendGroupMessage(attachment = attachment)
+    }
+
+    fun sendGroupTrimmedVideo(uri: Uri, startMs: Long, endMs: Long) {
+        val context = getApplication<Application>().applicationContext
+        val user = _uiState.value.currentUser ?: return
+        val group = _uiState.value.activeGroup ?: return
+        val caption = _uiState.value.groupMessageInput.trim()
+        val reply = _uiState.value.replyingToGroupMessage
+        val chunkRoomId = "grp_${group.groupId}"
+        val chunkMsgId = "vid_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val optimisticId = "pending_$chunkMsgId"
+
+        _uiState.update {
+            it.copy(
+                groupMessageInput = "",
+                replyingToGroupMessage = null,
+                groupChatError = null
+            )
+        }
+        viewModelScope.launch {
+            val prepRes = VideoCompressor.trimAndPrepareVideo(context, uri, startMs, endMs)
+            prepRes.fold(
+                onSuccess = { prepared ->
+                    val now = System.currentTimeMillis()
+                    val baseAtt = ChatAttachment(
+                        type = AttachmentType.VIDEO,
+                        fileName = prepared.fileName,
+                        mimeType = "video/mp4",
+                        sizeBytes = prepared.sizeBytes,
+                        durationSec = prepared.durationSec,
+                        thumbnailBase64 = prepared.thumbnailBase64,
+                        chunkRoomId = chunkRoomId,
+                        chunkMsgId = chunkMsgId,
+                        uploadProgress = 0,
+                        isUploadPaused = false
+                    )
+                    val optimistic = PrivateMessage(
+                        id = optimisticId,
+                        senderUid = user.uid,
+                        senderName = user.username.ifBlank { user.nama },
+                        text = caption.ifBlank { attachmentSummary(baseAtt) },
+                        timestampMillis = now,
+                        formattedTime = FirebasePushIdDecoder.formatHourMinute(now),
+                        isPending = true,
+                        attachment = baseAtt,
+                        replyToMessageId = reply?.id.orEmpty(),
+                        replyToText = reply?.let { it.text.ifBlank { attachmentSummary(it.attachment) } }.orEmpty(),
+                        replyToSender = reply?.senderName.orEmpty()
+                    )
+                    pendingGroupMessages = pendingGroupMessages + optimistic
+                    _uiState.update { s ->
+                        if (s.activeGroup?.groupId != group.groupId) s
+                        else s.copy(groupMessages = s.groupMessages + optimistic)
+                    }
+                    startChunkedGroupVideoUpload(
+                        user = user,
+                        group = group,
+                        optimisticId = optimisticId,
+                        chunkRoomId = chunkRoomId,
+                        chunkMsgId = chunkMsgId,
+                        file = prepared.file,
+                        caption = caption,
+                        baseAttachment = baseAtt,
+                        replyToMessageId = optimistic.replyToMessageId,
+                        replyToText = optimistic.replyToText,
+                        replyToSender = optimistic.replyToSender,
+                        startChunkIndex = 0
+                    )
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            toastFeedback = TellmeRepository.friendlyNetworkMessage(
+                                err,
+                                "Gagal memproses video"
+                            )
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    private fun startChunkedGroupVideoUpload(
+        user: TellmeUser,
+        group: TellmeGroup,
+        optimisticId: String,
+        chunkRoomId: String,
+        chunkMsgId: String,
+        file: File,
+        caption: String,
+        baseAttachment: ChatAttachment,
+        replyToMessageId: String,
+        replyToText: String,
+        replyToSender: String,
+        startChunkIndex: Int
+    ) {
+        val stateEntry = PausedVideoUploadState(
+            file = file,
+            roomId = chunkRoomId,
+            chunkMsgId = chunkMsgId,
+            lastChunkIndex = startChunkIndex,
+            isGroup = true,
+            group = group,
+            friend = null,
+            caption = caption,
+            baseAttachment = baseAttachment,
+            replyToMessageId = replyToMessageId,
+            replyToText = replyToText,
+            replyToSender = replyToSender,
+            optimisticId = optimisticId
+        )
+        pausedVideoUploads[optimisticId] = stateEntry
+        pausedUploadMsgIds.remove(optimisticId)
+        viewModelScope.launch {
+            val uploadRes = repository.uploadMediaFileChunked(
+                roomId = chunkRoomId,
+                msgId = chunkMsgId,
+                file = file,
+                startChunkIndex = startChunkIndex,
+                isPaused = { optimisticId in pausedUploadMsgIds },
+                onProgress = { pct, uploaded, _ ->
+                    pausedVideoUploads[optimisticId]?.lastChunkIndex = uploaded
+                    val updatedList = pendingGroupMessages.map { m ->
+                        if (m.id == optimisticId) {
+                            m.copy(attachment = m.attachment?.copy(uploadProgress = pct, isUploadPaused = false))
+                        } else m
+                    }
+                    pendingGroupMessages = updatedList
+                    _uiState.update { s ->
+                        if (s.activeGroup?.groupId != group.groupId) s
+                        else s.copy(
+                            groupMessages = s.groupMessages.map { m ->
+                                if (m.id == optimisticId) {
+                                    m.copy(attachment = m.attachment?.copy(uploadProgress = pct, isUploadPaused = false))
+                                } else m
+                            }
+                        )
+                    }
+                }
+            )
+            uploadRes.fold(
+                onSuccess = { totalChunks ->
+                    pausedVideoUploads.remove(optimisticId)
+                    pausedUploadMsgIds.remove(optimisticId)
+                    val finalAtt = baseAttachment.copy(
+                        chunkCount = totalChunks,
+                        uploadProgress = -1,
+                        isUploadPaused = false
+                    )
+                    val sendRes = repository.sendGroupMessage(
+                        groupId = group.groupId,
+                        sender = user,
+                        text = caption,
+                        attachment = finalAtt,
+                        replyToMessageId = replyToMessageId,
+                        replyToText = replyToText,
+                        replyToSender = replyToSender
+                    )
+                    pendingGroupMessages = pendingGroupMessages.filterNot { it.id == optimisticId }
+                    sendRes.fold(
+                        onSuccess = { createdKey ->
+                            runCatching { file.delete() }
+                            if (createdKey.isNotBlank()) {
+                                seenGroupMessageIds.getOrPut(group.groupId) { mutableSetOf() }.add(createdKey)
+                            }
+                            TellmeSoundPlayer.playOutgoingSentPing(getApplication<Application>().applicationContext)
+                            refreshGroupMessages(user, group)
+                        },
+                        onFailure = { err ->
+                            _uiState.update { s ->
+                                s.copy(
+                                    groupMessages = s.groupMessages.filterNot { it.id == optimisticId },
+                                    toastFeedback = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengirim video ke grup")
+                                )
+                            }
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    val msg = err.message.orEmpty()
+                    if (msg.startsWith("PAUSED_AT:")) {
+                        val pausedIdx = msg.removePrefix("PAUSED_AT:").toIntOrNull() ?: startChunkIndex
+                        pausedVideoUploads[optimisticId]?.lastChunkIndex = pausedIdx
+                        pendingGroupMessages = pendingGroupMessages.map { m ->
+                            if (m.id == optimisticId) m.copy(attachment = m.attachment?.copy(isUploadPaused = true)) else m
+                        }
+                        _uiState.update { s ->
+                            s.copy(
+                                groupMessages = s.groupMessages.map { m ->
+                                    if (m.id == optimisticId) m.copy(attachment = m.attachment?.copy(isUploadPaused = true)) else m
+                                }
+                            )
+                        }
+                    } else {
+                        pausedVideoUploads.remove(optimisticId)
+                        pausedUploadMsgIds.remove(optimisticId)
+                        runCatching { file.delete() }
+                        pendingGroupMessages = pendingGroupMessages.filterNot { it.id == optimisticId }
+                        _uiState.update { s ->
+                            s.copy(
+                                groupMessages = s.groupMessages.filterNot { it.id == optimisticId },
+                                toastFeedback = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengunggah video")
+                            )
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    fun toggleGroupAdmin(group: TellmeGroup, targetUid: String, makeAdmin: Boolean) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val res = repository.toggleGroupAdmin(user.uid, group, targetUid, makeAdmin)
+            res.fold(
+                onSuccess = {
+                    val updatedAdmins = if (makeAdmin) {
+                        (group.adminUids + targetUid).distinct()
+                    } else {
+                        group.adminUids.filterNot { it == targetUid }
+                    }
+                    val updatedGroup = group.copy(adminUids = updatedAdmins)
+                    _uiState.update { s ->
+                        s.copy(
+                            activeGroup = if (s.activeGroup?.groupId == group.groupId) updatedGroup else s.activeGroup,
+                            groups = s.groups.map { if (it.groupId == group.groupId) updatedGroup else it },
+                            toastFeedback = if (makeAdmin) "Anggota dijadikan admin" else "Peran admin dicabut"
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(toastFeedback = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengubah peran admin"))
+                    }
+                }
+            )
+        }
+    }
+
+    fun removeGroupMember(group: TellmeGroup, targetUid: String) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val res = repository.removeGroupMember(user.uid, group, targetUid)
+            res.fold(
+                onSuccess = {
+                    val updatedGroup = group.copy(
+                        memberUids = group.memberUids.filterNot { it == targetUid },
+                        adminUids = group.adminUids.filterNot { it == targetUid }
+                    )
+                    _uiState.update { s ->
+                        s.copy(
+                            activeGroup = if (s.activeGroup?.groupId == group.groupId) updatedGroup else s.activeGroup,
+                            groups = s.groups.map { if (it.groupId == group.groupId) updatedGroup else it },
+                            toastFeedback = "Anggota dikeluarkan dari grup"
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(toastFeedback = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengeluarkan anggota"))
+                    }
+                }
+            )
+        }
+    }
+
+    fun joinGroupCall(group: TellmeGroup, callType: VoipCallType) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val res = repository.joinGroupCall(group.groupId, user, callType)
+            res.fold(
+                onSuccess = {
+                    _uiState.update {
+                        it.copy(
+                            isInGroupCall = true,
+                            toastFeedback = if (callType == VoipCallType.VIDEO) "Bergabung ke konferensi video" else "Bergabung ke konferensi suara"
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(toastFeedback = TellmeRepository.friendlyNetworkMessage(err, "Gagal bergabung ke panggilan grup"))
+                    }
+                }
+            )
+        }
+    }
+
+    fun leaveGroupCall(group: TellmeGroup) {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            repository.leaveGroupCall(group.groupId, user.uid)
+            _uiState.update { it.copy(isInGroupCall = false, toastFeedback = "Keluar dari panggilan grup") }
+        }
+    }
+
     fun sendGroupMessage(attachment: ChatAttachment? = null) {
         val state = _uiState.value
         val user = state.currentUser ?: return
         val group = state.activeGroup ?: return
         val text = state.groupMessageInput.trim()
+        val editing = state.editingGroupMessage
+        if (editing != null && attachment == null) {
+            if (text.isEmpty()) return
+            val prevText = editing.text
+            val nowEdit = System.currentTimeMillis()
+            _uiState.update { s ->
+                s.copy(
+                    groupMessageInput = "",
+                    editingGroupMessage = null,
+                    groupChatError = null,
+                    groupMessages = s.groupMessages.map { m ->
+                        if (m.id == editing.id) m.copy(text = text, isEdited = true, editedAt = nowEdit) else m
+                    }
+                )
+            }
+            viewModelScope.launch {
+                val res = repository.editGroupMessageText(user.uid, group.groupId, editing, text)
+                res.fold(
+                    onSuccess = { editedAt ->
+                        _uiState.update { s ->
+                            s.copy(
+                                groupMessages = s.groupMessages.map { m ->
+                                    if (m.id == editing.id) m.copy(text = text, isEdited = true, editedAt = editedAt) else m
+                                }
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _uiState.update { s ->
+                            s.copy(
+                                groupMessages = s.groupMessages.map { m ->
+                                    if (m.id == editing.id) m.copy(text = prevText, isEdited = editing.isEdited, editedAt = editing.editedAt) else m
+                                },
+                                toastFeedback = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengedit pesan")
+                            )
+                        }
+                    }
+                )
+            }
+            return
+        }
+
         if (text.isEmpty() && attachment == null) return
         if (state.isSendingGroup) return
 
+        val reply = state.replyingToGroupMessage
+        val replyId = reply?.id.orEmpty()
+        val replyText = reply?.let { it.text.ifBlank { attachmentSummary(it.attachment) } }.orEmpty()
+        val replySender = reply?.senderName.orEmpty()
         val now = System.currentTimeMillis()
         val displayText = text.ifBlank { attachmentSummary(attachment) }
         val optimistic = PrivateMessage(
@@ -2719,13 +3192,17 @@ class ChatViewModel @JvmOverloads constructor(
             timestampMillis = now,
             formattedTime = FirebasePushIdDecoder.formatHourMinute(now),
             isPending = true,
-            attachment = attachment
+            attachment = attachment,
+            replyToMessageId = replyId,
+            replyToText = replyText,
+            replyToSender = replySender
         )
         pendingGroupMessages = pendingGroupMessages + optimistic
 
         _uiState.update {
             it.copy(
                 groupMessageInput = if (attachment == null) "" else it.groupMessageInput,
+                replyingToGroupMessage = null,
                 isSendingGroup = true,
                 groupChatError = null,
                 groupMessages = it.groupMessages + optimistic
@@ -2733,7 +3210,15 @@ class ChatViewModel @JvmOverloads constructor(
         }
 
         viewModelScope.launch {
-            val result = repository.sendGroupMessage(group.groupId, user, text, attachment)
+            val result = repository.sendGroupMessage(
+                groupId = group.groupId,
+                sender = user,
+                text = text,
+                attachment = attachment,
+                replyToMessageId = replyId,
+                replyToText = replyText,
+                replyToSender = replySender
+            )
             pendingGroupMessages = pendingGroupMessages.filterNot { it.id == optimistic.id }
 
             result.fold(
@@ -3047,10 +3532,15 @@ class ChatViewModel @JvmOverloads constructor(
 
     private fun publishActivePrivateMessages(user: TellmeUser, friend: TellmeUser) {
         val hiddenSet = _uiState.value.hiddenMessageIds
+        val clearedBeforeTs = _uiState.value.privateChatClearedBeforeTs[friend.uid] ?: 0L
         val latestFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
         val serverNow = repository.serverNowMillis()
         val merged = activePrivateMessagesMap.values
-            .filterNot { it.id in hiddenSet || it.id in activePrivateDeletedIds }
+            .filterNot {
+                it.id in hiddenSet ||
+                    it.id in activePrivateDeletedIds ||
+                    (clearedBeforeTs > 0L && it.timestampMillis <= clearedBeforeTs)
+            }
             .map { msg ->
                 if (msg.isFailed || msg.isPending) {
                     msg
@@ -3341,6 +3831,8 @@ class ChatViewModel @JvmOverloads constructor(
                 isLoadingOlderPrivateMessages = false,
                 hasMoreOlderPrivateMessages = false,
                 isPrivateFriendTyping = false,
+                replyingToPrivateMessage = null,
+                editingPrivateMessage = null,
                 privateChatError = null
             )
         }
@@ -3429,16 +3921,361 @@ class ChatViewModel @JvmOverloads constructor(
         _uiState.update { it.copy(privateChatError = null) }
     }
 
+    fun startReplyPrivate(message: PrivateMessage) {
+        _uiState.update { it.copy(replyingToPrivateMessage = message, editingPrivateMessage = null) }
+    }
+
+    fun cancelReplyPrivate() {
+        _uiState.update { it.copy(replyingToPrivateMessage = null) }
+    }
+
+    fun startEditPrivate(message: PrivateMessage) {
+        _uiState.update {
+            it.copy(
+                editingPrivateMessage = message,
+                replyingToPrivateMessage = null,
+                privateMessageInput = message.text
+            )
+        }
+    }
+
+    fun cancelEditPrivate() {
+        _uiState.update { it.copy(editingPrivateMessage = null, privateMessageInput = "") }
+    }
+
+    fun sendPrivateSticker(sticker: CartoonSticker) {
+        val attachment = ChatAttachment(
+            type = AttachmentType.STICKER,
+            fileName = "${sticker.id}.sticker",
+            mimeType = "application/x-tellme-sticker",
+            stickerId = sticker.id
+        )
+        sendPrivateMessage(attachment = attachment)
+    }
+
+    fun sendPrivateTrimmedVideo(uri: Uri, startMs: Long, endMs: Long) {
+        val context = getApplication<Application>().applicationContext
+        val user = _uiState.value.currentUser ?: return
+        val friend = _uiState.value.activePrivateFriend ?: return
+        val caption = _uiState.value.privateMessageInput.trim()
+        val reply = _uiState.value.replyingToPrivateMessage
+        val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
+        val messageKey = repository.preGeneratePrivateMessageId(user.uid, friend.uid)
+
+        _uiState.update {
+            it.copy(
+                privateMessageInput = "",
+                replyingToPrivateMessage = null,
+                privateChatError = null
+            )
+        }
+        viewModelScope.launch {
+            val prepRes = VideoCompressor.trimAndPrepareVideo(context, uri, startMs, endMs)
+            prepRes.fold(
+                onSuccess = { prepared ->
+                    val now = System.currentTimeMillis()
+                    val baseAtt = ChatAttachment(
+                        type = AttachmentType.VIDEO,
+                        fileName = prepared.fileName,
+                        mimeType = "video/mp4",
+                        sizeBytes = prepared.sizeBytes,
+                        durationSec = prepared.durationSec,
+                        thumbnailBase64 = prepared.thumbnailBase64,
+                        chunkRoomId = roomId,
+                        chunkMsgId = messageKey,
+                        uploadProgress = 0,
+                        isUploadPaused = false
+                    )
+                    val pending = PrivateMessage(
+                        id = messageKey,
+                        senderUid = user.uid,
+                        senderName = user.username,
+                        text = caption.ifBlank { attachmentSummary(baseAtt) },
+                        timestampMillis = now,
+                        formattedTime = FirebasePushIdDecoder.formatHourMinute(now),
+                        isPending = true,
+                        isFailed = false,
+                        attachment = baseAtt,
+                        deliveryState = MessageDeliveryState.PENDING,
+                        replyToMessageId = reply?.id.orEmpty(),
+                        replyToText = reply?.let { it.text.ifBlank { attachmentSummary(it.attachment) } }.orEmpty(),
+                        replyToSender = reply?.senderName.orEmpty()
+                    )
+                    activePrivateMessagesMap[messageKey] = pending
+                    seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }.add(messageKey)
+                    publishActivePrivateMessages(user, friend)
+                    startChunkedPrivateVideoUpload(
+                        user = user,
+                        friend = friend,
+                        roomId = roomId,
+                        messageKey = messageKey,
+                        file = prepared.file,
+                        caption = caption,
+                        baseAttachment = baseAtt,
+                        replyToMessageId = pending.replyToMessageId,
+                        replyToText = pending.replyToText,
+                        replyToSender = pending.replyToSender,
+                        startChunkIndex = 0
+                    )
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            toastFeedback = TellmeRepository.friendlyNetworkMessage(
+                                err,
+                                "Gagal memproses video"
+                            )
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    private fun startChunkedPrivateVideoUpload(
+        user: TellmeUser,
+        friend: TellmeUser,
+        roomId: String,
+        messageKey: String,
+        file: File,
+        caption: String,
+        baseAttachment: ChatAttachment,
+        replyToMessageId: String,
+        replyToText: String,
+        replyToSender: String,
+        startChunkIndex: Int
+    ) {
+        val stateEntry = PausedVideoUploadState(
+            file = file,
+            roomId = roomId,
+            chunkMsgId = messageKey,
+            lastChunkIndex = startChunkIndex,
+            isGroup = false,
+            group = null,
+            friend = friend,
+            caption = caption,
+            baseAttachment = baseAttachment,
+            replyToMessageId = replyToMessageId,
+            replyToText = replyToText,
+            replyToSender = replyToSender,
+            optimisticId = messageKey
+        )
+        pausedVideoUploads[messageKey] = stateEntry
+        pausedUploadMsgIds.remove(messageKey)
+        viewModelScope.launch {
+            val uploadRes = repository.uploadMediaFileChunked(
+                roomId = roomId,
+                msgId = messageKey,
+                file = file,
+                startChunkIndex = startChunkIndex,
+                isPaused = { messageKey in pausedUploadMsgIds },
+                onProgress = { pct, uploaded, _ ->
+                    pausedVideoUploads[messageKey]?.lastChunkIndex = uploaded
+                    activePrivateMessagesMap[messageKey]?.let { cur ->
+                        activePrivateMessagesMap[messageKey] = cur.copy(
+                            attachment = cur.attachment?.copy(uploadProgress = pct, isUploadPaused = false)
+                        )
+                        if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
+                            publishActivePrivateMessages(user, friend)
+                        }
+                    }
+                }
+            )
+            uploadRes.fold(
+                onSuccess = { totalChunks ->
+                    pausedVideoUploads.remove(messageKey)
+                    pausedUploadMsgIds.remove(messageKey)
+                    runCatching { file.delete() }
+                    val finalAtt = baseAttachment.copy(
+                        chunkCount = totalChunks,
+                        uploadProgress = -1,
+                        isUploadPaused = false
+                    )
+                    activePrivateMessagesMap[messageKey]?.let { cur ->
+                        activePrivateMessagesMap[messageKey] = cur.copy(attachment = finalAtt)
+                        if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
+                            publishActivePrivateMessages(user, friend)
+                        }
+                    }
+                    dispatchPrivateMessageSend(
+                        user = user,
+                        friend = friend,
+                        messageKey = messageKey,
+                        text = caption,
+                        attachment = finalAtt,
+                        replyToMessageId = replyToMessageId,
+                        replyToText = replyToText,
+                        replyToSender = replyToSender
+                    )
+                },
+                onFailure = { err ->
+                    val msg = err.message.orEmpty()
+                    if (msg.startsWith("PAUSED_AT:")) {
+                        val pausedIdx = msg.removePrefix("PAUSED_AT:").toIntOrNull() ?: startChunkIndex
+                        pausedVideoUploads[messageKey]?.lastChunkIndex = pausedIdx
+                        activePrivateMessagesMap[messageKey]?.let { cur ->
+                            activePrivateMessagesMap[messageKey] = cur.copy(
+                                attachment = cur.attachment?.copy(isUploadPaused = true)
+                            )
+                            if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
+                                publishActivePrivateMessages(user, friend)
+                            }
+                        }
+                    } else {
+                        pausedVideoUploads.remove(messageKey)
+                        pausedUploadMsgIds.remove(messageKey)
+                        runCatching { file.delete() }
+                        activePrivateMessagesMap[messageKey]?.let { cur ->
+                            activePrivateMessagesMap[messageKey] = cur.copy(
+                                isPending = false,
+                                isFailed = true,
+                                deliveryState = MessageDeliveryState.FAILED
+                            )
+                            if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
+                                publishActivePrivateMessages(user, friend)
+                            }
+                        }
+                        _uiState.update {
+                            it.copy(
+                                toastFeedback = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengunggah video")
+                            )
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    fun togglePauseVideoUpload(messageId: String) {
+        val state = pausedVideoUploads[messageId] ?: return
+        val user = _uiState.value.currentUser ?: return
+        if (messageId in pausedUploadMsgIds) {
+            // Resume upload from last uploaded chunk index
+            pausedUploadMsgIds.remove(messageId)
+            if (state.isGroup && state.group != null) {
+                pendingGroupMessages = pendingGroupMessages.map { m ->
+                    if (m.id == messageId) m.copy(attachment = m.attachment?.copy(isUploadPaused = false)) else m
+                }
+                _uiState.update { s ->
+                    s.copy(
+                        groupMessages = s.groupMessages.map { m ->
+                            if (m.id == messageId) m.copy(attachment = m.attachment?.copy(isUploadPaused = false)) else m
+                        }
+                    )
+                }
+                startChunkedGroupVideoUpload(
+                    user = user,
+                    group = state.group,
+                    optimisticId = state.optimisticId,
+                    chunkRoomId = state.roomId,
+                    chunkMsgId = state.chunkMsgId,
+                    file = state.file,
+                    caption = state.caption,
+                    baseAttachment = state.baseAttachment,
+                    replyToMessageId = state.replyToMessageId,
+                    replyToText = state.replyToText,
+                    replyToSender = state.replyToSender,
+                    startChunkIndex = state.lastChunkIndex
+                )
+            } else if (!state.isGroup && state.friend != null) {
+                activePrivateMessagesMap[messageId]?.let { cur ->
+                    activePrivateMessagesMap[messageId] = cur.copy(
+                        attachment = cur.attachment?.copy(isUploadPaused = false)
+                    )
+                    if (_uiState.value.activePrivateFriend?.uid == state.friend.uid) {
+                        publishActivePrivateMessages(user, state.friend)
+                    }
+                }
+                startChunkedPrivateVideoUpload(
+                    user = user,
+                    friend = state.friend,
+                    roomId = state.roomId,
+                    messageKey = state.chunkMsgId,
+                    file = state.file,
+                    caption = state.caption,
+                    baseAttachment = state.baseAttachment,
+                    replyToMessageId = state.replyToMessageId,
+                    replyToText = state.replyToText,
+                    replyToSender = state.replyToSender,
+                    startChunkIndex = state.lastChunkIndex
+                )
+            }
+        } else {
+            // Pause upload cleanly between chunks
+            pausedUploadMsgIds.add(messageId)
+            if (state.isGroup) {
+                pendingGroupMessages = pendingGroupMessages.map { m ->
+                    if (m.id == messageId) m.copy(attachment = m.attachment?.copy(isUploadPaused = true)) else m
+                }
+                _uiState.update { s ->
+                    s.copy(
+                        groupMessages = s.groupMessages.map { m ->
+                            if (m.id == messageId) m.copy(attachment = m.attachment?.copy(isUploadPaused = true)) else m
+                        }
+                    )
+                }
+            } else if (state.friend != null) {
+                activePrivateMessagesMap[messageId]?.let { cur ->
+                    activePrivateMessagesMap[messageId] = cur.copy(
+                        attachment = cur.attachment?.copy(isUploadPaused = true)
+                    )
+                    if (_uiState.value.activePrivateFriend?.uid == state.friend.uid) {
+                        publishActivePrivateMessages(user, state.friend)
+                    }
+                }
+            }
+        }
+    }
+
     fun sendPrivateMessage(attachment: ChatAttachment? = null) {
         val state = _uiState.value
         val user = state.currentUser ?: return
         val friend = state.activePrivateFriend ?: return
         val text = state.privateMessageInput.trim()
+        val editing = state.editingPrivateMessage
+        if (editing != null && attachment == null) {
+            if (text.isEmpty()) return
+            val prevMsg = activePrivateMessagesMap[editing.id] ?: editing
+            val nowEdit = System.currentTimeMillis()
+            activePrivateMessagesMap[editing.id] = prevMsg.copy(
+                text = text,
+                isEdited = true,
+                editedAt = nowEdit
+            )
+            _uiState.update {
+                it.copy(privateMessageInput = "", editingPrivateMessage = null, privateChatError = null)
+            }
+            publishActivePrivateMessages(user, friend)
+            viewModelScope.launch {
+                val res = repository.editPrivateMessageText(user.uid, friend.uid, editing, text)
+                res.fold(
+                    onSuccess = { editedAt ->
+                        activePrivateMessagesMap[editing.id]?.let { cur ->
+                            activePrivateMessagesMap[editing.id] = cur.copy(text = text, isEdited = true, editedAt = editedAt)
+                            publishActivePrivateMessages(user, friend)
+                        }
+                    },
+                    onFailure = { err ->
+                        activePrivateMessagesMap[editing.id] = prevMsg
+                        publishActivePrivateMessages(user, friend)
+                        _uiState.update {
+                            it.copy(toastFeedback = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengedit pesan"))
+                        }
+                    }
+                )
+            }
+            return
+        }
+
         if (text.isEmpty() && attachment == null) return
 
         val isBlockedLocally = state.blockedUsers.any { it.uid == friend.uid }
         if (isBlockedLocally) return
 
+        val reply = state.replyingToPrivateMessage
+        val replyId = reply?.id.orEmpty()
+        val replyText = reply?.let { it.text.ifBlank { attachmentSummary(it.attachment) } }.orEmpty()
+        val replySender = reply?.senderName.orEmpty()
         val now = System.currentTimeMillis()
         val displayText = text.ifBlank { attachmentSummary(attachment) }
         val messageKey = repository.preGeneratePrivateMessageId(user.uid, friend.uid)
@@ -3453,7 +4290,10 @@ class ChatViewModel @JvmOverloads constructor(
             isFailed = false,
             attachment = attachment,
             // Honest status: clock icon (PENDING) until Firebase server confirms write.
-            deliveryState = MessageDeliveryState.PENDING
+            deliveryState = MessageDeliveryState.PENDING,
+            replyToMessageId = replyId,
+            replyToText = replyText,
+            replyToSender = replySender
         )
         // Optimistic UI: appear in <10ms and persist immediately so offline messages never vanish on exit
         activePrivateMessagesMap[messageKey] = optimistic
@@ -3464,6 +4304,7 @@ class ChatViewModel @JvmOverloads constructor(
         _uiState.update {
             it.copy(
                 privateMessageInput = if (attachment == null) "" else it.privateMessageInput,
+                replyingToPrivateMessage = null,
                 privateChatError = null,
                 privateChatLastTimestamp = it.privateChatLastTimestamp + (friend.uid to now)
             )
@@ -3475,7 +4316,10 @@ class ChatViewModel @JvmOverloads constructor(
             friend = friend,
             messageKey = messageKey,
             text = text,
-            attachment = attachment
+            attachment = attachment,
+            replyToMessageId = replyId,
+            replyToText = replyText,
+            replyToSender = replySender
         )
     }
 
@@ -3499,7 +4343,10 @@ class ChatViewModel @JvmOverloads constructor(
             friend = friend,
             messageKey = messageId,
             text = failed.text,
-            attachment = failed.attachment
+            attachment = failed.attachment,
+            replyToMessageId = failed.replyToMessageId,
+            replyToText = failed.replyToText,
+            replyToSender = failed.replyToSender
         )
     }
 
@@ -3508,7 +4355,10 @@ class ChatViewModel @JvmOverloads constructor(
         friend: TellmeUser,
         messageKey: String,
         text: String,
-        attachment: ChatAttachment?
+        attachment: ChatAttachment?,
+        replyToMessageId: String = "",
+        replyToText: String = "",
+        replyToSender: String = ""
     ) {
         if (!inFlightSendIds.add(messageKey)) return
         val latestFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
@@ -3529,6 +4379,9 @@ class ChatViewModel @JvmOverloads constructor(
             attachment = attachment,
             friendVisibleOnline = latestFriend.isVisibleOnline,
             presetMessageId = messageKey,
+            replyToMessageId = replyToMessageId,
+            replyToText = replyToText,
+            replyToSender = replyToSender,
             onServerAck = { },
             onServerResult = { success, errMsg ->
                 inFlightSendIds.remove(messageKey)
@@ -3563,7 +4416,7 @@ class ChatViewModel @JvmOverloads constructor(
 
     private fun flushPendingPrivateMessages(user: TellmeUser, friend: TellmeUser) {
         val pendingList = activePrivateMessagesMap.values
-            .filter { it.isPending && it.senderUid == user.uid }
+            .filter { it.isPending && it.senderUid == user.uid && it.id !in pausedVideoUploads.keys }
             .toList()
         pendingList.forEach { pending ->
             dispatchPrivateMessageSend(
@@ -3571,7 +4424,10 @@ class ChatViewModel @JvmOverloads constructor(
                 friend = friend,
                 messageKey = pending.id,
                 text = pending.text,
-                attachment = pending.attachment
+                attachment = pending.attachment,
+                replyToMessageId = pending.replyToMessageId,
+                replyToText = pending.replyToText,
+                replyToSender = pending.replyToSender
             )
         }
     }
@@ -4410,6 +5266,7 @@ class ChatViewModel @JvmOverloads constructor(
             AttachmentType.AUDIO -> "🎵 ${attachment.fileName.ifBlank { "Audio" }}"
             AttachmentType.OFFICE -> "📄 ${attachment.fileName}"
             AttachmentType.FILE -> "📎 ${attachment.fileName.ifBlank { "File" }}"
+            AttachmentType.STICKER -> "😊 Stiker"
             else -> ""
         }
     }
@@ -4461,4 +5318,20 @@ private data class Tuple5<A, B, C, D, E>(
     val c: C,
     val d: D,
     val e: E
+)
+
+private data class PausedVideoUploadState(
+    val file: File,
+    val roomId: String,
+    val chunkMsgId: String,
+    @Volatile var lastChunkIndex: Int,
+    val isGroup: Boolean,
+    val group: TellmeGroup?,
+    val friend: TellmeUser?,
+    val caption: String,
+    val baseAttachment: ChatAttachment,
+    val replyToMessageId: String,
+    val replyToText: String,
+    val replyToSender: String,
+    val optimisticId: String
 )
