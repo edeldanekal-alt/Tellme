@@ -27,17 +27,55 @@ jobs:
       - name: Prepare signing keystore, permissions, and SDK licenses
         env:
           UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'android' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
         run: |
+          rm -f my-upload-key.jks
+          USED_DEBUG_KEYSTORE="false"
           if [ -n "$UPLOAD_KEYSTORE_BASE64" ]; then
             echo "$UPLOAD_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            EFF_STORE_PASS="$STORE_PASSWORD"
+            EFF_KEY_PASS="$KEY_PASSWORD"
           elif [ -s debug.keystore.base64 ]; then
             base64 -d debug.keystore.base64 > my-upload-key.jks || rm -f my-upload-key.jks
+            USED_DEBUG_KEYSTORE="true"
+            EFF_STORE_PASS="android"
+            EFF_KEY_PASS="android"
           elif [ -s debug.keystore ]; then
             cp debug.keystore my-upload-key.jks
+            USED_DEBUG_KEYSTORE="true"
+            EFF_STORE_PASS="android"
+            EFF_KEY_PASS="android"
+          else
+            USED_DEBUG_KEYSTORE="true"
+            EFF_STORE_PASS="android"
+            EFF_KEY_PASS="android"
           fi
+
           if [ ! -s my-upload-key.jks ]; then
             keytool -genkeypair -v -keystore my-upload-key.jks -storepass android -alias upload -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=TellMe Release,O=TellMe,C=ID"
+            USED_DEBUG_KEYSTORE="true"
+            EFF_STORE_PASS="android"
+            EFF_KEY_PASS="android"
           fi
+
+          # Ensure keystore contains alias 'upload' (required by app/build.gradle.kts release signingConfig).
+          # Preserves exact signing certificate / SHA-1 when falling back from debug.keystore (alias: androiddebugkey).
+          if ! keytool -list -keystore my-upload-key.jks -storepass "$EFF_STORE_PASS" -alias upload > /dev/null 2>&1; then
+            if keytool -list -keystore my-upload-key.jks -storepass "$EFF_STORE_PASS" -alias androiddebugkey > /dev/null 2>&1; then
+              echo "Renaming keystore alias 'androiddebugkey' -> 'upload' (SHA-1 preserved)"
+              keytool -changealias -keystore my-upload-key.jks -storepass "$EFF_STORE_PASS" -alias androiddebugkey -destalias upload -keypass "$EFF_KEY_PASS"
+            else
+              FIRST_ALIAS=$(keytool -list -v -keystore my-upload-key.jks -storepass "$EFF_STORE_PASS" | awk -F': ' '/^Alias name:/{print $2; exit}')
+              if [ -n "$FIRST_ALIAS" ]; then
+                echo "Renaming keystore alias '$FIRST_ALIAS' -> 'upload' (SHA-1 preserved)"
+                keytool -changealias -keystore my-upload-key.jks -storepass "$EFF_STORE_PASS" -alias "$FIRST_ALIAS" -destalias upload -keypass "$EFF_KEY_PASS"
+              fi
+            fi
+          fi
+
+          keytool -list -keystore my-upload-key.jks -storepass "$EFF_STORE_PASS" -alias upload | head -n 5
+          echo "USED_DEBUG_KEYSTORE=$USED_DEBUG_KEYSTORE" >> "$GITHUB_ENV"
           chmod +x gradlew
 
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
@@ -64,6 +102,10 @@ jobs:
           TURN_CREDENTIAL: ${{ secrets.TURN_CREDENTIAL }}
         run: |
           set -o pipefail
+          if [ "$USED_DEBUG_KEYSTORE" = "true" ]; then
+            export STORE_PASSWORD="android"
+            export KEY_PASSWORD="android"
+          fi
           if ! ./gradlew :app:assembleRelease \
             --no-daemon \
             --no-configuration-cache \
