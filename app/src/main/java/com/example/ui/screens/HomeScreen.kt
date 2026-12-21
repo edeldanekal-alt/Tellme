@@ -1587,15 +1587,20 @@ private fun ChatsTabContent(
             title = {
                 Text(
                     text = if (confirmUids.size == 1) {
-                        "Hapus Chat Ini?"
+                        "Hapus chat ini untuk saya?"
                     } else {
-                        "Hapus ${confirmUids.size} Chat?"
+                        "Hapus ${confirmUids.size} chat untuk saya?"
                     },
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                 )
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Hapus chat ini untuk saya? Semua isi chat dan media akan dihapus permanen dari HP kamu.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TellmeThemeColors.textSecondary
+                    )
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = if (deleteMediaWithChat) {

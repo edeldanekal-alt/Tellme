@@ -37,13 +37,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ExitToApp
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Reply
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -65,6 +69,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,11 +93,16 @@ import com.example.data.ForwardPayload
 import com.example.data.PrivateMessage
 import com.example.data.TellmeGroup
 import com.example.data.TellmeUser
+import com.example.data.VoipCallType
 import com.example.ui.components.AttachmentPickerSheet
+import com.example.ui.components.CartoonSticker
 import com.example.ui.components.EmojiPickerPanel
 import com.example.ui.components.PaperFlakeDisintegrationRow
+import com.example.ui.components.StickerPickerTray
+import com.example.ui.components.TellmeMediaPlaybackCoordinator
 import com.example.ui.components.TellmeRichInputBar
 import com.example.ui.components.TellmeUserAvatar
+import com.example.ui.components.VideoTrimDialog
 import com.example.ui.components.VoiceNoteRecorderState
 import com.example.ui.components.WhatsAppBubbleItem
 import com.example.ui.components.WhatsAppWallpaperCanvas
@@ -102,6 +112,7 @@ import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeTealGreen
 import com.example.ui.theme.TellmeThemeColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 
 private val GROUP_OFFICE_MIME_TYPES = arrayOf(
@@ -151,9 +162,25 @@ fun GroupChatScreen(
     onInviteFriendsToGroup: (TellmeGroup, List<String>) -> Unit,
     onLeaveGroup: (TellmeGroup) -> Unit,
     onDismissError: () -> Unit,
+    replyingToMessage: PrivateMessage? = null,
+    editingMessage: PrivateMessage? = null,
+    onStartReply: (PrivateMessage) -> Unit = {},
+    onCancelReply: () -> Unit = {},
+    onStartEdit: (PrivateMessage) -> Unit = {},
+    onCancelEdit: () -> Unit = {},
+    onSendSticker: (CartoonSticker) -> Unit = {},
+    onSendTrimmedVideo: (Uri, Long, Long) -> Unit = { uri, _, _ -> onSendMediaAttachment(uri, AttachmentType.VIDEO) },
+    onTogglePauseVideoUpload: (String) -> Unit = {},
+    onToggleGroupAdmin: (TellmeGroup, String, Boolean) -> Unit = { _, _, _ -> },
+    onRemoveGroupMember: (TellmeGroup, String) -> Unit = { _, _ -> },
+    groupCallParticipants: List<TellmeUser> = emptyList(),
+    isInGroupCall: Boolean = false,
+    onJoinGroupCall: (TellmeGroup, VoipCallType) -> Unit = { _, _ -> },
+    onLeaveGroupCall: (TellmeGroup) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
     val visibleMessages = remember(messages, hiddenMessageIds) {
@@ -164,6 +191,8 @@ fun GroupChatScreen(
     val count = visibleMessages.size
 
     var isEmojiOpen by remember { mutableStateOf(false) }
+    var showStickerTab by remember { mutableStateOf(false) }
+    var pendingTrimVideoUri by remember { mutableStateOf<Uri?>(null) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var isRecordingVoice by remember { mutableStateOf(false) }
     var recordingSeconds by remember { mutableIntStateOf(0) }
@@ -210,7 +239,11 @@ fun GroupChatScreen(
     ) { uri ->
         if (uri != null) {
             val resolvedType = com.example.data.MediaAttachmentHelper.resolveGalleryMediaType(context, uri)
-            onSendMediaAttachment(uri, resolvedType)
+            if (resolvedType == AttachmentType.VIDEO) {
+                pendingTrimVideoUri = uri
+            } else {
+                onSendMediaAttachment(uri, resolvedType)
+            }
         }
     }
 
@@ -230,7 +263,7 @@ fun GroupChatScreen(
         val uri = pendingCameraVideoUri
         pendingCameraVideoUri = null
         if (success && uri != null) {
-            onSendMediaAttachment(uri, AttachmentType.VIDEO)
+            pendingTrimVideoUri = uri
         }
     }
 
@@ -279,7 +312,10 @@ fun GroupChatScreen(
     }
 
     DisposableEffect(Unit) {
-        onDispose { recorder.stopAndDiscard() }
+        onDispose {
+            recorder.stopAndDiscard()
+            TellmeMediaPlaybackCoordinator.pauseAll()
+        }
     }
 
     LaunchedEffect(isRecordingVoice) {
@@ -458,6 +494,28 @@ fun GroupChatScreen(
                     }
 
                     IconButton(
+                        onClick = { onJoinGroupCall(group, VoipCallType.AUDIO) },
+                        modifier = Modifier.testTag("group_voice_call_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Call,
+                            contentDescription = "Panggilan suara grup",
+                            tint = Color.White
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { onJoinGroupCall(group, VoipCallType.VIDEO) },
+                        modifier = Modifier.testTag("group_video_call_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Videocam,
+                            contentDescription = "Konferensi video grup",
+                            tint = Color.White
+                        )
+                    }
+
+                    IconButton(
                         onClick = { showInviteDialog = true },
                         modifier = Modifier.testTag("group_invite_button")
                     ) {
@@ -486,6 +544,65 @@ fun GroupChatScreen(
                         .height(1.dp)
                         .background(TellmeGlassHighlight)
                 )
+            }
+        }
+
+        // Active Group Voice/Video Conference Strip
+        if (groupCallParticipants.isNotEmpty() || isInGroupCall) {
+            Surface(
+                color = TellmeSendGreen.copy(alpha = 0.16f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("group_call_banner")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Videocam,
+                        contentDescription = null,
+                        tint = TellmeSendGreen,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Konferensi Grup Aktif (${groupCallParticipants.size} peserta)",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = TellmeThemeColors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val names = groupCallParticipants.joinToString(", ") { it.username.ifBlank { it.nama } }
+                        if (names.isNotBlank()) {
+                            Text(
+                                text = names,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TellmeThemeColors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (isInGroupCall) {
+                        TextButton(
+                            onClick = { onLeaveGroupCall(group) },
+                            modifier = Modifier.testTag("group_call_leave_button")
+                        ) {
+                            Text("Keluar", color = TellmeErrorRed, fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        TextButton(
+                            onClick = { onJoinGroupCall(group, VoipCallType.AUDIO) },
+                            modifier = Modifier.testTag("group_call_join_button")
+                        ) {
+                            Text("Gabung", color = TellmeSendGreen, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
         }
 
@@ -620,7 +737,24 @@ fun GroupChatScreen(
                                     onDeleteForEveryone = { id ->
                                         vanishingMessages = vanishingMessages + (id to isMine)
                                         onDeleteForEveryone(id)
-                                    }
+                                    },
+                                    replyToMessageId = msg.replyToMessageId,
+                                    replyToText = msg.replyToText,
+                                    replyToSender = msg.replyToSender,
+                                    isEdited = msg.isEdited,
+                                    onReplyQuoteClick = { targetId ->
+                                        val idx = visibleMessages.indexOfFirst { it.id == targetId }
+                                        if (idx >= 0) {
+                                            scope.launch { listState.animateScrollToItem(idx) }
+                                        }
+                                    },
+                                    onReplyClick = { onStartReply(msg) },
+                                    onEditClick = if (isMine && (msg.attachment == null || msg.attachment.type == AttachmentType.NONE)) {
+                                        { onStartEdit(msg) }
+                                    } else {
+                                        null
+                                    },
+                                    onPauseResumeUploadClick = { msgId -> onTogglePauseVideoUpload(msgId) }
                                 )
                             }
 
@@ -661,6 +795,75 @@ fun GroupChatScreen(
                             style = MaterialTheme.typography.labelMedium,
                             color = Color.White,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (editingMessage != null || replyingToMessage != null) {
+            val isEditMode = editingMessage != null
+            val bannerTitle = if (isEditMode) {
+                "Edit Pesan"
+            } else {
+                "Membalas ${replyingToMessage?.senderName.orEmpty().ifBlank { "Pesan" }}"
+            }
+            val bannerBody = if (isEditMode) {
+                editingMessage?.text.orEmpty()
+            } else {
+                replyingToMessage?.text.orEmpty().ifBlank { "Lampiran" }
+            }
+            Surface(
+                color = TellmeThemeColors.glassCard,
+                tonalElevation = 2.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag(if (isEditMode) "group_edit_preview_banner" else "group_reply_preview_banner")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(4.dp)
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(if (isEditMode) TellmeThemeColors.accentDarkOrMint else TellmeSendGreen)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Icon(
+                        imageVector = if (isEditMode) Icons.Rounded.Edit else Icons.Rounded.Reply,
+                        contentDescription = null,
+                        tint = if (isEditMode) TellmeThemeColors.accentDarkOrMint else TellmeSendGreen,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = bannerTitle,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = if (isEditMode) TellmeThemeColors.accentDarkOrMint else TellmeSendGreen,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = bannerBody,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TellmeThemeColors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(
+                        onClick = { if (isEditMode) onCancelEdit() else onCancelReply() },
+                        modifier = Modifier.testTag("group_cancel_reply_edit_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Batal",
+                            tint = TellmeThemeColors.textSecondary
                         )
                     }
                 }
@@ -714,12 +917,81 @@ fun GroupChatScreen(
         )
 
         if (isEmojiOpen) {
-            EmojiPickerPanel(
-                onEmojiSelected = onAppendEmoji,
-                onBackspace = onBackspaceEmoji,
-                modifier = Modifier.navigationBarsPadding()
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(TellmeThemeColors.glassCard)
+                    .navigationBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        onClick = { showStickerTab = false },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (!showStickerTab) TellmeSendGreen else TellmeThemeColors.softMint,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("group_picker_tab_emoji")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = "Emoji",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (!showStickerTab) Color.White else TellmeThemeColors.textPrimary
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = { showStickerTab = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (showStickerTab) TellmeSendGreen else TellmeThemeColors.softMint,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("group_picker_tab_sticker")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = "Stiker (10)",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (showStickerTab) Color.White else TellmeThemeColors.textPrimary
+                            )
+                        }
+                    }
+                }
+                if (showStickerTab) {
+                    StickerPickerTray(
+                        onSelectSticker = { sticker -> onSendSticker(sticker) }
+                    )
+                } else {
+                    EmojiPickerPanel(
+                        onEmojiSelected = onAppendEmoji,
+                        onBackspace = onBackspaceEmoji
+                    )
+                }
+            }
         }
+    }
+
+    val trimUri = pendingTrimVideoUri
+    if (trimUri != null) {
+        VideoTrimDialog(
+            videoUri = trimUri,
+            onDismiss = { pendingTrimVideoUri = null },
+            onConfirmTrim = { startMs, endMs ->
+                pendingTrimVideoUri = null
+                onSendTrimmedVideo(trimUri, startMs, endMs)
+            }
+        )
     }
 
     if (showAttachSheet) {
@@ -897,7 +1169,10 @@ fun GroupChatScreen(
                                     ?: if (uid == myUser.uid) myUser else TellmeUser(uid = uid, username = "Anggota")
                             }
                         }
+                        val amIAdmin = group.isAdmin(myUser.uid)
                         items(items = memberDisplayList, key = { "grp_mem_${it.uid}" }) { member ->
+                            val isMemberCreator = member.uid == group.creatorUid
+                            val isMemberAdmin = group.isAdmin(member.uid)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -920,12 +1195,39 @@ fun GroupChatScreen(
                                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                                         color = TellmeThemeColors.textPrimary
                                     )
-                                    if (member.uid == group.creatorUid) {
-                                        Text(
-                                            text = "Pembuat Grup",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = TellmeTealGreen
-                                        )
+                                    val roleLabel = when {
+                                        isMemberCreator -> "Pembuat • Admin"
+                                        isMemberAdmin -> "Admin"
+                                        else -> "Anggota"
+                                    }
+                                    Text(
+                                        text = roleLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isMemberAdmin) TellmeTealGreen else TellmeThemeColors.textSecondary
+                                    )
+                                }
+                                if (amIAdmin && !isMemberCreator && member.uid != myUser.uid) {
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        TextButton(
+                                            onClick = { onToggleGroupAdmin(group, member.uid, !isMemberAdmin) },
+                                            modifier = Modifier.testTag("toggle_admin_${member.uid}")
+                                        ) {
+                                            Text(
+                                                text = if (isMemberAdmin) "Hapus Admin" else "Jadikan Admin",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = TellmeSendGreen
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = { onRemoveGroupMember(group, member.uid) },
+                                            modifier = Modifier.testTag("remove_member_${member.uid}")
+                                        ) {
+                                            Text(
+                                                text = "Keluarkan",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = TellmeErrorRed
+                                            )
+                                        }
                                     }
                                 }
                             }

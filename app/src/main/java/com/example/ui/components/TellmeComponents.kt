@@ -67,6 +67,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Fullscreen
@@ -82,6 +83,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Reply
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SentimentSatisfiedAlt
@@ -114,8 +116,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -308,7 +312,15 @@ fun WhatsAppBubbleItem(
     onForwardMessage: ((ForwardPayload) -> Unit)? = null,
     onDeleteForMe: ((String) -> Unit)? = null,
     onDeleteForEveryone: ((String) -> Unit)? = null,
-    onBlockSender: ((String) -> Unit)? = null
+    onBlockSender: ((String) -> Unit)? = null,
+    replyToMessageId: String = "",
+    replyToText: String = "",
+    replyToSender: String = "",
+    isEdited: Boolean = false,
+    onReplyQuoteClick: ((String) -> Unit)? = null,
+    onReplyClick: (() -> Unit)? = null,
+    onEditClick: (() -> Unit)? = null,
+    onPauseResumeUploadClick: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     var previewImageBytes by remember { mutableStateOf<ByteArray?>(null) }
@@ -340,9 +352,13 @@ fun WhatsAppBubbleItem(
     val canDeleteAny = onDeleteForMe != null || (canDeleteForEveryone && onDeleteForEveryone != null)
     val canSelectMessage = !isPending && onEnterSelectionMode != null
     val canCopyText = text.isNotBlank()
+    val canEditText = isMine && !isPending && !isFailed && onEditClick != null &&
+        text.isNotBlank() && (attachment == null || attachment.type == AttachmentType.NONE)
     val hasActions = !isSelectionMode && (canCopyText || canSelectMessage || (
         !isPending && (
-            (attachment != null && onSaveAttachment != null) ||
+            onReplyClick != null ||
+                canEditText ||
+                (attachment != null && onSaveAttachment != null) ||
                 onForwardMessage != null ||
                 canDeleteAny ||
                 (!isMine && onBlockSender != null && sender.isNotBlank() && sender != "Anonim")
@@ -441,6 +457,48 @@ fun WhatsAppBubbleItem(
                         Spacer(modifier = Modifier.height(3.dp))
                     }
 
+                    if (replyToText.isNotBlank() || replyToMessageId.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = TellmeThemeColors.softMint.copy(alpha = if (isMine) 0.55f else 0.72f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 5.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = replyToMessageId.isNotBlank() && onReplyQuoteClick != null) {
+                                    onReplyQuoteClick?.invoke(replyToMessageId)
+                                }
+                                .testTag("msg_reply_quote_$messageId")
+                        ) {
+                            Row(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(32.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(TellmeSendGreen)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = replyToSender.ifBlank { "Pesan" },
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = TellmeSendGreen,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = replyToText.ifBlank { "Lampiran" },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TellmeThemeColors.textSecondary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     if (attachment != null && attachment.type != AttachmentType.NONE) {
                         when (attachment.type) {
                             AttachmentType.IMAGE -> {
@@ -524,7 +582,8 @@ fun WhatsAppBubbleItem(
                                 VideoBubblePlayer(
                                     messageId = messageId,
                                     attachment = attachment,
-                                    onLongClick = { if (hasActions) showActionMenu = true }
+                                    onLongClick = { if (hasActions) showActionMenu = true },
+                                    onPauseResumeUploadClick = { onPauseResumeUploadClick?.invoke(messageId) }
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                             }
@@ -600,6 +659,24 @@ fun WhatsAppBubbleItem(
                                 Spacer(modifier = Modifier.height(6.dp))
                             }
 
+                            AttachmentType.STICKER -> {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(vertical = 2.dp)
+                                        .combinedClickable(
+                                            onClick = {},
+                                            onLongClick = { if (hasActions) showActionMenu = true }
+                                        )
+                                        .testTag("sticker_bubble_$messageId")
+                                ) {
+                                    CartoonStickerGraphic(
+                                        stickerId = attachment.stickerId.ifBlank { "wave" },
+                                        size = 112.dp
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                            }
+
                             AttachmentType.NONE -> Unit
                         }
                     }
@@ -616,6 +693,8 @@ fun WhatsAppBubbleItem(
                         attachment?.type == AttachmentType.OFFICE && text.startsWith("📄 ")
                         ) && !(
                         attachment?.type == AttachmentType.FILE && text.startsWith("📎 ")
+                        ) && !(
+                        attachment?.type == AttachmentType.STICKER && text.startsWith("😊 ")
                         )
 
                     if (showTextLine) {
@@ -645,6 +724,15 @@ fun WhatsAppBubbleItem(
                                     .minimumInteractiveComponentSize()
                                     .size(16.dp)
                                     .clickable { showActionMenu = true }
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+                        if (isEdited) {
+                            Text(
+                                text = "diedit",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = TellmeThemeColors.textSecondary.copy(alpha = 0.85f),
+                                modifier = Modifier.testTag("msg_edited_label_$messageId")
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                         }
@@ -744,6 +832,38 @@ fun WhatsAppBubbleItem(
                 expanded = showActionMenu,
                 onDismissRequest = { showActionMenu = false }
             ) {
+                if (!isPending && onReplyClick != null) {
+                    DropdownMenuItem(
+                        text = { Text("Balas") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Reply,
+                                contentDescription = null,
+                                tint = TellmeSendGreen
+                            )
+                        },
+                        onClick = {
+                            showActionMenu = false
+                            onReplyClick()
+                        }
+                    )
+                }
+                if (canEditText) {
+                    DropdownMenuItem(
+                        text = { Text("Edit") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = null,
+                                tint = TellmeThemeColors.accentDarkOrMint
+                            )
+                        },
+                        onClick = {
+                            showActionMenu = false
+                            onEditClick?.invoke()
+                        }
+                    )
+                }
                 if (canCopyText) {
                     DropdownMenuItem(
                         text = { Text(stringResource(id = R.string.action_copy_text)) },
@@ -2053,13 +2173,20 @@ private fun VoiceNoteBubblePlayer(
     onOpenExternal: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val playerKey = remember(messageId, isMusic) { "audio_${if (isMusic) "music" else "vn"}_$messageId" }
     var isPlaying by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
-    var totalDurationMs by remember { mutableStateOf(attachment.durationSec * 1000) }
+    var currentPosMs by remember { mutableIntStateOf(0) }
+    var totalDurationMs by remember { mutableIntStateOf(attachment.durationSec * 1000) }
     val playerHolder = remember { mutableStateOf<MediaPlayer?>(null) }
 
-    DisposableEffect(messageId) {
+    DisposableEffect(playerKey) {
+        TellmeMediaPlaybackCoordinator.register(playerKey) {
+            runCatching { playerHolder.value?.pause() }
+            isPlaying = false
+        }
         onDispose {
+            TellmeMediaPlaybackCoordinator.unregister(playerKey)
             runCatching {
                 playerHolder.value?.stop()
                 playerHolder.value?.release()
@@ -2073,20 +2200,22 @@ private fun VoiceNoteBubblePlayer(
             val mp = playerHolder.value
             if (mp != null && mp.isPlaying && mp.duration > 0) {
                 totalDurationMs = mp.duration
+                currentPosMs = mp.currentPosition
                 progress = (mp.currentPosition.toFloat() / mp.duration.toFloat()).coerceIn(0f, 1f)
             }
             delay(150L)
         }
     }
 
-    val durationText = remember(totalDurationMs, attachment.sizeBytes, isMusic) {
+    val durationText = remember(currentPosMs, totalDurationMs, attachment.sizeBytes, isMusic) {
+        val elapsed = formatMmSs(currentPosMs.toLong())
         val totalSec = (totalDurationMs / 1000).coerceAtLeast(0)
         if (totalSec > 0) {
-            String.format("%d:%02d", totalSec / 60, totalSec % 60)
+            "$elapsed / ${formatMmSs(totalDurationMs.toLong())}"
         } else if (isMusic) {
             MediaAttachmentHelper.formatFileSize(attachment.sizeBytes).ifBlank { "Audio" }
         } else {
-            "0:01"
+            "0:00 / 0:01"
         }
     }
 
@@ -2107,7 +2236,9 @@ private fun VoiceNoteBubblePlayer(
                     if (isPlaying) {
                         runCatching { playerHolder.value?.pause() }
                         isPlaying = false
+                        TellmeMediaPlaybackCoordinator.release(playerKey)
                     } else {
+                        TellmeMediaPlaybackCoordinator.claim(playerKey)
                         val existing = playerHolder.value
                         if (existing != null) {
                             runCatching {
@@ -2128,7 +2259,9 @@ private fun VoiceNoteBubblePlayer(
                                         totalDurationMs = duration
                                         setOnCompletionListener {
                                             isPlaying = false
+                                            currentPosMs = 0
                                             progress = 0f
+                                            TellmeMediaPlaybackCoordinator.release(playerKey)
                                         }
                                         start()
                                     }
@@ -2136,6 +2269,7 @@ private fun VoiceNoteBubblePlayer(
                                     isPlaying = true
                                 }
                             } else {
+                                TellmeMediaPlaybackCoordinator.release(playerKey)
                                 onOpenExternal?.invoke()
                             }
                         }
@@ -2144,10 +2278,7 @@ private fun VoiceNoteBubblePlayer(
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    imageVector = when {
-                        isPlaying -> Icons.Rounded.Pause
-                        else -> Icons.Rounded.PlayArrow
-                    },
+                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                     contentDescription = if (isPlaying) "Jeda" else "Putar",
                     tint = Color.White,
                     modifier = Modifier.size(22.dp)
@@ -2155,7 +2286,7 @@ private fun VoiceNoteBubblePlayer(
             }
         }
 
-        Spacer(modifier = Modifier.width(10.dp))
+        Spacer(modifier = Modifier.width(8.dp))
 
         Column(modifier = Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2179,17 +2310,27 @@ private fun VoiceNoteBubblePlayer(
                     modifier = Modifier.weight(1f)
                 )
             }
-            Spacer(modifier = Modifier.height(5.dp))
-            LinearProgressIndicator(
-                progress = { progress },
-                color = if (isMusic) accentColor else TellmeThemeColors.accentDarkOrMint,
-                trackColor = accentColor.copy(alpha = 0.2f),
+            Slider(
+                value = progress.coerceIn(0f, 1f),
+                onValueChange = { fraction ->
+                    progress = fraction
+                    val dur = totalDurationMs
+                    if (dur > 0) {
+                        val targetMs = (fraction * dur).toInt()
+                        currentPosMs = targetMs
+                        runCatching { playerHolder.value?.seekTo(targetMs) }
+                    }
+                },
+                colors = SliderDefaults.colors(
+                    thumbColor = if (isMusic) accentColor else TellmeThemeColors.accentDarkOrMint,
+                    activeTrackColor = if (isMusic) accentColor else TellmeThemeColors.accentDarkOrMint,
+                    inactiveTrackColor = accentColor.copy(alpha = 0.22f)
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp))
+                    .height(24.dp)
+                    .testTag("audio_seekbar_$messageId")
             )
-            Spacer(modifier = Modifier.height(4.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -2214,9 +2355,7 @@ private fun VoiceNoteBubblePlayer(
         }
 
         if (onOpenExternal != null) {
-            IconButton(
-                onClick = onOpenExternal
-            ) {
+            IconButton(onClick = onOpenExternal) {
                 Icon(
                     imageVector = Icons.Rounded.OpenInNew,
                     contentDescription = "Buka dengan aplikasi lain",
@@ -2304,273 +2443,584 @@ private fun AttachmentFileCard(
 private fun VideoBubblePlayer(
     messageId: String,
     attachment: ChatAttachment,
-    onLongClick: () -> Unit = {}
+    onLongClick: () -> Unit = {},
+    onPauseResumeUploadClick: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    var cachedFile by remember(messageId, attachment.dataBase64) { mutableStateOf<File?>(null) }
-    var thumbBitmap by remember(messageId, attachment.dataBase64) { mutableStateOf<Bitmap?>(null) }
-    var durationSec by remember(messageId, attachment.dataBase64) { mutableIntStateOf(attachment.durationSec) }
-    var isPlayingInline by remember(messageId) { mutableStateOf(false) }
-    var showFullscreen by remember(messageId) { mutableStateOf(false) }
-    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
-    var isInlinePaused by remember(messageId) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val playerKey = remember(messageId) { "video_$messageId" }
+    val isUploading = attachment.uploadProgress in 0..99 || attachment.isUploadPaused
 
-    LaunchedEffect(messageId, attachment.dataBase64) {
+    var cachedFile by remember(messageId, attachment.dataBase64, attachment.chunkCount) { mutableStateOf<File?>(null) }
+    var thumbBitmap by remember(messageId, attachment.thumbnailBase64, attachment.dataBase64) { mutableStateOf<Bitmap?>(null) }
+    var durationSec by remember(messageId, attachment.durationSec) { mutableIntStateOf(attachment.durationSec) }
+    var isPlayingInline by remember(messageId) { mutableStateOf(false) }
+    var isInlinePaused by remember(messageId) { mutableStateOf(false) }
+    var showFullscreen by remember(messageId) { mutableStateOf(false) }
+    var isDownloading by remember(messageId) { mutableStateOf(false) }
+    var downloadProgress by remember(messageId) { mutableIntStateOf(0) }
+    var inlinePosMs by remember(messageId) { mutableLongStateOf(0L) }
+    var inlineDurMs by remember(messageId) { mutableLongStateOf((attachment.durationSec * 1000L).coerceAtLeast(0L)) }
+    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+
+    // Load thumbnail ONLY + check if already cached on disk (never auto-download full video!)
+    LaunchedEffect(messageId, attachment.thumbnailBase64, attachment.dataBase64, attachment.chunkMsgId) {
         withContext(Dispatchers.IO) {
-            val file = MediaAttachmentHelper.writeAttachmentToCache(context, messageId, attachment)
-            if (file != null && file.exists()) {
-                cachedFile = file
-                val retriever = MediaMetadataRetriever()
-                runCatching {
-                    retriever.setDataSource(file.absolutePath)
-                    val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    if (frame != null) thumbBitmap = frame
-                    if (durationSec <= 0) {
-                        val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                        if (durMs > 0L) durationSec = (durMs / 1000L).toInt().coerceAtLeast(1)
+            if (thumbBitmap == null && attachment.thumbnailBase64.isNotBlank()) {
+                val bytes = MediaAttachmentHelper.decodeBase64Bytes(attachment.thumbnailBase64)
+                if (bytes != null && bytes.isNotEmpty()) {
+                    runCatching {
+                        thumbBitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                     }
                 }
-                runCatching { retriever.release() }
+            }
+            if (attachment.isChunkedMedia) {
+                val ext = attachment.fileName.substringAfterLast('.', "mp4").ifBlank { "mp4" }
+                val roomDir = com.example.data.TellmeMediaCacheManager.getRoomMediaCacheDir(context, attachment.chunkRoomId)
+                val localFile = File(roomDir, "${attachment.chunkMsgId.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$ext")
+                if (localFile.exists() && localFile.length() > 0L) {
+                    cachedFile = localFile
+                }
+            } else if (attachment.dataBase64.isNotBlank()) {
+                val file = MediaAttachmentHelper.writeAttachmentToCache(context, messageId, attachment)
+                if (file != null && file.exists()) {
+                    cachedFile = file
+                    if (thumbBitmap == null || durationSec <= 0) {
+                        val retriever = MediaMetadataRetriever()
+                        runCatching {
+                            retriever.setDataSource(file.absolutePath)
+                            if (thumbBitmap == null) {
+                                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let {
+                                    thumbBitmap = it
+                                }
+                            }
+                            if (durationSec <= 0) {
+                                val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                                if (durMs > 0L) {
+                                    durationSec = (durMs / 1000L).toInt().coerceAtLeast(1)
+                                    inlineDurMs = durMs
+                                }
+                            }
+                        }
+                        runCatching { retriever.release() }
+                    }
+                }
             }
         }
     }
 
-    DisposableEffect(messageId) {
+    LaunchedEffect(isPlayingInline, isInlinePaused) {
+        while (isPlayingInline && !isInlinePaused) {
+            val vv = videoViewRef
+            if (vv != null && vv.isPlaying) {
+                inlinePosMs = vv.currentPosition.toLong().coerceAtLeast(0L)
+                if (vv.duration > 0) inlineDurMs = vv.duration.toLong()
+            }
+            delay(200L)
+        }
+    }
+
+    DisposableEffect(playerKey) {
+        TellmeMediaPlaybackCoordinator.register(playerKey) {
+            runCatching { videoViewRef?.pause() }
+            isInlinePaused = true
+        }
         onDispose {
+            TellmeMediaPlaybackCoordinator.unregister(playerKey)
             runCatching { videoViewRef?.stopPlayback() }
             videoViewRef = null
         }
     }
 
-    val durationLabel = remember(durationSec) {
-        if (durationSec > 0) {
-            String.format(java.util.Locale.US, "%d:%02d", durationSec / 60, durationSec % 60)
+    val startOrDownloadAndPlay: () -> Unit = {
+        if (isUploading) {
+            onPauseResumeUploadClick()
         } else {
-            "VIDEO"
+            val existing = cachedFile
+            if (existing != null && existing.exists()) {
+                if (!isPlayingInline) {
+                    TellmeMediaPlaybackCoordinator.claim(playerKey)
+                    isPlayingInline = true
+                    isInlinePaused = false
+                } else {
+                    val vv = videoViewRef
+                    if (vv != null) {
+                        if (vv.isPlaying) {
+                            vv.pause()
+                            isInlinePaused = true
+                            TellmeMediaPlaybackCoordinator.release(playerKey)
+                        } else {
+                            TellmeMediaPlaybackCoordinator.claim(playerKey)
+                            vv.start()
+                            isInlinePaused = false
+                        }
+                    }
+                }
+            } else if (attachment.isChunkedMedia && !isDownloading) {
+                isDownloading = true
+                downloadProgress = 1
+                scope.launch {
+                    val res = com.example.data.TellmeRepository().downloadChunkedMediaToCache(
+                        context = context,
+                        roomId = attachment.chunkRoomId,
+                        msgId = attachment.chunkMsgId,
+                        chunkCount = attachment.chunkCount,
+                        fileName = attachment.fileName,
+                        onProgress = { pct -> downloadProgress = pct }
+                    )
+                    isDownloading = false
+                    res.onSuccess { file ->
+                        cachedFile = file
+                        TellmeMediaPlaybackCoordinator.claim(playerKey)
+                        isPlayingInline = true
+                        isInlinePaused = false
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: "Gagal memuat video",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
         }
     }
 
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = Color(0xFF0A141D),
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(210.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .combinedClickable(
-                onClick = {
-                    if (cachedFile != null) {
-                        if (!isPlayingInline) {
-                            isPlayingInline = true
-                            isInlinePaused = false
-                        } else {
-                            val vv = videoViewRef
-                            if (vv != null) {
-                                if (vv.isPlaying) {
-                                    vv.pause()
-                                    isInlinePaused = true
-                                } else {
-                                    vv.start()
-                                    isInlinePaused = false
+    val durationLabel = remember(durationSec, inlineDurMs, inlinePosMs, isPlayingInline) {
+        when {
+            isPlayingInline && inlineDurMs > 0L -> "${formatMmSs(inlinePosMs)} / ${formatMmSs(inlineDurMs)}"
+            durationSec > 0 -> formatMmSs(durationSec * 1000L)
+            else -> "VIDEO"
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = Color(0xFF0A141D),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(210.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .combinedClickable(
+                    onClick = startOrDownloadAndPlay,
+                    onLongClick = onLongClick
+                )
+                .testTag("video_bubble_$messageId")
+        ) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                if (isPlayingInline && cachedFile != null && !isUploading) {
+                    AndroidView(
+                        factory = { ctx ->
+                            VideoView(ctx).apply {
+                                setVideoPath(cachedFile!!.absolutePath)
+                                setOnPreparedListener { mp ->
+                                    mp.isLooping = false
+                                    inlineDurMs = mp.duration.toLong().coerceAtLeast(inlineDurMs)
+                                    start()
                                 }
+                                setOnCompletionListener {
+                                    isPlayingInline = false
+                                    isInlinePaused = false
+                                    inlinePosMs = 0L
+                                    TellmeMediaPlaybackCoordinator.release(playerKey)
+                                }
+                                setOnErrorListener { _, _, _ ->
+                                    isPlayingInline = false
+                                    isInlinePaused = false
+                                    TellmeMediaPlaybackCoordinator.release(playerKey)
+                                    true
+                                }
+                                videoViewRef = this
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (isInlinePaused) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.58f),
+                            modifier = Modifier.size(54.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = "Lanjutkan video",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(32.dp)
+                                )
                             }
                         }
                     }
-                },
-                onLongClick = onLongClick
-            )
-            .testTag("video_bubble_$messageId")
-    ) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            if (isPlayingInline && cachedFile != null) {
-                AndroidView(
-                    factory = { ctx ->
-                        VideoView(ctx).apply {
-                            setVideoPath(cachedFile!!.absolutePath)
-                            setOnPreparedListener { mp ->
-                                mp.isLooping = false
-                                start()
-                            }
-                            setOnCompletionListener {
-                                isPlayingInline = false
-                                isInlinePaused = false
-                            }
-                            setOnErrorListener { _, _, _ ->
-                                isPlayingInline = false
-                                isInlinePaused = false
-                                true
-                            }
-                            videoViewRef = this
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
-                if (isInlinePaused) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color.Black.copy(alpha = 0.58f),
-                        modifier = Modifier.size(54.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
+                } else {
+                    val bmp = thumbBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = attachment.fileName.ifBlank { "Video" },
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xFF10202C)),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
-                                imageVector = Icons.Rounded.PlayArrow,
-                                contentDescription = "Lanjutkan video",
-                                tint = Color.White,
-                                modifier = Modifier.size(32.dp)
+                                imageVector = Icons.Rounded.Videocam,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.35f),
+                                modifier = Modifier.size(48.dp)
                             )
                         }
                     }
-                }
-            } else {
-                val bmp = thumbBitmap
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = attachment.fileName.ifBlank { "Video" },
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
+
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color(0xFF10202C)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Videocam,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.35f),
-                            modifier = Modifier.size(48.dp)
-                        )
-                    }
-                }
+                            .background(Color.Black.copy(alpha = if (isUploading || isDownloading) 0.48f else 0.25f))
+                    )
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.25f))
-                )
-
-                Surface(
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.62f),
-                    modifier = Modifier.size(56.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        if (cachedFile == null) {
+                    if (isUploading) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(horizontal = 18.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.65f),
+                                modifier = Modifier.size(52.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (attachment.isUploadPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                        contentDescription = if (attachment.isUploadPaused) "Lanjutkan upload" else "Jeda upload",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = if (attachment.isUploadPaused) {
+                                    "Upload dijeda ${attachment.uploadProgress.coerceIn(0, 99)}% • Ketuk lanjut"
+                                } else {
+                                    "Mengirim video ${attachment.uploadProgress.coerceIn(0, 99)}%..."
+                                },
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = Color.White
+                            )
+                            LinearProgressIndicator(
+                                progress = { (attachment.uploadProgress.coerceIn(0, 100) / 100f) },
+                                color = TellmeSendGreen,
+                                trackColor = Color.White.copy(alpha = 0.3f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                            )
+                        }
+                    } else if (isDownloading) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             CircularProgressIndicator(
-                                color = Color.White,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(24.dp)
+                                progress = { (downloadProgress.coerceIn(1, 100) / 100f) },
+                                color = TellmeSendGreen,
+                                strokeWidth = 3.dp,
+                                modifier = Modifier.size(44.dp)
                             )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.PlayArrow,
-                                contentDescription = "Putar video",
-                                tint = Color.White,
-                                modifier = Modifier.size(34.dp)
+                            Text(
+                                text = "Memuat $downloadProgress%...",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = Color.White
                             )
+                        }
+                    } else {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.62f),
+                            modifier = Modifier.size(56.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (cachedFile == null && attachment.isChunkedMedia) {
+                                        Icons.Rounded.Download
+                                    } else {
+                                        Icons.Rounded.PlayArrow
+                                    },
+                                    contentDescription = "Putar video",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            // Duration / Video badge
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = Color.Black.copy(alpha = 0.65f),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(8.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Videocam,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = durationLabel,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 10.sp
-                        ),
-                        color = Color.White
-                    )
-                }
-            }
-
-            // Fullscreen toggle button (48dp touch target)
-            if (cachedFile != null) {
-                IconButton(
-                    onClick = {
-                        runCatching { videoViewRef?.pause() }
-                        isInlinePaused = true
-                        showFullscreen = true
-                    },
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .testTag("video_fullscreen_$messageId")
-                ) {
+                // Duration / Video badge
+                if (!isUploading) {
                     Surface(
-                        shape = CircleShape,
-                        color = Color.Black.copy(alpha = 0.58f),
-                        modifier = Modifier.size(32.dp)
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color.Black.copy(alpha = 0.65f),
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(8.dp)
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
                             Icon(
-                                imageVector = Icons.Rounded.Fullscreen,
-                                contentDescription = "Layar penuh",
+                                imageVector = Icons.Rounded.Videocam,
+                                contentDescription = null,
                                 tint = Color.White,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = durationLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp
+                                ),
+                                color = Color.White
                             )
                         }
                     }
                 }
+
+                // Fullscreen toggle button (48dp touch target)
+                if (cachedFile != null && !isUploading) {
+                    IconButton(
+                        onClick = {
+                            runCatching { videoViewRef?.pause() }
+                            isInlinePaused = true
+                            TellmeMediaPlaybackCoordinator.release(playerKey)
+                            showFullscreen = true
+                        },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .testTag("video_fullscreen_$messageId")
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.58f),
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Fullscreen,
+                                    contentDescription = "Layar penuh",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Inline Seekbar while playing inline
+        if (isPlayingInline && inlineDurMs > 0L) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp)
+            ) {
+                Text(
+                    text = formatMmSs(inlinePosMs),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TellmeThemeColors.textSecondary
+                )
+                Slider(
+                    value = (inlinePosMs.toFloat() / inlineDurMs.toFloat()).coerceIn(0f, 1f),
+                    onValueChange = { frac ->
+                        val target = (frac * inlineDurMs).toLong()
+                        inlinePosMs = target
+                        runCatching { videoViewRef?.seekTo(target.toInt()) }
+                    },
+                    colors = SliderDefaults.colors(
+                        thumbColor = TellmeSendGreen,
+                        activeTrackColor = TellmeSendGreen
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(24.dp)
+                        .padding(horizontal = 4.dp)
+                        .testTag("video_inline_seekbar_$messageId")
+                )
+                Text(
+                    text = formatMmSs(inlineDurMs),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TellmeThemeColors.textSecondary
+                )
             }
         }
     }
 
     if (showFullscreen && cachedFile != null) {
-        Dialog(
-            onDismissRequest = { showFullscreen = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
+        FullscreenVideoDialog(
+            messageId = messageId,
+            file = cachedFile!!,
+            onDismiss = { showFullscreen = false }
+        )
+    }
+}
+
+@Composable
+private fun FullscreenVideoDialog(
+    messageId: String,
+    file: File,
+    onDismiss: () -> Unit
+) {
+    var fsVideoView by remember { mutableStateOf<VideoView?>(null) }
+    var isPlaying by remember { mutableStateOf(true) }
+    var posMs by remember { mutableLongStateOf(0L) }
+    var durMs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(isPlaying) {
+        while (isPlaying) {
+            val vv = fsVideoView
+            if (vv != null && vv.isPlaying) {
+                posMs = vv.currentPosition.toLong().coerceAtLeast(0L)
+                if (vv.duration > 0) durMs = vv.duration.toLong()
+            }
+            delay(180L)
+        }
+    }
+
+    DisposableEffect(messageId) {
+        onDispose {
+            runCatching { fsVideoView?.stopPlayback() }
+            fsVideoView = null
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
         ) {
-            Box(
+            AndroidView(
+                factory = { ctx ->
+                    VideoView(ctx).apply {
+                        setVideoPath(file.absolutePath)
+                        setOnPreparedListener { mp ->
+                            durMs = mp.duration.toLong().coerceAtLeast(0L)
+                            start()
+                            isPlaying = true
+                        }
+                        setOnCompletionListener {
+                            isPlaying = false
+                            posMs = durMs
+                        }
+                        fsVideoView = this
+                    }
+                },
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black)
+                    .align(Alignment.Center)
+            )
+
+            // Explicit Close (X) button at top-right (48dp touch target)
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .testTag("video_fullscreen_close_$messageId")
             ) {
-                AndroidView(
-                    factory = { ctx ->
-                        VideoView(ctx).apply {
-                            val mc = MediaController(ctx)
-                            mc.setAnchorView(this)
-                            setMediaController(mc)
-                            setVideoPath(cachedFile!!.absolutePath)
-                            setOnPreparedListener { start() }
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .align(Alignment.Center)
-                )
-                IconButton(
-                    onClick = { showFullscreen = false },
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(16.dp)
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.65f),
+                    modifier = Modifier.size(38.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Tutup",
-                        tint = Color.White
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Tutup",
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+
+            // Bottom seekbar + Play/Pause + elapsed/total duration
+            Surface(
+                color = Color.Black.copy(alpha = 0.65f),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    IconButton(
+                        onClick = {
+                            val vv = fsVideoView ?: return@IconButton
+                            if (isPlaying) {
+                                vv.pause()
+                                isPlaying = false
+                            } else {
+                                if (durMs > 0L && posMs >= durMs) {
+                                    vv.seekTo(0)
+                                    posMs = 0L
+                                }
+                                vv.start()
+                                isPlaying = true
+                            }
+                        },
+                        modifier = Modifier.testTag("video_fullscreen_play_$messageId")
+                    ) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isPlaying) "Jeda" else "Putar",
+                            tint = Color.White
+                        )
+                    }
+                    Text(
+                        text = formatMmSs(posMs),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White
+                    )
+                    Slider(
+                        value = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f,
+                        onValueChange = { frac ->
+                            if (durMs > 0L) {
+                                val target = (frac * durMs).toLong()
+                                posMs = target
+                                runCatching { fsVideoView?.seekTo(target.toInt()) }
+                            }
+                        },
+                        colors = SliderDefaults.colors(
+                            thumbColor = TellmeSendGreen,
+                            activeTrackColor = TellmeSendGreen,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.3f)
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 6.dp)
+                            .testTag("video_fullscreen_seekbar_$messageId")
+                    )
+                    Text(
+                        text = formatMmSs(durMs),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White
                     )
                 }
             }

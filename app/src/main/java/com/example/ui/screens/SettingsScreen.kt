@@ -52,6 +52,8 @@ import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material3.AlertDialog
@@ -147,6 +149,10 @@ fun SettingsScreen(
     onDriveAuthError: (String) -> Unit,
     onUnblockUser: (TellmeUser) -> Unit,
     onBeforeExternalDriveAuth: () -> Unit = {},
+    storageCacheBytes: Long = 0L,
+    storageDbBytes: Long = 0L,
+    isClearingCache: Boolean = false,
+    onClearCache: () -> Unit = {},
     onBackClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -863,6 +869,126 @@ fun SettingsScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+
+                // 5c. Storage & Cache Manager ("Kelola Penyimpanan", max 20 MB media cache)
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = TellmeThemeColors.glassCard,
+                    shadowElevation = 3.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
+                        .testTag("settings_storage_card")
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = TellmeThemeColors.softMint,
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Storage,
+                                        contentDescription = null,
+                                        tint = TellmeThemeColors.accentDarkOrMint,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Kelola Penyimpanan",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = TellmeThemeColors.textPrimary
+                                )
+                                Text(
+                                    text = "Cache media dibatasi otomatis maks 20 MB",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TellmeThemeColors.textSecondary
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = TellmeThemeColors.softMint.copy(alpha = 0.65f),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        text = "Ukuran Cache",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TellmeThemeColors.textSecondary
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = com.example.data.TellmeMediaCacheManager.formatBytes(storageCacheBytes),
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = TellmeThemeColors.textPrimary,
+                                        modifier = Modifier.testTag("settings_storage_cache_value")
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = TellmeThemeColors.softMint.copy(alpha = 0.65f),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        text = "Data / Database",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TellmeThemeColors.textSecondary
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = com.example.data.TellmeMediaCacheManager.formatBytes(storageDbBytes),
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = TellmeThemeColors.textPrimary,
+                                        modifier = Modifier.testTag("settings_storage_db_value")
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        OutlinedButton(
+                            onClick = onClearCache,
+                            enabled = !isClearingCache,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_clear_cache_button")
+                        ) {
+                            if (isClearingCache) {
+                                CircularProgressIndicator(
+                                    color = TellmeSendGreen,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteSweep,
+                                    contentDescription = null,
+                                    tint = TellmeErrorRed,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Hapus Cache",
+                                color = TellmeErrorRed,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     }
                 }

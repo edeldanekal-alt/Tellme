@@ -39,7 +39,9 @@ import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Reply
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
@@ -60,6 +62,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,11 +86,15 @@ import com.example.data.ForwardPayload
 import com.example.data.PrivateMessage
 import com.example.data.TellmeUser
 import com.example.ui.components.AttachmentPickerSheet
+import com.example.ui.components.CartoonSticker
 import com.example.ui.components.EmojiPickerPanel
 import com.example.ui.components.PaperFlakeDisintegrationRow
+import com.example.ui.components.StickerPickerTray
+import com.example.ui.components.TellmeMediaPlaybackCoordinator
 import com.example.ui.components.TellmeRichInputBar
 import com.example.ui.components.TellmeUserAvatar
 import com.example.ui.components.TypingIndicatorBubble
+import com.example.ui.components.VideoTrimDialog
 import com.example.ui.components.VoiceNoteRecorderState
 import com.example.ui.components.WhatsAppBubbleItem
 import com.example.ui.components.WhatsAppWallpaperCanvas
@@ -95,9 +102,11 @@ import com.example.ui.theme.TellmeErrorRed
 import com.example.ui.theme.TellmeGlassHighlight
 import com.example.ui.theme.TellmeMintOnline
 import com.example.ui.theme.TellmeOfflineGray
+import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeTealGreen
 import com.example.ui.theme.TellmeThemeColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 
 private val OFFICE_MIME_TYPES = arrayOf(
@@ -155,9 +164,19 @@ fun PrivateChatScreen(
     onDismissError: () -> Unit,
     unreadCount: Int = 0,
     onScrolledToBottomWithUnread: () -> Unit = {},
+    replyingToMessage: PrivateMessage? = null,
+    editingMessage: PrivateMessage? = null,
+    onStartReply: (PrivateMessage) -> Unit = {},
+    onCancelReply: () -> Unit = {},
+    onStartEdit: (PrivateMessage) -> Unit = {},
+    onCancelEdit: () -> Unit = {},
+    onSendSticker: (CartoonSticker) -> Unit = {},
+    onSendTrimmedVideo: (Uri, Long, Long) -> Unit = { uri, _, _ -> onSendMediaAttachment(uri, AttachmentType.VIDEO) },
+    onTogglePauseVideoUpload: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
     val visibleMessages = remember(messages, hiddenMessageIds) {
@@ -168,6 +187,8 @@ fun PrivateChatScreen(
     val count = visibleMessages.size
 
     var isEmojiOpen by remember { mutableStateOf(false) }
+    var showStickerTab by remember { mutableStateOf(false) }
+    var pendingTrimVideoUri by remember { mutableStateOf<Uri?>(null) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var isRecordingVoice by remember { mutableStateOf(false) }
     var recordingSeconds by remember { mutableIntStateOf(0) }
@@ -212,7 +233,11 @@ fun PrivateChatScreen(
     ) { uri ->
         if (uri != null) {
             val resolvedType = com.example.data.MediaAttachmentHelper.resolveGalleryMediaType(context, uri)
-            onSendMediaAttachment(uri, resolvedType)
+            if (resolvedType == AttachmentType.VIDEO) {
+                pendingTrimVideoUri = uri
+            } else {
+                onSendMediaAttachment(uri, resolvedType)
+            }
         }
     }
 
@@ -232,7 +257,7 @@ fun PrivateChatScreen(
         val uri = pendingCameraVideoUri
         pendingCameraVideoUri = null
         if (success && uri != null) {
-            onSendMediaAttachment(uri, AttachmentType.VIDEO)
+            pendingTrimVideoUri = uri
         }
     }
 
@@ -301,7 +326,10 @@ fun PrivateChatScreen(
     }
 
     DisposableEffect(Unit) {
-        onDispose { recorder.stopAndDiscard() }
+        onDispose {
+            recorder.stopAndDiscard()
+            TellmeMediaPlaybackCoordinator.pauseAll()
+        }
     }
 
     LaunchedEffect(isRecordingVoice) {
@@ -743,6 +771,27 @@ fun PrivateChatScreen(
                                     onDeleteForEveryone = { id ->
                                         vanishingMessages = vanishingMessages + (id to isMine)
                                         onDeleteForEveryone(id)
+                                    },
+                                    replyToMessageId = msg.replyToMessageId,
+                                    replyToText = msg.replyToText,
+                                    replyToSender = msg.replyToSender,
+                                    isEdited = msg.isEdited,
+                                    onReplyQuoteClick = { targetId ->
+                                        val idx = visibleMessages.indexOfFirst { it.id == targetId }
+                                        if (idx >= 0) {
+                                            scope.launch { listState.animateScrollToItem(idx) }
+                                        }
+                                    },
+                                    onReplyClick = {
+                                        onStartReply(msg)
+                                    },
+                                    onEditClick = if (isMine && (msg.attachment == null || msg.attachment.type == AttachmentType.NONE)) {
+                                        { onStartEdit(msg) }
+                                    } else {
+                                        null
+                                    },
+                                    onPauseResumeUploadClick = { msgId ->
+                                        onTogglePauseVideoUpload(msgId)
                                     }
                                 )
                             }
@@ -798,6 +847,75 @@ fun PrivateChatScreen(
             }
         }
 
+        if (editingMessage != null || replyingToMessage != null) {
+            val isEditMode = editingMessage != null
+            val bannerTitle = if (isEditMode) {
+                "Edit Pesan"
+            } else {
+                "Membalas ${replyingToMessage?.senderName.orEmpty().ifBlank { "Pesan" }}"
+            }
+            val bannerBody = if (isEditMode) {
+                editingMessage?.text.orEmpty()
+            } else {
+                replyingToMessage?.text.orEmpty().ifBlank { "Lampiran" }
+            }
+            Surface(
+                color = TellmeThemeColors.glassCard,
+                tonalElevation = 2.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag(if (isEditMode) "edit_preview_banner" else "reply_preview_banner")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(4.dp)
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(if (isEditMode) TellmeThemeColors.accentDarkOrMint else TellmeSendGreen)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Icon(
+                        imageVector = if (isEditMode) Icons.Rounded.Edit else Icons.Rounded.Reply,
+                        contentDescription = null,
+                        tint = if (isEditMode) TellmeThemeColors.accentDarkOrMint else TellmeSendGreen,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = bannerTitle,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = if (isEditMode) TellmeThemeColors.accentDarkOrMint else TellmeSendGreen,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = bannerBody,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TellmeThemeColors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(
+                        onClick = { if (isEditMode) onCancelEdit() else onCancelReply() },
+                        modifier = Modifier.testTag("cancel_reply_edit_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Batal",
+                            tint = TellmeThemeColors.textSecondary
+                        )
+                    }
+                }
+            }
+        }
+
         TellmeRichInputBar(
             value = messageInput,
             isSending = isSending,
@@ -845,12 +963,83 @@ fun PrivateChatScreen(
         )
 
         if (isEmojiOpen) {
-            EmojiPickerPanel(
-                onEmojiSelected = onAppendEmoji,
-                onBackspace = onBackspaceEmoji,
-                modifier = Modifier.navigationBarsPadding()
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(TellmeThemeColors.glassCard)
+                    .navigationBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        onClick = { showStickerTab = false },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (!showStickerTab) TellmeSendGreen else TellmeThemeColors.softMint,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("picker_tab_emoji")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = "Emoji",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (!showStickerTab) Color.White else TellmeThemeColors.textPrimary
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = { showStickerTab = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (showStickerTab) TellmeSendGreen else TellmeThemeColors.softMint,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("picker_tab_sticker")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = "Stiker (10)",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (showStickerTab) Color.White else TellmeThemeColors.textPrimary
+                            )
+                        }
+                    }
+                }
+                if (showStickerTab) {
+                    StickerPickerTray(
+                        onSelectSticker = { sticker ->
+                            onSendSticker(sticker)
+                        }
+                    )
+                } else {
+                    EmojiPickerPanel(
+                        onEmojiSelected = onAppendEmoji,
+                        onBackspace = onBackspaceEmoji
+                    )
+                }
+            }
         }
+    }
+
+    val trimUri = pendingTrimVideoUri
+    if (trimUri != null) {
+        VideoTrimDialog(
+            videoUri = trimUri,
+            onDismiss = { pendingTrimVideoUri = null },
+            onConfirmTrim = { startMs, endMs ->
+                pendingTrimVideoUri = null
+                onSendTrimmedVideo(trimUri, startMs, endMs)
+            }
+        )
     }
 
     if (showAttachSheet) {

@@ -135,6 +135,20 @@
     "voip_video": {
       ".read": "auth != null",
       ".write": "auth != null"
+    },
+    "media_chunks": {
+      "$roomId": {
+        "$msgId": {
+          ".read": "auth != null",
+          ".write": "auth != null"
+        }
+      }
+    },
+    "group_calls": {
+      "$groupId": {
+        ".read": "auth != null",
+        ".write": "auth != null"
+      }
     }
   }
 }

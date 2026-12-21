@@ -1442,6 +1442,9 @@ class TellmeRepository(
         attachment: ChatAttachment? = null,
         friendVisibleOnline: Boolean = false,
         presetMessageId: String,
+        replyToMessageId: String = "",
+        replyToText: String = "",
+        replyToSender: String = "",
         onServerAck: (Boolean) -> Unit,
         onServerResult: ((Boolean, String?) -> Unit)? = null
     ) {
@@ -1474,6 +1477,9 @@ class TellmeRepository(
                 put("senderUid", myUid)
                 put("senderName", myUsername)
                 put("text", summaryText)
+                if (replyToMessageId.isNotBlank()) put("replyToMessageId", replyToMessageId)
+                if (replyToText.isNotBlank()) put("replyToText", replyToText)
+                if (replyToSender.isNotBlank()) put("replyToSender", replyToSender)
                 if (attachment != null && attachment.type != AttachmentType.NONE) {
                     put("attachmentType", attachment.type.name)
                     put("attachmentName", attachment.fileName)
@@ -1481,6 +1487,11 @@ class TellmeRepository(
                     put("attachmentData", attachment.dataBase64)
                     put("attachmentSize", attachment.sizeBytes)
                     put("durationSec", attachment.durationSec)
+                    if (attachment.thumbnailBase64.isNotBlank()) put("thumbnailBase64", attachment.thumbnailBase64)
+                    if (attachment.chunkCount > 0) put("chunkCount", attachment.chunkCount)
+                    if (attachment.chunkRoomId.isNotBlank()) put("chunkRoomId", attachment.chunkRoomId)
+                    if (attachment.chunkMsgId.isNotBlank()) put("chunkMsgId", attachment.chunkMsgId)
+                    if (attachment.stickerId.isNotBlank()) put("stickerId", attachment.stickerId)
                 }
             }.toString()
 
@@ -2767,6 +2778,7 @@ class TellmeRepository(
             AttachmentType.AUDIO -> "🎵 ${attachment.fileName.ifBlank { "Audio" }}"
             AttachmentType.OFFICE -> "📄 ${attachment.fileName}"
             AttachmentType.FILE -> "📎 ${attachment.fileName.ifBlank { "File" }}"
+            AttachmentType.STICKER -> "😊 Stiker"
             AttachmentType.NONE -> ""
         }
     }
@@ -2780,7 +2792,12 @@ class TellmeRepository(
             mimeType = obj.optString("attachmentMime", ""),
             dataBase64 = obj.optString("attachmentData", ""),
             sizeBytes = obj.optLong("attachmentSize", 0L),
-            durationSec = obj.optInt("durationSec", 0)
+            durationSec = obj.optInt("durationSec", 0),
+            thumbnailBase64 = obj.optString("thumbnailBase64", ""),
+            chunkCount = obj.optInt("chunkCount", 0),
+            chunkRoomId = obj.optString("chunkRoomId", ""),
+            chunkMsgId = obj.optString("chunkMsgId", ""),
+            stickerId = obj.optString("stickerId", "")
         )
     }
 
@@ -2865,7 +2882,12 @@ class TellmeRepository(
             text = text,
             timestampMillis = ts,
             formattedTime = timeLabel,
-            attachment = attachment
+            attachment = attachment,
+            replyToMessageId = obj.optString("replyToMessageId", ""),
+            replyToText = obj.optString("replyToText", ""),
+            replyToSender = obj.optString("replyToSender", ""),
+            isEdited = obj.optBoolean("isEdited", false),
+            editedAt = obj.optLong("editedAt", 0L)
         )
     }
 
@@ -3275,6 +3297,7 @@ class TellmeRepository(
             )
             db.getReference("groups/$groupId/info").setValue(infoMap).awaitResult()
             db.getReference("groups/$groupId/members/${creator.uid}").setValue(true).awaitResult()
+            db.getReference("groups/$groupId/admins/${creator.uid}").setValue(true).awaitResult()
             db.getReference("users/${creator.uid}/groups/$groupId").setValue(true).awaitResult()
 
             val distinctInvites = invitedFriendUids.distinct().filter { it.isNotBlank() && it != creator.uid }
@@ -3303,7 +3326,8 @@ class TellmeRepository(
                     createdAt = createdAt,
                     memberUids = listOf(creator.uid),
                     pendingInviteUids = distinctInvites,
-                    memberProfiles = listOf(creator)
+                    memberProfiles = listOf(creator),
+                    adminUids = listOf(creator.uid)
                 )
             )
         } catch (e: Exception) {
@@ -3453,6 +3477,14 @@ class TellmeRepository(
                                     val uid = p.key.orEmpty()
                                     if (uid.isNotBlank() && p.getValue(Boolean::class.java) == true) uid else null
                                 }
+                                val creatorUid = info.child("creatorUid").getValue(String::class.java).orEmpty()
+                                val adminUids = buildSet {
+                                    if (creatorUid.isNotBlank()) add(creatorUid)
+                                    gSnap.child("admins").children.forEach { a ->
+                                        val uid = a.key.orEmpty()
+                                        if (uid.isNotBlank() && a.getValue(Boolean::class.java) == true) add(uid)
+                                    }
+                                }.toList()
                                 val memberProfiles = memberUids.map { uid ->
                                     async { fetchUserProfile(uid, useCache = true).getOrNull() }
                                 }.awaitAll().filterNotNull()
@@ -3460,14 +3492,15 @@ class TellmeRepository(
                                 TellmeGroup(
                                     groupId = gid,
                                     name = name,
-                                    creatorUid = info.child("creatorUid").getValue(String::class.java).orEmpty(),
+                                    creatorUid = creatorUid,
                                     creatorName = info.child("creatorName").getValue(String::class.java).orEmpty(),
                                     createdAt = info.child("createdAt").getValue(Long::class.java)
                                         ?: info.child("createdAt").getValue(Double::class.java)?.toLong()
                                         ?: 0L,
                                     memberUids = memberUids,
                                     pendingInviteUids = pendingUids,
-                                    memberProfiles = memberProfiles
+                                    memberProfiles = memberProfiles,
+                                    adminUids = adminUids
                                 )
                             }.getOrNull()
                         }
@@ -3557,7 +3590,10 @@ class TellmeRepository(
         groupId: String,
         sender: TellmeUser,
         text: String,
-        attachment: ChatAttachment? = null
+        attachment: ChatAttachment? = null,
+        replyToMessageId: String = "",
+        replyToText: String = "",
+        replyToSender: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             val db = databaseOrNull()
@@ -3579,6 +3615,9 @@ class TellmeRepository(
                     cleanText.ifBlank { attachment?.let { defaultAttachmentSummary(it) }.orEmpty() }
                 )
                 put("timestamp", now)
+                if (replyToMessageId.isNotBlank()) put("replyToMessageId", replyToMessageId)
+                if (replyToText.isNotBlank()) put("replyToText", replyToText)
+                if (replyToSender.isNotBlank()) put("replyToSender", replyToSender)
                 if (attachment != null && attachment.type != AttachmentType.NONE) {
                     put("attachmentType", attachment.type.name)
                     put("attachmentName", attachment.fileName)
@@ -3586,6 +3625,11 @@ class TellmeRepository(
                     put("attachmentData", attachment.dataBase64)
                     put("attachmentSize", attachment.sizeBytes)
                     put("durationSec", attachment.durationSec)
+                    if (attachment.thumbnailBase64.isNotBlank()) put("thumbnailBase64", attachment.thumbnailBase64)
+                    if (attachment.chunkCount > 0) put("chunkCount", attachment.chunkCount)
+                    if (attachment.chunkRoomId.isNotBlank()) put("chunkRoomId", attachment.chunkRoomId)
+                    if (attachment.chunkMsgId.isNotBlank()) put("chunkMsgId", attachment.chunkMsgId)
+                    if (attachment.stickerId.isNotBlank()) put("stickerId", attachment.stickerId)
                 }
             }.toString()
 
@@ -3621,5 +3665,306 @@ class TellmeRepository(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    // =====================================================================
+    // EDIT MESSAGE (OWN TEXT MESSAGES — NO TIME LIMIT, REALTIME)
+    // =====================================================================
+
+    suspend fun editPrivateMessageText(
+        myUid: String,
+        friendUid: String,
+        original: PrivateMessage,
+        newText: String
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        try {
+            val cleanText = newText.trim()
+            require(cleanText.isNotEmpty()) { "Pesan tidak boleh kosong" }
+            val roomId = PinGenerator.buildPrivateRoomId(myUid, friendUid)
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val editedAt = serverNowMillis()
+            val innerPayload = JSONObject().apply {
+                put("senderUid", original.senderUid.ifBlank { myUid })
+                put("senderName", original.senderName)
+                put("text", cleanText)
+                put("timestamp", original.timestampMillis)
+                put("isEdited", true)
+                put("editedAt", editedAt)
+                if (original.replyToMessageId.isNotBlank()) put("replyToMessageId", original.replyToMessageId)
+                if (original.replyToText.isNotBlank()) put("replyToText", original.replyToText)
+                if (original.replyToSender.isNotBlank()) put("replyToSender", original.replyToSender)
+            }.toString()
+            val enc = TellmeCrypto.encryptText(innerPayload, TellmeCrypto.privateRoomScope(roomId))
+            db.getReference("private_chat/$roomId/${original.id}").updateChildren(
+                mapOf(
+                    "enc" to enc,
+                    "isEdited" to true,
+                    "editedAt" to editedAt
+                )
+            ).awaitResult()
+            Result.success(editedAt)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun editGroupMessageText(
+        myUid: String,
+        groupId: String,
+        original: PrivateMessage,
+        newText: String
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        try {
+            val cleanText = newText.trim()
+            require(cleanText.isNotEmpty()) { "Pesan tidak boleh kosong" }
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val editedAt = serverNowMillis()
+            val innerPayload = JSONObject().apply {
+                put("senderUid", original.senderUid.ifBlank { myUid })
+                put("senderName", original.senderName)
+                put("text", cleanText)
+                put("timestamp", original.timestampMillis)
+                put("isEdited", true)
+                put("editedAt", editedAt)
+                if (original.replyToMessageId.isNotBlank()) put("replyToMessageId", original.replyToMessageId)
+                if (original.replyToText.isNotBlank()) put("replyToText", original.replyToText)
+                if (original.replyToSender.isNotBlank()) put("replyToSender", original.replyToSender)
+            }.toString()
+            val enc = TellmeCrypto.encryptText(innerPayload, TellmeCrypto.groupScope(groupId))
+            db.getReference("group_chat/$groupId/${original.id}").updateChildren(
+                mapOf(
+                    "enc" to enc,
+                    "isEdited" to true,
+                    "editedAt" to editedAt
+                )
+            ).awaitResult()
+            Result.success(editedAt)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // =====================================================================
+    // STREAMING CHUNKED VIDEO/MEDIA UPLOAD & ON-DEMAND DOWNLOAD (ZERO OOM!)
+    // =====================================================================
+
+    suspend fun uploadMediaFileChunked(
+        roomId: String,
+        msgId: String,
+        file: java.io.File,
+        startChunkIndex: Int = 0,
+        isPaused: () -> Boolean = { false },
+        onProgress: (percent: Int, uploadedChunks: Int, totalChunks: Int) -> Unit
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        try {
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val fileSize = file.length()
+            if (fileSize <= 0L) {
+                return@withContext Result.failure(IllegalStateException("File video kosong"))
+            }
+            val chunkBytes = VideoCompressor.MAX_CHUNK_RAW_BYTES
+            val totalChunks = ((fileSize + chunkBytes - 1L) / chunkBytes).toInt().coerceAtLeast(1)
+            val baseRef = db.getReference("media_chunks/$roomId/$msgId")
+
+            java.io.FileInputStream(file).use { input ->
+                if (startChunkIndex > 0) {
+                    val skipBytes = startChunkIndex.toLong() * chunkBytes.toLong()
+                    var skipped = 0L
+                    while (skipped < skipBytes) {
+                        val s = input.skip(skipBytes - skipped)
+                        if (s <= 0) break
+                        skipped += s
+                    }
+                }
+                val buf = ByteArray(chunkBytes)
+                var chunkIdx = startChunkIndex
+                while (chunkIdx < totalChunks) {
+                    if (isPaused()) {
+                        return@withContext Result.failure(IllegalStateException("PAUSED_AT:$chunkIdx"))
+                    }
+                    var readTotal = 0
+                    while (readTotal < buf.size) {
+                        val n = input.read(buf, readTotal, buf.size - readTotal)
+                        if (n <= 0) break
+                        readTotal += n
+                    }
+                    if (readTotal <= 0) break
+                    val encoded = android.util.Base64.encodeToString(buf, 0, readTotal, android.util.Base64.NO_WRAP)
+                    baseRef.child(chunkIdx.toString()).setValue(encoded).awaitResult()
+                    chunkIdx++
+                    val pct = ((chunkIdx * 100f) / totalChunks.toFloat()).toInt().coerceIn(1, 100)
+                    onProgress(pct, chunkIdx, totalChunks)
+                }
+            }
+            Result.success(totalChunks)
+        } catch (_: OutOfMemoryError) {
+            System.gc()
+            Result.failure(IllegalStateException("Memori hampir habis saat mengunggah video."))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun downloadChunkedMediaToCache(
+        context: android.content.Context,
+        roomId: String,
+        msgId: String,
+        chunkCount: Int,
+        fileName: String,
+        onProgress: (Int) -> Unit = {}
+    ): Result<java.io.File> = withContext(Dispatchers.IO) {
+        val ext = fileName.substringAfterLast('.', "mp4").ifBlank { "mp4" }
+        val roomDir = TellmeMediaCacheManager.getRoomMediaCacheDir(context, roomId)
+        val outFile = java.io.File(roomDir, "${msgId.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$ext")
+        if (outFile.exists() && outFile.length() > 0L) {
+            outFile.setLastModified(System.currentTimeMillis())
+            onProgress(100)
+            return@withContext Result.success(outFile)
+        }
+        val tmpFile = java.io.File(roomDir, "${outFile.name}.part")
+        try {
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val baseRef = db.getReference("media_chunks/$roomId/$msgId")
+            java.io.FileOutputStream(tmpFile).use { fos ->
+                for (i in 0 until chunkCount) {
+                    val snap = baseRef.child(i.toString()).get().awaitResult()
+                    val b64 = snap.getValue(String::class.java).orEmpty()
+                    if (b64.isBlank()) {
+                        throw IllegalStateException("Potongan video #$i tidak ditemukan")
+                    }
+                    val decoded = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                    fos.write(decoded)
+                    val pct = (((i + 1) * 100f) / chunkCount.coerceAtLeast(1).toFloat()).toInt().coerceIn(1, 100)
+                    onProgress(pct)
+                }
+                fos.flush()
+            }
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+            TellmeMediaCacheManager.evictToLimit(context)
+            Result.success(outFile)
+        } catch (_: OutOfMemoryError) {
+            runCatching { tmpFile.delete() }
+            System.gc()
+            Result.failure(IllegalStateException("Memori hampir habis saat memutar video."))
+        } catch (e: Exception) {
+            runCatching { tmpFile.delete() }
+            Result.failure(e)
+        }
+    }
+
+    // =====================================================================
+    // GROUP ADMIN PRIVILEGES & GROUP VOICE/VIDEO CONFERENCE SIGNALING
+    // =====================================================================
+
+    suspend fun toggleGroupAdmin(
+        actorUid: String,
+        group: TellmeGroup,
+        targetUid: String,
+        makeAdmin: Boolean
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            require(group.isAdmin(actorUid)) { "Hanya admin grup yang dapat mengubah peran admin" }
+            require(targetUid != group.creatorUid) { "Pembuat grup selalu menjadi admin" }
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val ref = db.getReference("groups/${group.groupId}/admins/$targetUid")
+            if (makeAdmin) ref.setValue(true).awaitResult() else ref.removeValue().awaitResult()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun removeGroupMember(
+        actorUid: String,
+        group: TellmeGroup,
+        targetUid: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            require(group.isAdmin(actorUid)) { "Hanya admin grup yang dapat mengeluarkan anggota" }
+            require(targetUid != group.creatorUid) { "Pembuat grup tidak dapat dikeluarkan" }
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            coroutineScope {
+                val j1 = async { db.getReference("groups/${group.groupId}/members/$targetUid").removeValue().awaitResult() }
+                val j2 = async { db.getReference("groups/${group.groupId}/admins/$targetUid").removeValue().awaitResult() }
+                val j3 = async { db.getReference("users/$targetUid/groups/${group.groupId}").removeValue().awaitResult() }
+                j1.await(); j2.await(); j3.await()
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun joinGroupCall(
+        groupId: String,
+        user: TellmeUser,
+        callType: VoipCallType
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val pRef = db.getReference("group_calls/$groupId/participants/${user.uid}")
+            pRef.setValue(
+                mapOf(
+                    "uid" to user.uid,
+                    "name" to user.username.ifBlank { user.nama },
+                    "foto" to user.foto,
+                    "type" to callType.name,
+                    "joinedAt" to ServerValue.TIMESTAMP
+                )
+            ).awaitResult()
+            runCatching { pRef.onDisconnect().removeValue() }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun leaveGroupCall(groupId: String, uid: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val db = databaseOrNull() ?: return@withContext Result.success(Unit)
+            db.getReference("group_calls/$groupId/participants/$uid").removeValue().awaitResult()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun observeGroupCallParticipants(groupId: String): Flow<List<TellmeUser>> = callbackFlow {
+        val db = databaseOrNull()
+        if (db == null || groupId.isBlank()) {
+            trySend(emptyList())
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference("group_calls/$groupId/participants")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val list = snapshot.children.mapNotNull { c ->
+                    val uid = c.child("uid").getValue(String::class.java).orEmpty()
+                    if (uid.isBlank()) return@mapNotNull null
+                    TellmeUser(
+                        uid = uid,
+                        username = c.child("name").getValue(String::class.java).orEmpty(),
+                        nama = c.child("name").getValue(String::class.java).orEmpty(),
+                        foto = c.child("foto").getValue(String::class.java).orEmpty(),
+                        isOnline = true
+                    )
+                }
+                trySend(list)
+            }
+            override fun onCancelled(error: DatabaseError) = Unit
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { runCatching { ref.removeEventListener(listener) } }
     }
 }

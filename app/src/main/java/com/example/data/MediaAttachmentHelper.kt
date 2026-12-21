@@ -360,6 +360,7 @@ object MediaAttachmentHelper {
                         AttachmentType.AUDIO -> "tellme_audio_${System.currentTimeMillis()}.mp3"
                         AttachmentType.OFFICE -> "tellme_doc_${System.currentTimeMillis()}.pdf"
                         AttachmentType.FILE -> "tellme_file_${System.currentTimeMillis()}"
+                        AttachmentType.STICKER -> "tellme_sticker_${System.currentTimeMillis()}.png"
                         AttachmentType.NONE -> "tellme_file_${System.currentTimeMillis()}"
                     }
                 }

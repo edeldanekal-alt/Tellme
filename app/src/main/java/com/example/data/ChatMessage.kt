@@ -7,7 +7,8 @@ enum class AttachmentType {
     VIDEO,
     OFFICE,
     AUDIO,
-    FILE;
+    FILE,
+    STICKER;
 
     companion object {
         fun fromWire(value: String?): AttachmentType {
@@ -22,8 +23,18 @@ data class ChatAttachment(
     val mimeType: String = "",
     val dataBase64: String = "",
     val sizeBytes: Long = 0L,
-    val durationSec: Int = 0
-)
+    val durationSec: Int = 0,
+    val thumbnailBase64: String = "",
+    val chunkCount: Int = 0,
+    val chunkRoomId: String = "",
+    val chunkMsgId: String = "",
+    val uploadProgress: Int = -1,
+    val isUploadPaused: Boolean = false,
+    val stickerId: String = ""
+) {
+    val isChunkedMedia: Boolean
+        get() = chunkCount > 0 && chunkRoomId.isNotBlank() && chunkMsgId.isNotBlank()
+}
 
 data class ChatMessage(
     val id: String,

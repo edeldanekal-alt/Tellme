@@ -15,7 +15,8 @@ data class OfflineSnapshot(
     val privateChats: Map<String, List<PrivateMessage>> = emptyMap(),
     val groupChats: Map<String, List<PrivateMessage>> = emptyMap(),
     val privateChatTimestamps: Map<String, Long> = emptyMap(),
-    val privateChatUnreadCounts: Map<String, Int> = emptyMap()
+    val privateChatUnreadCounts: Map<String, Int> = emptyMap(),
+    val privateChatClearedBeforeTs: Map<String, Long> = emptyMap()
 )
 
 class TellmeOfflineCache(private val context: Context) {
@@ -103,6 +104,15 @@ class TellmeOfflineCache(private val context: Context) {
                     if (v > 0) put(k, v)
                 }
             }
+            val privateChatClearedBeforeTs = buildMap {
+                val obj = root.optJSONObject("privateChatClearedBeforeTs") ?: JSONObject()
+                val iter = obj.keys()
+                while (iter.hasNext()) {
+                    val k = iter.next()
+                    val v = obj.optLong(k, 0L)
+                    if (v > 0L) put(k, v)
+                }
+            }
             OfflineSnapshot(
                 user = user,
                 friends = friends,
@@ -111,7 +121,8 @@ class TellmeOfflineCache(private val context: Context) {
                 privateChats = privateChats,
                 groupChats = groupChats,
                 privateChatTimestamps = privateChatTimestamps,
-                privateChatUnreadCounts = privateChatUnreadCounts
+                privateChatUnreadCounts = privateChatUnreadCounts,
+                privateChatClearedBeforeTs = privateChatClearedBeforeTs
             )
         }.getOrNull()
     }
@@ -169,16 +180,31 @@ class TellmeOfflineCache(private val context: Context) {
         }
     }
 
-    suspend fun deletePrivateChat(uid: String, friendUid: String, roomId: String) {
+    suspend fun deletePrivateChat(uid: String, friendUid: String, roomId: String, clearedAtTs: Long = System.currentTimeMillis()) {
         updateSnapshot(uid) { current ->
             val chats = current.privateChats.toMutableMap().apply { remove(roomId) }
             val timestamps = current.privateChatTimestamps.toMutableMap().apply { remove(friendUid) }
             val unread = current.privateChatUnreadCounts.toMutableMap().apply { remove(friendUid) }
+            val cleared = current.privateChatClearedBeforeTs.toMutableMap().apply {
+                put(friendUid, maxOf(this[friendUid] ?: 0L, clearedAtTs))
+            }
             current.copy(
                 privateChats = chats,
                 privateChatTimestamps = timestamps,
-                privateChatUnreadCounts = unread
+                privateChatUnreadCounts = unread,
+                privateChatClearedBeforeTs = cleared
             )
+        }
+    }
+
+    suspend fun saveClearedBeforeTimestamps(uid: String, cleared: Map<String, Long>) {
+        if (cleared.isEmpty()) return
+        updateSnapshot(uid) { current ->
+            val merged = current.privateChatClearedBeforeTs.toMutableMap()
+            cleared.forEach { (k, v) ->
+                if (v > (merged[k] ?: 0L)) merged[k] = v
+            }
+            current.copy(privateChatClearedBeforeTs = merged)
         }
     }
 
@@ -228,9 +254,23 @@ class TellmeOfflineCache(private val context: Context) {
                             }
                         }
                     )
+                    put(
+                        "privateChatClearedBeforeTs",
+                        JSONObject().apply {
+                            next.privateChatClearedBeforeTs.forEach { (friendUid, ts) ->
+                                if (ts > 0L) put(friendUid, ts)
+                            }
+                        }
+                    )
                 }.toString()
                 val encrypted = TellmeCrypto.encryptText(root, TellmeCrypto.userProfileScope(uid))
-                cacheFileFor(uid).writeText(encrypted, Charsets.UTF_8)
+                val target = cacheFileFor(uid)
+                val tmp = File(target.parentFile, "${target.name}.tmp")
+                tmp.writeText(encrypted, Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(encrypted, Charsets.UTF_8)
+                    tmp.delete()
+                }
             }
         }
     }
@@ -300,6 +340,15 @@ class TellmeOfflineCache(private val context: Context) {
                         val v = obj.optInt(k, 0)
                         if (v > 0) put(k, v)
                     }
+                },
+                privateChatClearedBeforeTs = buildMap {
+                    val obj = root.optJSONObject("privateChatClearedBeforeTs") ?: JSONObject()
+                    val iter = obj.keys()
+                    while (iter.hasNext()) {
+                        val k = iter.next()
+                        val v = obj.optLong(k, 0L)
+                        if (v > 0L) put(k, v)
+                    }
                 }
             )
         }.getOrNull()
@@ -343,6 +392,7 @@ class TellmeOfflineCache(private val context: Context) {
         put("createdAt", g.createdAt)
         put("memberUids", JSONArray(g.memberUids))
         put("pendingInviteUids", JSONArray(g.pendingInviteUids))
+        put("adminUids", JSONArray(g.adminUids))
         put("memberProfiles", JSONArray().apply { g.memberProfiles.forEach { put(userToJson(it)) } })
     }
 
@@ -363,7 +413,11 @@ class TellmeOfflineCache(private val context: Context) {
         memberProfiles = buildList {
             val arr = o.optJSONArray("memberProfiles") ?: JSONArray()
             for (i in 0 until arr.length()) arr.optJSONObject(i)?.let(::userFromJson)?.let(::add)
-        }
+        },
+        adminUids = buildList {
+            val arr = o.optJSONArray("adminUids") ?: JSONArray()
+            for (i in 0 until arr.length()) add(arr.optString(i, ""))
+        }.filter { it.isNotBlank() }
     )
 
     private fun callLogToJson(c: CallLogEntry) = JSONObject().apply {
@@ -396,13 +450,29 @@ class TellmeOfflineCache(private val context: Context) {
         put("timestampMillis", m.timestampMillis)
         put("formattedTime", m.formattedTime)
         put("deliveryState", m.deliveryState.name)
+        if (m.replyToMessageId.isNotBlank()) put("replyToMessageId", m.replyToMessageId)
+        if (m.replyToText.isNotBlank()) put("replyToText", m.replyToText)
+        if (m.replyToSender.isNotBlank()) put("replyToSender", m.replyToSender)
+        if (m.isEdited) put("isEdited", true)
+        if (m.editedAt > 0L) put("editedAt", m.editedAt)
         m.attachment?.let { att ->
             put("attType", att.type.name)
             put("attName", att.fileName)
             put("attMime", att.mimeType)
-            put("attData", att.dataBase64)
+            // Never cache giant Base64 videos inside the JSON snapshot (prevents 188 MB bloat / OOM).
+            val safeData = if (att.type == AttachmentType.VIDEO && att.dataBase64.length > 80_000) {
+                ""
+            } else {
+                att.dataBase64
+            }
+            put("attData", safeData)
             put("attSize", att.sizeBytes)
             put("attDur", att.durationSec)
+            if (att.thumbnailBase64.isNotBlank()) put("attThumb", att.thumbnailBase64)
+            if (att.chunkCount > 0) put("attChunkCount", att.chunkCount)
+            if (att.chunkRoomId.isNotBlank()) put("attChunkRoomId", att.chunkRoomId)
+            if (att.chunkMsgId.isNotBlank()) put("attChunkMsgId", att.chunkMsgId)
+            if (att.stickerId.isNotBlank()) put("attStickerId", att.stickerId)
         }
     }
 
@@ -415,7 +485,12 @@ class TellmeOfflineCache(private val context: Context) {
                 mimeType = o.optString("attMime", ""),
                 dataBase64 = o.optString("attData", ""),
                 sizeBytes = o.optLong("attSize", 0L),
-                durationSec = o.optInt("attDur", 0)
+                durationSec = o.optInt("attDur", 0),
+                thumbnailBase64 = o.optString("attThumb", ""),
+                chunkCount = o.optInt("attChunkCount", 0),
+                chunkRoomId = o.optString("attChunkRoomId", ""),
+                chunkMsgId = o.optString("attChunkMsgId", ""),
+                stickerId = o.optString("attStickerId", "")
             )
         } else {
             null
@@ -432,6 +507,11 @@ class TellmeOfflineCache(private val context: Context) {
             formattedTime = o.optString("formattedTime", "--:--"),
             isPending = false,
             attachment = att,
+            replyToMessageId = o.optString("replyToMessageId", ""),
+            replyToText = o.optString("replyToText", ""),
+            replyToSender = o.optString("replyToSender", ""),
+            isEdited = o.optBoolean("isEdited", false),
+            editedAt = o.optLong("editedAt", 0L),
             deliveryState = ds
         )
     }

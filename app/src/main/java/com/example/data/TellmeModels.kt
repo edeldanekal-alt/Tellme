@@ -50,8 +50,14 @@ data class TellmeGroup(
     val createdAt: Long = 0L,
     val memberUids: List<String> = emptyList(),
     val pendingInviteUids: List<String> = emptyList(),
-    val memberProfiles: List<TellmeUser> = emptyList()
-)
+    val memberProfiles: List<TellmeUser> = emptyList(),
+    val adminUids: List<String> = emptyList()
+) {
+    fun isAdmin(uid: String): Boolean {
+        val clean = uid.trim()
+        return clean.isNotEmpty() && (clean == creatorUid || clean in adminUids)
+    }
+}
 
 data class GroupInvite(
     val groupId: String = "",
@@ -188,6 +194,11 @@ data class PrivateMessage(
     val isPending: Boolean = false,
     val isFailed: Boolean = false,
     val attachment: ChatAttachment? = null,
+    val replyToMessageId: String = "",
+    val replyToText: String = "",
+    val replyToSender: String = "",
+    val isEdited: Boolean = false,
+    val editedAt: Long = 0L,
     val deliveryState: MessageDeliveryState = when {
         isFailed -> MessageDeliveryState.FAILED
         isPending -> MessageDeliveryState.PENDING

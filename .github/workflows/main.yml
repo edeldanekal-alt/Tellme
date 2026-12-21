@@ -1,4 +1,4 @@
-name: Build TellMe APK
+name: Build TellMe Release APK
 
 on:
   push:
@@ -24,13 +24,19 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Prepare debug keystore, permissions, and SDK licenses
+      - name: Prepare signing keystore, permissions, and SDK licenses
+        env:
+          UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
         run: |
-          if [ -s debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore || rm -f debug.keystore
+          if [ -n "$UPLOAD_KEYSTORE_BASE64" ]; then
+            echo "$UPLOAD_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+          elif [ -s debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > my-upload-key.jks || rm -f my-upload-key.jks
+          elif [ -s debug.keystore ]; then
+            cp debug.keystore my-upload-key.jks
           fi
-          if [ ! -s debug.keystore ]; then
-            keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          if [ ! -s my-upload-key.jks ]; then
+            keytool -genkeypair -v -keystore my-upload-key.jks -storepass android -alias upload -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=TellMe Release,O=TellMe,C=ID"
           fi
           chmod +x gradlew
 
@@ -48,31 +54,38 @@ jobs:
             fi
           fi
 
-      - name: Build Debug APK
+      - name: Build Release APK (arm64-v8a, R8 minified & shrunk)
         env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'android' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
           TURN_URLS: ${{ secrets.TURN_URLS }}
           TURN_USERNAME: ${{ secrets.TURN_USERNAME }}
           TURN_CREDENTIAL: ${{ secrets.TURN_CREDENTIAL }}
         run: |
           set -o pipefail
-          if ! ./gradlew :app:assembleDebug \
+          if ! ./gradlew :app:assembleRelease \
             --no-daemon \
             --no-configuration-cache \
             --max-workers=2 \
             -Dorg.gradle.jvmargs="-Xmx2560m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
             --stacktrace 2>&1 | tee gradle-build.log; then
             {
-              echo "### Gradle Build Error (last 80 lines)"
+              echo "### Gradle Release Build Error (last 80 lines)"
               echo '```text'
               tail -n 80 gradle-build.log
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+          ls -lh app/build/outputs/apk/release/app-release.apk
+          APK_BYTES=$(stat -c%s app/build/outputs/apk/release/app-release.apk)
+          APK_MB=$(awk "BEGIN {printf \"%.2f\", $APK_BYTES/1048576}")
+          echo "### TellMe Release APK (arm64-v8a): ${APK_MB} MB" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload APK
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
           name: TellMe-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
