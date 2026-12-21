@@ -671,8 +671,8 @@ fun WhatsAppBubbleItem(
                                         .testTag("sticker_bubble_$messageId")
                                 ) {
                                     CartoonStickerGraphic(
-                                        stickerId = attachment.stickerId.ifBlank { "wave" },
-                                        size = 112.dp
+                                        stickerId = attachment.stickerId.ifBlank { "otw_bro" },
+                                        size = 132.dp
                                     )
                                 }
                                 Spacer(modifier = Modifier.height(4.dp))

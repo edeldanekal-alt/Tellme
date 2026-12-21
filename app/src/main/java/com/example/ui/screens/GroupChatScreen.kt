@@ -961,7 +961,7 @@ fun GroupChatScreen(
                             modifier = Modifier.padding(vertical = 8.dp)
                         ) {
                             Text(
-                                text = "Stiker (10)",
+                                text = "Stiker (20)",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                 color = if (showStickerTab) Color.White else TellmeThemeColors.textPrimary
                             )
