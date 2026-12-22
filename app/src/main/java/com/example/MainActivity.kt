@@ -743,7 +743,8 @@ class MainActivity : ComponentActivity() {
                                         onCancelEdit = viewModel::cancelEditPrivate,
                                         onSendSticker = viewModel::sendPrivateSticker,
                                         onSendTrimmedVideo = viewModel::sendPrivateTrimmedVideo,
-                                        onTogglePauseVideoUpload = viewModel::togglePauseVideoUpload
+                                        onTogglePauseVideoUpload = viewModel::togglePauseVideoUpload,
+                                        onCancelMediaUpload = viewModel::cancelMediaUpload
                                     )
                                 }
                             }
@@ -761,6 +762,8 @@ class MainActivity : ComponentActivity() {
                                         messageInput = uiState.groupMessageInput,
                                         isSending = uiState.isSendingGroup,
                                         isInitialLoading = uiState.isInitialGroupLoading,
+                                        isLoadingOlderMessages = uiState.isLoadingOlderGroupMessages,
+                                        hasMoreOlderMessages = uiState.hasMoreOlderGroupMessages,
                                         isOnline = uiState.isOnline,
                                         chatBackground = uiState.chatBackground,
                                         errorMessage = uiState.groupChatError,
@@ -789,6 +792,8 @@ class MainActivity : ComponentActivity() {
                                         onSendSticker = viewModel::sendGroupSticker,
                                         onSendTrimmedVideo = viewModel::sendGroupTrimmedVideo,
                                         onTogglePauseVideoUpload = viewModel::togglePauseVideoUpload,
+                                        onCancelMediaUpload = viewModel::cancelMediaUpload,
+                                        onLoadOlderMessages = viewModel::loadOlderGroupMessages,
                                         onToggleGroupAdmin = viewModel::toggleGroupAdmin,
                                         onRemoveGroupMember = viewModel::removeGroupMember,
                                         groupCallParticipants = uiState.groupCallParticipants,
@@ -823,7 +828,8 @@ class MainActivity : ComponentActivity() {
                                 onDeleteRecentChats = { uids -> viewModel.deleteRecentChats(uids, false) },
                                 onPinOrUnpinChat = viewModel::pinOrUnpinRecentChat,
                                 onDeleteRecentChatsWithOption = viewModel::deleteRecentChats,
-                                onBlockedCallAttempt = viewModel::showBlockedCallDialog
+                                onBlockedCallAttempt = viewModel::showBlockedCallDialog,
+                                onRefresh = viewModel::refreshHomeData
                             )
                         }
 

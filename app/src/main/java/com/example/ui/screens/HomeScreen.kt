@@ -71,8 +71,10 @@ import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -166,6 +168,7 @@ fun HomeScreen(
     onPinOrUnpinChat: (String) -> Unit = {},
     onDeleteRecentChatsWithOption: (Set<String>, Boolean) -> Unit = { uids, _ -> onDeleteRecentChats(uids) },
     onBlockedCallAttempt: (TellmeUser) -> Unit = {},
+    onRefresh: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val currentUser = uiState.currentUser ?: return
@@ -474,7 +477,9 @@ fun HomeScreen(
                     incomingGroupInvitesCount = uiState.incomingGroupInvites.size,
                     callLogs = uiState.callLogs,
                     isLoadingFriends = uiState.isLoadingFriends,
+                    isRefreshing = uiState.isRefreshingHome,
                     isOnline = uiState.isOnline,
+                    onRefresh = onRefresh,
                     onOpenMyProfile = onOpenMyProfile,
                     onOpenGroupsTab = { onSelectTab(MainTab.GROUPS) },
                     onOpenFriendsTab = { onSelectTab(MainTab.FRIENDS) },
@@ -507,9 +512,11 @@ fun HomeScreen(
                     blockedUsers = uiState.blockedUsers,
                     addFriendInput = uiState.addFriendInput,
                     isAddingFriend = uiState.isAddingFriend,
+                    isRefreshing = uiState.isRefreshingHome,
                     addFriendFeedback = uiState.addFriendFeedback,
                     addFriendIsError = uiState.addFriendIsError,
                     addFriendBlockedTarget = uiState.addFriendBlockedTarget,
+                    onRefresh = onRefresh,
                     onInputChanged = onAddFriendInputChanged,
                     onAddFriendClick = onAddFriendClick,
                     onAcceptRequest = onAcceptFriendRequest,
@@ -536,6 +543,7 @@ fun HomeScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ChatsTabContent(
     currentUser: TellmeUser,
@@ -549,7 +557,9 @@ private fun ChatsTabContent(
     incomingGroupInvitesCount: Int,
     callLogs: List<CallLogEntry>,
     isLoadingFriends: Boolean,
+    isRefreshing: Boolean = false,
     isOnline: Boolean = true,
+    onRefresh: () -> Unit = {},
     onOpenMyProfile: () -> Unit,
     onOpenGroupsTab: () -> Unit,
     onOpenFriendsTab: () -> Unit,
@@ -659,6 +669,13 @@ private fun ChatsTabContent(
         }
     }
 
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("chats_pull_to_refresh")
+    ) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -1392,6 +1409,7 @@ private fun ChatsTabContent(
                 }
             }
         }
+    }
     }
 
     val popupPeer = callLogPopupPeer
@@ -2527,6 +2545,7 @@ private fun CreateGroupDialog(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun FriendsTabContent(
     currentUser: TellmeUser,
@@ -2536,9 +2555,11 @@ private fun FriendsTabContent(
     blockedUsers: List<TellmeUser>,
     addFriendInput: String,
     isAddingFriend: Boolean,
+    isRefreshing: Boolean = false,
     addFriendFeedback: String?,
     addFriendIsError: Boolean,
     addFriendBlockedTarget: TellmeUser? = null,
+    onRefresh: () -> Unit = {},
     onInputChanged: (String) -> Unit,
     onAddFriendClick: () -> Unit,
     onAcceptRequest: (FriendRequest) -> Unit,
@@ -2553,6 +2574,13 @@ private fun FriendsTabContent(
     var copiedBanner by remember { mutableStateOf(false) }
     var friendPendingBlock by remember { mutableStateOf<TellmeUser?>(null) }
 
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("friends_pull_to_refresh")
+    ) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -3160,6 +3188,7 @@ private fun FriendsTabContent(
                 }
             }
         }
+    }
     }
 
     val targetToBlock = friendPendingBlock

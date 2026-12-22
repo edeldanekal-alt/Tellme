@@ -3537,7 +3537,8 @@ class TellmeRepository(
 
     suspend fun fetchGroupMessages(
         myUid: String,
-        groupId: String
+        groupId: String,
+        limit: Int = 50
     ): Result<List<PrivateMessage>> = withContext(Dispatchers.IO) {
         try {
             val db = databaseOrNull()
@@ -3560,39 +3561,85 @@ class TellmeRepository(
                 }
             }
 
-            val msgsSnap = db.getReference("group_chat/$groupId").get().awaitResult()
+            val msgsSnap = db.getReference("group_chat/$groupId")
+                .orderByKey()
+                .limitToLast(limit.coerceAtLeast(1))
+                .get()
+                .awaitResult()
             if (!msgsSnap.exists()) return@withContext Result.success(emptyList())
 
-            val scope = TellmeCrypto.groupScope(groupId)
-            val parsed = msgsSnap.children.mapNotNull { child ->
-                val key = child.key.orEmpty()
-                if (key.isBlank() || key in deletedIds) return@mapNotNull null
-                val enc = child.child("enc").getValue(String::class.java).orEmpty()
-                if (!TellmeCrypto.isEncrypted(enc)) return@mapNotNull null
-                val plain = TellmeCrypto.decryptText(enc, scope)
-                val obj = runCatching { JSONObject(plain) }.getOrNull() ?: return@mapNotNull null
-                val attachment = extractAttachment(obj)
-                val text = obj.optString("text").ifBlank { obj.optString("pesan") }
-                if (text.isBlank() && attachment == null) return@mapNotNull null
-                val ts = obj.optLong("timestamp", 0L).takeIf { it > 0L }
-                    ?: (FirebasePushIdDecoder.decodeTimestamp(key) ?: 0L)
-                val timeLabel = if (ts > 0L) FirebasePushIdDecoder.formatHourMinute(ts) else "--:--"
-                PrivateMessage(
-                    id = key,
-                    senderUid = obj.optString("senderUid", ""),
-                    senderName = obj.optString("senderName", "Anggota").ifBlank { "Anggota" },
-                    text = text,
-                    timestampMillis = ts,
-                    formattedTime = timeLabel,
-                    deliveryState = MessageDeliveryState.DELIVERED_DOUBLE_GRAY,
-                    attachment = attachment
-                )
-            }.sortedBy { it.id }
-
-            Result.success(parsed)
+            Result.success(parseGroupMessagesSnapshot(groupId, msgsSnap, deletedIds))
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    suspend fun loadOlderGroupMessages(
+        myUid: String,
+        groupId: String,
+        beforeMessageId: String,
+        limit: Int = 50
+    ): Result<List<PrivateMessage>> = withContext(Dispatchers.IO) {
+        try {
+            if (beforeMessageId.isBlank()) return@withContext Result.success(emptyList())
+            val db = databaseOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val deletedSnap = runCatching {
+                db.getReference("group_chat_meta/$groupId/deletedForEveryone").get().awaitResult()
+            }.getOrNull()
+            val deletedIds = buildSet {
+                deletedSnap?.children?.forEach { c ->
+                    if (c.getValue(Boolean::class.java) == true) {
+                        c.key?.let(::add)
+                    }
+                }
+            }
+            val msgsSnap = db.getReference("group_chat/$groupId")
+                .orderByKey()
+                .endBefore(beforeMessageId)
+                .limitToLast(limit.coerceAtLeast(1))
+                .get()
+                .awaitResult()
+            if (!msgsSnap.exists()) return@withContext Result.success(emptyList())
+            Result.success(
+                parseGroupMessagesSnapshot(groupId, msgsSnap, deletedIds)
+                    .filter { it.id != beforeMessageId }
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun parseGroupMessagesSnapshot(
+        groupId: String,
+        msgsSnap: com.google.firebase.database.DataSnapshot,
+        deletedIds: Set<String>
+    ): List<PrivateMessage> {
+        val scope = TellmeCrypto.groupScope(groupId)
+        return msgsSnap.children.mapNotNull { child ->
+            val key = child.key.orEmpty()
+            if (key.isBlank() || key in deletedIds) return@mapNotNull null
+            val enc = child.child("enc").getValue(String::class.java).orEmpty()
+            if (!TellmeCrypto.isEncrypted(enc)) return@mapNotNull null
+            val plain = TellmeCrypto.decryptText(enc, scope)
+            val obj = runCatching { JSONObject(plain) }.getOrNull() ?: return@mapNotNull null
+            val attachment = extractAttachment(obj)
+            val text = obj.optString("text").ifBlank { obj.optString("pesan") }
+            if (text.isBlank() && attachment == null) return@mapNotNull null
+            val ts = obj.optLong("timestamp", 0L).takeIf { it > 0L }
+                ?: (FirebasePushIdDecoder.decodeTimestamp(key) ?: 0L)
+            val timeLabel = if (ts > 0L) FirebasePushIdDecoder.formatHourMinute(ts) else "--:--"
+            PrivateMessage(
+                id = key,
+                senderUid = obj.optString("senderUid", ""),
+                senderName = obj.optString("senderName", "Anggota").ifBlank { "Anggota" },
+                text = text,
+                timestampMillis = ts,
+                formattedTime = timeLabel,
+                deliveryState = MessageDeliveryState.DELIVERED_DOUBLE_GRAY,
+                attachment = attachment
+            )
+        }.sortedBy { it.id }
     }
 
     suspend fun sendGroupMessage(

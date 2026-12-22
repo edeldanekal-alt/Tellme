@@ -143,6 +143,8 @@ fun GroupChatScreen(
     messageInput: String,
     isSending: Boolean,
     isInitialLoading: Boolean,
+    isLoadingOlderMessages: Boolean = false,
+    hasMoreOlderMessages: Boolean = false,
     isOnline: Boolean,
     chatBackground: ChatBackgroundStyle = ChatBackgroundStyle.DEFAULT,
     errorMessage: String?,
@@ -171,6 +173,8 @@ fun GroupChatScreen(
     onSendSticker: (CartoonSticker) -> Unit = {},
     onSendTrimmedVideo: (Uri, Long, Long) -> Unit = { uri, _, _ -> onSendMediaAttachment(uri, AttachmentType.VIDEO) },
     onTogglePauseVideoUpload: (String) -> Unit = {},
+    onCancelMediaUpload: (String) -> Unit = {},
+    onLoadOlderMessages: () -> Unit = {},
     onToggleGroupAdmin: (TellmeGroup, String, Boolean) -> Unit = { _, _, _ -> },
     onRemoveGroupMember: (TellmeGroup, String) -> Unit = { _, _ -> },
     groupCallParticipants: List<TellmeUser> = emptyList(),
@@ -680,6 +684,12 @@ fun GroupChatScreen(
                     }
 
                     else -> {
+                        LaunchedEffect(listState.firstVisibleItemIndex, hasMoreOlderMessages, isLoadingOlderMessages) {
+                            if (listState.firstVisibleItemIndex == 0 && hasMoreOlderMessages && !isLoadingOlderMessages) {
+                                onLoadOlderMessages()
+                            }
+                        }
+
                         LazyColumn(
                             state = listState,
                             modifier = Modifier
@@ -688,6 +698,22 @@ fun GroupChatScreen(
                             contentPadding = PaddingValues(10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            if (isLoadingOlderMessages) {
+                                item(key = "group_loading_older_indicator") {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            strokeWidth = 2.dp,
+                                            color = TellmeThemeColors.accentDarkOrMint
+                                        )
+                                    }
+                                }
+                            }
                             items(
                                 items = visibleMessages,
                                 key = { it.id }
@@ -754,7 +780,8 @@ fun GroupChatScreen(
                                     } else {
                                         null
                                     },
-                                    onPauseResumeUploadClick = { msgId -> onTogglePauseVideoUpload(msgId) }
+                                    onPauseResumeUploadClick = { msgId -> onTogglePauseVideoUpload(msgId) },
+                                    onCancelUploadClick = onCancelMediaUpload
                                 )
                             }
 

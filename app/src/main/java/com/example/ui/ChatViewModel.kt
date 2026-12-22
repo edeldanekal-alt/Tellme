@@ -154,6 +154,7 @@ data class TellmeUiState(
     val outgoingFriendRequests: List<OutgoingFriendRequest> = emptyList(),
     val blockedUsers: List<TellmeUser> = emptyList(),
     val isLoadingFriends: Boolean = false,
+    val isRefreshingHome: Boolean = false,
     val addFriendInput: String = "",
     val isAddingFriend: Boolean = false,
     val addFriendFeedback: String? = null,
@@ -187,6 +188,8 @@ data class TellmeUiState(
     val groupMessageInput: String = "",
     val isSendingGroup: Boolean = false,
     val isInitialGroupLoading: Boolean = false,
+    val isLoadingOlderGroupMessages: Boolean = false,
+    val hasMoreOlderGroupMessages: Boolean = false,
     val groupChatError: String? = null,
 
     // Private 1-on-1 chat
@@ -282,7 +285,10 @@ class ChatViewModel @JvmOverloads constructor(
     private var privateCacheSaveJob: Job? = null
     private var groupCallObserverJob: Job? = null
     private val pausedUploadMsgIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val cancelledUploadMsgIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val pausedVideoUploads = java.util.concurrent.ConcurrentHashMap<String, PausedVideoUploadState>()
+    private val activeMediaUploadJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val activeMediaTempFiles = java.util.concurrent.ConcurrentHashMap<String, File>()
     private var validatedNetworkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var firebaseInfoConnected = false
     @Volatile private var hasValidatedNetwork = false
@@ -2101,6 +2107,26 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    fun refreshHomeData() {
+        val user = _uiState.value.currentUser ?: return
+        if (_uiState.value.isRefreshingHome) return
+        _uiState.update { it.copy(isRefreshingHome = true) }
+        viewModelScope.launch {
+            try {
+                withTimeoutOrNull(10_000L) {
+                    coroutineScope {
+                        val fDef = async { refreshFriendsAndRequests(user.uid) }
+                        val gDef = async { refreshGroupsAndInvites(user.uid) }
+                        fDef.await()
+                        gDef.await()
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isRefreshingHome = false) }
+            }
+        }
+    }
+
     private suspend fun refreshGroupsAndInvites(myUid: String) {
         val (groupsRes, invitesRes) = coroutineScope {
             val gDef = async { repository.fetchUserGroups(myUid) }
@@ -2811,6 +2837,8 @@ class ChatViewModel @JvmOverloads constructor(
                 groupCallParticipants = emptyList(),
                 isInGroupCall = false,
                 isInitialGroupLoading = true,
+                isLoadingOlderGroupMessages = false,
+                hasMoreOlderGroupMessages = false,
                 groupChatError = null
             )
         }
@@ -3026,13 +3054,18 @@ class ChatViewModel @JvmOverloads constructor(
         )
         pausedVideoUploads[optimisticId] = stateEntry
         pausedUploadMsgIds.remove(optimisticId)
-        viewModelScope.launch {
+        cancelledUploadMsgIds.remove(optimisticId)
+        activeMediaTempFiles[optimisticId] = file
+        activeMediaUploadJobs[optimisticId]?.cancel()
+        val job = viewModelScope.launch {
             val uploadRes = CloudinaryUploader.uploadFile(
                 file = file,
                 fileName = baseAttachment.fileName.ifBlank { file.name },
                 mimeType = baseAttachment.mimeType.ifBlank { "video/mp4" },
-                isCancelled = { optimisticId in pausedUploadMsgIds },
+                uploadId = optimisticId,
+                isCancelled = { optimisticId in pausedUploadMsgIds || optimisticId in cancelledUploadMsgIds },
                 onProgress = { pct ->
+                    if (optimisticId in cancelledUploadMsgIds) return@uploadFile
                     val updatedList = pendingGroupMessages.map { m ->
                         if (m.id == optimisticId) {
                             m.copy(attachment = m.attachment?.copy(uploadProgress = pct, isUploadPaused = false))
@@ -3051,10 +3084,16 @@ class ChatViewModel @JvmOverloads constructor(
                     }
                 }
             )
+            activeMediaUploadJobs.remove(optimisticId)
             uploadRes.fold(
                 onSuccess = { secureUrl ->
+                    if (optimisticId in cancelledUploadMsgIds) {
+                        runCatching { file.delete() }
+                        return@fold
+                    }
                     pausedVideoUploads.remove(optimisticId)
                     pausedUploadMsgIds.remove(optimisticId)
+                    activeMediaTempFiles.remove(optimisticId)
                     val finalAtt = baseAttachment.copy(
                         dataBase64 = "",
                         chunkCount = 0,
@@ -3102,7 +3141,10 @@ class ChatViewModel @JvmOverloads constructor(
                 },
                 onFailure = { err ->
                     val msg = err.message.orEmpty()
-                    if (msg == "UPLOAD_PAUSED" || optimisticId in pausedUploadMsgIds) {
+                    if (optimisticId in cancelledUploadMsgIds) {
+                        runCatching { file.delete() }
+                        return@fold
+                    } else if (msg == "UPLOAD_PAUSED" || optimisticId in pausedUploadMsgIds) {
                         pausedVideoUploads[optimisticId]?.lastChunkIndex = 0
                         pendingGroupMessages = pendingGroupMessages.map { m ->
                             if (m.id == optimisticId) m.copy(attachment = m.attachment?.copy(uploadProgress = 0, isUploadPaused = true)) else m
@@ -3117,6 +3159,7 @@ class ChatViewModel @JvmOverloads constructor(
                     } else {
                         pausedVideoUploads.remove(optimisticId)
                         pausedUploadMsgIds.remove(optimisticId)
+                        activeMediaTempFiles.remove(optimisticId)
                         runCatching { file.delete() }
                         pendingGroupMessages = pendingGroupMessages.filterNot { it.id == optimisticId }
                         _uiState.update { s ->
@@ -3129,6 +3172,7 @@ class ChatViewModel @JvmOverloads constructor(
                 }
             )
         }
+        activeMediaUploadJobs[optimisticId] = job
     }
 
     fun toggleGroupAdmin(group: TellmeGroup, targetUid: String, makeAdmin: Boolean) {
@@ -3407,11 +3451,20 @@ class ChatViewModel @JvmOverloads constructor(
                             )
                             return@fold
                         }
+                        cancelledUploadMsgIds.remove(optimisticId)
+                        activeMediaTempFiles[optimisticId] = prepared.file
+                        val currentJob = kotlinx.coroutines.currentCoroutineContext()[Job]
+                        if (currentJob != null) {
+                            activeMediaUploadJobs[optimisticId] = currentJob
+                        }
                         val uploadRes = CloudinaryUploader.uploadFile(
                             file = prepared.file,
                             fileName = prepared.fileName,
                             mimeType = prepared.mimeType,
+                            uploadId = optimisticId,
+                            isCancelled = { optimisticId in cancelledUploadMsgIds },
                             onProgress = { pct ->
+                                if (optimisticId in cancelledUploadMsgIds) return@uploadFile
                                 reportProgress(pct / 100f, "Mengunggah foto $pct%…")
                                 pendingGroupMessages = pendingGroupMessages.map { m ->
                                     if (m.id == optimisticId) {
@@ -3430,9 +3483,13 @@ class ChatViewModel @JvmOverloads constructor(
                                 }
                             }
                         )
+                        activeMediaUploadJobs.remove(optimisticId)
+                        activeMediaTempFiles.remove(optimisticId)
                         runCatching { prepared.file.delete() }
+                        if (optimisticId in cancelledUploadMsgIds) return@fold
                         uploadRes.fold(
                             onSuccess = { secureUrl ->
+                                if (optimisticId in cancelledUploadMsgIds) return@fold
                                 val finalAtt = baseAtt.copy(
                                     mediaUrl = secureUrl,
                                     uploadProgress = -1
@@ -3461,6 +3518,9 @@ class ChatViewModel @JvmOverloads constructor(
                                 )
                             },
                             onFailure = { err ->
+                                if (optimisticId in cancelledUploadMsgIds || err.message == "UPLOAD_PAUSED") {
+                                    return@fold
+                                }
                                 val errText = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengunggah foto")
                                 pendingGroupMessages = pendingGroupMessages.filterNot { it.id == optimisticId }
                                 _uiState.update { s ->
@@ -3588,7 +3648,7 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     private suspend fun refreshGroupMessages(user: TellmeUser, group: TellmeGroup) {
-        val res = repository.fetchGroupMessages(user.uid, group.groupId)
+        val res = repository.fetchGroupMessages(user.uid, group.groupId, limit = 50)
         res.fold(
             onSuccess = { serverMessages ->
                 val hiddenSet = _uiState.value.hiddenMessageIds
@@ -3634,11 +3694,24 @@ class ChatViewModel @JvmOverloads constructor(
 
                 _uiState.update { state ->
                     if (state.activeGroup?.groupId != group.groupId) return@update state
+                    val existingOlder = state.groupMessages
+                        .filter { !it.isPending && it.id !in hiddenSet }
+                        .associateBy { it.id }
+                    val mergedById = LinkedHashMap<String, PrivateMessage>()
+                    existingOlder.forEach { (id, m) -> mergedById[id] = m }
+                    filtered.forEach { m -> mergedById[m.id] = m }
+                    val merged = mergedById.values.sortedBy { it.id }
+                    val shouldAllowMore = if (state.groupMessages.none { !it.isPending }) {
+                        serverMessages.size >= 50
+                    } else {
+                        state.hasMoreOlderGroupMessages || serverMessages.size >= 50
+                    }
                     state.copy(
-                        groupMessages = filtered + pendingGroupMessages,
+                        groupMessages = merged + pendingGroupMessages,
                         isOnline = true,
                         isOfflineMode = false,
-                        isInitialGroupLoading = false
+                        isInitialGroupLoading = false,
+                        hasMoreOlderGroupMessages = shouldAllowMore
                     )
                 }
             },
@@ -3654,8 +3727,50 @@ class ChatViewModel @JvmOverloads constructor(
         )
     }
 
+    fun loadOlderGroupMessages() {
+        val state = _uiState.value
+        val user = state.currentUser ?: return
+        val group = state.activeGroup ?: return
+        if (state.isLoadingOlderGroupMessages || !state.hasMoreOlderGroupMessages) return
+        val oldestId = state.groupMessages
+            .firstOrNull { !it.isPending && !it.isFailed && it.id.isNotBlank() }
+            ?.id ?: return
+        _uiState.update { it.copy(isLoadingOlderGroupMessages = true) }
+        viewModelScope.launch {
+            val res = repository.loadOlderGroupMessages(
+                myUid = user.uid,
+                groupId = group.groupId,
+                beforeMessageId = oldestId,
+                limit = 50
+            )
+            res.fold(
+                onSuccess = { older ->
+                    val hiddenSet = _uiState.value.hiddenMessageIds
+                    val filteredOlder = if (hiddenSet.isEmpty()) older else older.filterNot { it.id in hiddenSet }
+                    _uiState.update { cur ->
+                        if (cur.activeGroup?.groupId != group.groupId) {
+                            return@update cur.copy(isLoadingOlderGroupMessages = false)
+                        }
+                        val byId = LinkedHashMap<String, PrivateMessage>()
+                        filteredOlder.forEach { byId[it.id] = it }
+                        cur.groupMessages.filterNot { it.isPending }.forEach { byId[it.id] = it }
+                        val merged = byId.values.sortedBy { it.id }
+                        cur.copy(
+                            groupMessages = merged + pendingGroupMessages,
+                            isLoadingOlderGroupMessages = false,
+                            hasMoreOlderGroupMessages = older.size >= 50
+                        )
+                    }
+                },
+                onFailure = {
+                    _uiState.update { it.copy(isLoadingOlderGroupMessages = false) }
+                }
+            )
+        }
+    }
+
     private suspend fun checkGroupChatNotifications(user: TellmeUser, group: TellmeGroup) {
-        val msgs = repository.fetchGroupMessages(user.uid, group.groupId).getOrNull() ?: return
+        val msgs = repository.fetchGroupMessages(user.uid, group.groupId, limit = 15).getOrNull() ?: return
         val seenSet = seenGroupMessageIds.getOrPut(group.groupId) { mutableSetOf() }
         if (!initializedGroupChats.contains(group.groupId)) {
             initializedGroupChats.add(group.groupId)
@@ -4303,13 +4418,18 @@ class ChatViewModel @JvmOverloads constructor(
         )
         pausedVideoUploads[messageKey] = stateEntry
         pausedUploadMsgIds.remove(messageKey)
-        viewModelScope.launch {
+        cancelledUploadMsgIds.remove(messageKey)
+        activeMediaTempFiles[messageKey] = file
+        activeMediaUploadJobs[messageKey]?.cancel()
+        val job = viewModelScope.launch {
             val uploadRes = CloudinaryUploader.uploadFile(
                 file = file,
                 fileName = baseAttachment.fileName.ifBlank { file.name },
                 mimeType = baseAttachment.mimeType.ifBlank { "video/mp4" },
-                isCancelled = { messageKey in pausedUploadMsgIds },
+                uploadId = messageKey,
+                isCancelled = { messageKey in pausedUploadMsgIds || messageKey in cancelledUploadMsgIds },
                 onProgress = { pct ->
+                    if (messageKey in cancelledUploadMsgIds) return@uploadFile
                     activePrivateMessagesMap[messageKey]?.let { cur ->
                         activePrivateMessagesMap[messageKey] = cur.copy(
                             attachment = cur.attachment?.copy(uploadProgress = pct, isUploadPaused = false)
@@ -4320,8 +4440,13 @@ class ChatViewModel @JvmOverloads constructor(
                     }
                 }
             )
+            activeMediaUploadJobs.remove(messageKey)
             uploadRes.fold(
                 onSuccess = { secureUrl ->
+                    if (messageKey in cancelledUploadMsgIds) {
+                        runCatching { file.delete() }
+                        return@fold
+                    }
                     // Persist sender's trimmed MP4 inside the 20 MB LRU media cache so the sender
                     // can play and save immediately with 0 KB re-download!
                     val appCtx = getApplication<Application>().applicationContext
@@ -4349,6 +4474,7 @@ class ChatViewModel @JvmOverloads constructor(
                     }
                     pausedVideoUploads.remove(messageKey)
                     pausedUploadMsgIds.remove(messageKey)
+                    activeMediaTempFiles.remove(messageKey)
                     dispatchPrivateMessageSend(
                         user = user,
                         friend = friend,
@@ -4362,7 +4488,10 @@ class ChatViewModel @JvmOverloads constructor(
                 },
                 onFailure = { err ->
                     val msg = err.message.orEmpty()
-                    if (msg == "UPLOAD_PAUSED" || messageKey in pausedUploadMsgIds) {
+                    if (messageKey in cancelledUploadMsgIds) {
+                        runCatching { file.delete() }
+                        return@fold
+                    } else if (msg == "UPLOAD_PAUSED" || messageKey in pausedUploadMsgIds) {
                         pausedVideoUploads[messageKey]?.lastChunkIndex = 0
                         activePrivateMessagesMap[messageKey]?.let { cur ->
                             activePrivateMessagesMap[messageKey] = cur.copy(
@@ -4375,6 +4504,7 @@ class ChatViewModel @JvmOverloads constructor(
                     } else {
                         pausedVideoUploads.remove(messageKey)
                         pausedUploadMsgIds.remove(messageKey)
+                        activeMediaTempFiles.remove(messageKey)
                         runCatching { file.delete() }
                         activePrivateMessagesMap[messageKey]?.let { cur ->
                             activePrivateMessagesMap[messageKey] = cur.copy(
@@ -4393,6 +4523,35 @@ class ChatViewModel @JvmOverloads constructor(
                         }
                     }
                 }
+            )
+        }
+        activeMediaUploadJobs[messageKey] = job
+    }
+
+    fun cancelMediaUpload(messageId: String) {
+        cancelledUploadMsgIds.add(messageId)
+        pausedUploadMsgIds.remove(messageId)
+        CloudinaryUploader.cancelUpload(messageId)
+        activeMediaUploadJobs.remove(messageId)?.cancel()
+        pausedVideoUploads.remove(messageId)?.let { state ->
+            runCatching { state.file.delete() }
+        }
+        activeMediaTempFiles.remove(messageId)?.let { tmp ->
+            runCatching { tmp.delete() }
+        }
+        val removedFromPrivate = activePrivateMessagesMap.remove(messageId) != null
+        pendingGroupMessages = pendingGroupMessages.filterNot { it.id == messageId }
+        val user = _uiState.value.currentUser
+        val friend = _uiState.value.activePrivateFriend
+        if (removedFromPrivate && user != null && friend != null) {
+            publishActivePrivateMessages(user, friend)
+        }
+        _uiState.update { s ->
+            s.copy(
+                groupMessages = s.groupMessages.filterNot { it.id == messageId },
+                isSendingPrivate = false,
+                isSendingGroup = false,
+                toastFeedback = "Pengiriman dibatalkan"
             )
         }
     }
@@ -4762,11 +4921,20 @@ class ChatViewModel @JvmOverloads constructor(
                             )
                             return@fold
                         }
+                        cancelledUploadMsgIds.remove(messageKey)
+                        activeMediaTempFiles[messageKey] = prepared.file
+                        val currentJob = kotlinx.coroutines.currentCoroutineContext()[Job]
+                        if (currentJob != null) {
+                            activeMediaUploadJobs[messageKey] = currentJob
+                        }
                         val uploadRes = CloudinaryUploader.uploadFile(
                             file = prepared.file,
                             fileName = prepared.fileName,
                             mimeType = prepared.mimeType,
+                            uploadId = messageKey,
+                            isCancelled = { messageKey in cancelledUploadMsgIds },
                             onProgress = { pct ->
+                                if (messageKey in cancelledUploadMsgIds) return@uploadFile
                                 reportProgress(pct / 100f, "Mengunggah foto $pct%…")
                                 activePrivateMessagesMap[messageKey]?.let { cur ->
                                     activePrivateMessagesMap[messageKey] = cur.copy(
@@ -4778,9 +4946,13 @@ class ChatViewModel @JvmOverloads constructor(
                                 }
                             }
                         )
+                        activeMediaUploadJobs.remove(messageKey)
+                        activeMediaTempFiles.remove(messageKey)
                         runCatching { prepared.file.delete() }
+                        if (messageKey in cancelledUploadMsgIds) return@fold
                         uploadRes.fold(
                             onSuccess = { secureUrl ->
+                                if (messageKey in cancelledUploadMsgIds) return@fold
                                 val finalAtt = baseAtt.copy(
                                     mediaUrl = secureUrl,
                                     uploadProgress = -1
@@ -4801,6 +4973,9 @@ class ChatViewModel @JvmOverloads constructor(
                                 reportProgress(1f, "Terkirim")
                             },
                             onFailure = { err ->
+                                if (messageKey in cancelledUploadMsgIds || err.message == "UPLOAD_PAUSED") {
+                                    return@fold
+                                }
                                 val errText = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengunggah foto")
                                 activePrivateMessagesMap[messageKey]?.let { cur ->
                                     activePrivateMessagesMap[messageKey] = cur.copy(

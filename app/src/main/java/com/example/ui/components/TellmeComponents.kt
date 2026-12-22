@@ -321,7 +321,8 @@ fun WhatsAppBubbleItem(
     onReplyQuoteClick: ((String) -> Unit)? = null,
     onReplyClick: (() -> Unit)? = null,
     onEditClick: (() -> Unit)? = null,
-    onPauseResumeUploadClick: ((String) -> Unit)? = null
+    onPauseResumeUploadClick: ((String) -> Unit)? = null,
+    onCancelUploadClick: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     var previewImageBytes by remember { mutableStateOf<ByteArray?>(null) }
@@ -546,6 +547,39 @@ fun WhatsAppBubbleItem(
                                                     .height(5.dp)
                                                     .clip(RoundedCornerShape(4.dp))
                                             )
+                                            if (onCancelUploadClick != null) {
+                                                Spacer(modifier = Modifier.height(6.dp))
+                                                TextButton(
+                                                    onClick = { onCancelUploadClick(messageId) },
+                                                    colors = ButtonDefaults.textButtonColors(contentColor = Color.White),
+                                                    modifier = Modifier
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("cancel_upload_$messageId")
+                                                ) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(16.dp),
+                                                        color = Color(0xFFD32F2F).copy(alpha = 0.9f)
+                                                    ) {
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.Close,
+                                                                contentDescription = "Batal kirim foto",
+                                                                tint = Color.White,
+                                                                modifier = Modifier.size(14.dp)
+                                                            )
+                                                            Text(
+                                                                text = "Batal",
+                                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                                color = Color.White
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     Spacer(modifier = Modifier.height(6.dp))
@@ -650,7 +684,8 @@ fun WhatsAppBubbleItem(
                                     messageId = messageId,
                                     attachment = attachment,
                                     onLongClick = { if (hasActions) showActionMenu = true },
-                                    onPauseResumeUploadClick = { onPauseResumeUploadClick?.invoke(messageId) }
+                                    onPauseResumeUploadClick = { onPauseResumeUploadClick?.invoke(messageId) },
+                                    onCancelUploadClick = onCancelUploadClick?.let { cb -> { cb(messageId) } }
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                             }
@@ -2527,7 +2562,8 @@ private fun VideoBubblePlayer(
     messageId: String,
     attachment: ChatAttachment,
     onLongClick: () -> Unit = {},
-    onPauseResumeUploadClick: () -> Unit = {}
+    onPauseResumeUploadClick: () -> Unit = {},
+    onCancelUploadClick: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2814,11 +2850,44 @@ private fun VideoBubblePlayer(
                     }
                 } else {
                     val bmp = thumbBitmap
+                    val remoteThumbUrl = remember(attachment.mediaUrl) {
+                        if (attachment.hasRemoteUrl) com.example.data.CloudinaryUploader.videoThumbnailUrl(attachment.mediaUrl) else null
+                    }
                     if (bmp != null) {
                         Image(
                             bitmap = bmp.asImageBitmap(),
                             contentDescription = attachment.fileName.ifBlank { "Video" },
                             contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else if (!remoteThumbUrl.isNullOrBlank()) {
+                        val vThumbReq = remember(remoteThumbUrl, context) {
+                            ImageRequest.Builder(context)
+                                .data(remoteThumbUrl)
+                                .diskCacheKey("vthumb_$remoteThumbUrl")
+                                .memoryCacheKey("vthumb_$remoteThumbUrl")
+                                .crossfade(false)
+                                .build()
+                        }
+                        SubcomposeAsyncImage(
+                            model = vThumbReq,
+                            contentDescription = attachment.fileName.ifBlank { "Video" },
+                            contentScale = ContentScale.Crop,
+                            loading = {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color(0xFF10202C)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Videocam,
+                                        contentDescription = null,
+                                        tint = Color.White.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(48.dp)
+                                    )
+                                }
+                            },
                             modifier = Modifier.fillMaxSize()
                         )
                     } else {
@@ -2881,6 +2950,38 @@ private fun VideoBubblePlayer(
                                     .height(6.dp)
                                     .clip(RoundedCornerShape(4.dp))
                             )
+                            if (onCancelUploadClick != null) {
+                                TextButton(
+                                    onClick = onCancelUploadClick,
+                                    colors = ButtonDefaults.textButtonColors(contentColor = Color.White),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("cancel_upload_$messageId")
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = Color(0xFFD32F2F).copy(alpha = 0.9f)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Batal kirim video",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = "Batal",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     } else if (isDownloading) {
                         Column(

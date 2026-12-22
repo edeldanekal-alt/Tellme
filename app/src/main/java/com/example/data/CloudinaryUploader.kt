@@ -3,6 +3,7 @@ package com.example.data
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -14,11 +15,13 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
  * Unsigned Cloudinary uploader/downloader for photos and videos.
- * Streams files directly from disk via OkHttp (zero full-file RAM buffering, no API key/secret).
+ * Streams files directly from disk via OkHttp (zero full-file RAM buffering, no API key/secret)
+ * and supports true in-flight HTTP call cancellation.
  */
 object CloudinaryUploader {
     const val CLOUD_NAME = "tiheohug"
@@ -26,6 +29,8 @@ object CloudinaryUploader {
     const val UPLOAD_URL = "https://api.cloudinary.com/v1_1/$CLOUD_NAME/auto/upload"
 
     private const val STREAM_BUFFER_BYTES = 32 * 1024
+
+    private val activeCalls = ConcurrentHashMap<String, Call>()
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -35,13 +40,38 @@ object CloudinaryUploader {
             .build()
     }
 
+    /**
+     * Immediately aborts the active OkHttp upload call associated with [uploadId].
+     */
+    fun cancelUpload(uploadId: String) {
+        if (uploadId.isBlank()) return
+        activeCalls.remove(uploadId)?.let { call ->
+            runCatching { call.cancel() }
+        }
+    }
+
+    /**
+     * Derives a lightweight JPEG thumbnail URL for Cloudinary-hosted videos so Coil can cache it.
+     */
+    fun videoThumbnailUrl(mediaUrl: String): String? {
+        if (!mediaUrl.contains("res.cloudinary.com", ignoreCase = true)) return null
+        if (!mediaUrl.contains("/video/upload/", ignoreCase = true)) return null
+        val base = mediaUrl.substringBefore('?').substringBefore('#')
+        val dotIdx = base.lastIndexOf('.')
+        val slashIdx = base.lastIndexOf('/')
+        val withoutExt = if (dotIdx > slashIdx) base.substring(0, dotIdx) else base
+        return "$withoutExt.jpg"
+    }
+
     suspend fun uploadFile(
         file: File,
         fileName: String,
         mimeType: String,
+        uploadId: String = "",
         onProgress: (percent: Int) -> Unit = {},
         isCancelled: () -> Boolean = { false }
     ): Result<String> = withContext(Dispatchers.IO) {
+        var call: Call? = null
         try {
             if (!file.exists() || file.length() <= 0L) {
                 return@withContext Result.failure(
@@ -66,7 +96,7 @@ object CloudinaryUploader {
                     val buf = ByteArray(STREAM_BUFFER_BYTES)
                     FileInputStream(file).use { input ->
                         while (true) {
-                            if (isCancelled()) {
+                            if (isCancelled() || call?.isCanceled() == true) {
                                 throw IOException("UPLOAD_PAUSED")
                             }
                             val read = input.read(buf)
@@ -95,7 +125,20 @@ object CloudinaryUploader {
                 .post(formBody)
                 .build()
 
-            client.newCall(request).execute().use { response ->
+            val createdCall = client.newCall(request)
+            call = createdCall
+            if (uploadId.isNotBlank()) {
+                activeCalls[uploadId] = createdCall
+            }
+            if (isCancelled()) {
+                createdCall.cancel()
+                return@withContext Result.failure(IOException("UPLOAD_PAUSED"))
+            }
+
+            createdCall.execute().use { response ->
+                if (isCancelled() || createdCall.isCanceled()) {
+                    return@withContext Result.failure(IOException("UPLOAD_PAUSED"))
+                }
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val serverMsg = runCatching {
@@ -121,7 +164,7 @@ object CloudinaryUploader {
                 Result.success(secureUrl)
             }
         } catch (e: IOException) {
-            if (e.message == "UPLOAD_PAUSED" || isCancelled()) {
+            if (e.message == "UPLOAD_PAUSED" || isCancelled() || call?.isCanceled() == true) {
                 Result.failure(IOException("UPLOAD_PAUSED"))
             } else {
                 Result.failure(e)
@@ -130,7 +173,15 @@ object CloudinaryUploader {
             System.gc()
             Result.failure(IllegalStateException("Memori hampir habis saat mengunggah media."))
         } catch (e: Exception) {
-            Result.failure(e)
+            if (isCancelled() || call?.isCanceled() == true) {
+                Result.failure(IOException("UPLOAD_PAUSED"))
+            } else {
+                Result.failure(e)
+            }
+        } finally {
+            if (uploadId.isNotBlank()) {
+                activeCalls.remove(uploadId)
+            }
         }
     }
 

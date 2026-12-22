@@ -173,6 +173,7 @@ fun PrivateChatScreen(
     onSendSticker: (CartoonSticker) -> Unit = {},
     onSendTrimmedVideo: (Uri, Long, Long) -> Unit = { uri, _, _ -> onSendMediaAttachment(uri, AttachmentType.VIDEO) },
     onTogglePauseVideoUpload: (String) -> Unit = {},
+    onCancelMediaUpload: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -792,7 +793,8 @@ fun PrivateChatScreen(
                                     },
                                     onPauseResumeUploadClick = { msgId ->
                                         onTogglePauseVideoUpload(msgId)
-                                    }
+                                    },
+                                    onCancelUploadClick = onCancelMediaUpload
                                 )
                             }
 
