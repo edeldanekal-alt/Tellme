@@ -2449,10 +2449,19 @@ private fun VideoBubblePlayer(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val repo = remember { com.example.data.TellmeRepository() }
     val playerKey = remember(messageId) { "video_$messageId" }
     val isUploading = attachment.uploadProgress in 0..99 || attachment.isUploadPaused
+    val canTryChunkDownload = remember(attachment.isChunkedMedia, attachment.chunkRoomId, attachment.chunkMsgId, attachment.dataBase64) {
+        attachment.isChunkedMedia || (
+            attachment.type == AttachmentType.VIDEO &&
+                attachment.dataBase64.isBlank() &&
+                attachment.chunkRoomId.isNotBlank() &&
+                attachment.chunkMsgId.isNotBlank()
+            )
+    }
 
-    var cachedFile by remember(messageId, attachment.dataBase64, attachment.chunkCount) { mutableStateOf<File?>(null) }
+    var cachedFile by remember(messageId) { mutableStateOf<File?>(null) }
     var thumbBitmap by remember(messageId, attachment.thumbnailBase64, attachment.dataBase64) { mutableStateOf<Bitmap?>(null) }
     var durationSec by remember(messageId, attachment.durationSec) { mutableIntStateOf(attachment.durationSec) }
     var isPlayingInline by remember(messageId) { mutableStateOf(false) }
@@ -2465,7 +2474,7 @@ private fun VideoBubblePlayer(
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
 
     // Load thumbnail ONLY + check if already cached on disk (never auto-download full video!)
-    LaunchedEffect(messageId, attachment.thumbnailBase64, attachment.dataBase64, attachment.chunkMsgId) {
+    LaunchedEffect(messageId, attachment.thumbnailBase64, attachment.dataBase64, attachment.chunkRoomId, attachment.chunkMsgId, attachment.chunkCount) {
         withContext(Dispatchers.IO) {
             if (thumbBitmap == null && attachment.thumbnailBase64.isNotBlank()) {
                 val bytes = MediaAttachmentHelper.decodeBase64Bytes(attachment.thumbnailBase64)
@@ -2475,14 +2484,34 @@ private fun VideoBubblePlayer(
                     }
                 }
             }
-            if (attachment.isChunkedMedia) {
+            if (attachment.chunkRoomId.isNotBlank() && attachment.chunkMsgId.isNotBlank()) {
                 val ext = attachment.fileName.substringAfterLast('.', "mp4").ifBlank { "mp4" }
                 val roomDir = com.example.data.TellmeMediaCacheManager.getRoomMediaCacheDir(context, attachment.chunkRoomId)
                 val localFile = File(roomDir, "${attachment.chunkMsgId.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$ext")
                 if (localFile.exists() && localFile.length() > 0L) {
                     cachedFile = localFile
+                    if (thumbBitmap == null || durationSec <= 0) {
+                        val retriever = MediaMetadataRetriever()
+                        runCatching {
+                            retriever.setDataSource(localFile.absolutePath)
+                            if (thumbBitmap == null) {
+                                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let {
+                                    thumbBitmap = it
+                                }
+                            }
+                            if (durationSec <= 0) {
+                                val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                                if (durMs > 0L) {
+                                    durationSec = (durMs / 1000L).toInt().coerceAtLeast(1)
+                                    inlineDurMs = durMs
+                                }
+                            }
+                        }
+                        runCatching { retriever.release() }
+                    }
                 }
-            } else if (attachment.dataBase64.isNotBlank()) {
+            }
+            if (cachedFile == null && attachment.dataBase64.isNotBlank()) {
                 val file = MediaAttachmentHelper.writeAttachmentToCache(context, messageId, attachment)
                 if (file != null && file.exists()) {
                     cachedFile = file
@@ -2538,7 +2567,7 @@ private fun VideoBubblePlayer(
             onPauseResumeUploadClick()
         } else {
             val existing = cachedFile
-            if (existing != null && existing.exists()) {
+            if (existing != null && existing.exists() && existing.length() > 0L) {
                 if (!isPlayingInline) {
                     TellmeMediaPlaybackCoordinator.claim(playerKey)
                     isPlayingInline = true
@@ -2557,11 +2586,11 @@ private fun VideoBubblePlayer(
                         }
                     }
                 }
-            } else if (attachment.isChunkedMedia && !isDownloading) {
+            } else if (canTryChunkDownload && !isDownloading) {
                 isDownloading = true
                 downloadProgress = 1
                 scope.launch {
-                    val res = com.example.data.TellmeRepository().downloadChunkedMediaToCache(
+                    val res = repo.downloadChunkedMediaToCache(
                         context = context,
                         roomId = attachment.chunkRoomId,
                         msgId = attachment.chunkMsgId,
@@ -2583,6 +2612,12 @@ private fun VideoBubblePlayer(
                         ).show()
                     }
                 }
+            } else if (!isDownloading) {
+                Toast.makeText(
+                    context,
+                    "Video belum tersedia atau masih diunggah",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
@@ -2614,7 +2649,9 @@ private fun VideoBubblePlayer(
                     AndroidView(
                         factory = { ctx ->
                             VideoView(ctx).apply {
-                                setVideoPath(cachedFile!!.absolutePath)
+                                val targetFile = cachedFile!!
+                                setVideoURI(Uri.fromFile(targetFile))
+                                requestFocus()
                                 setOnPreparedListener { mp ->
                                     mp.isLooping = false
                                     inlineDurMs = mp.duration.toLong().coerceAtLeast(inlineDurMs)
@@ -2626,10 +2663,19 @@ private fun VideoBubblePlayer(
                                     inlinePosMs = 0L
                                     TellmeMediaPlaybackCoordinator.release(playerKey)
                                 }
-                                setOnErrorListener { _, _, _ ->
+                                setOnErrorListener { _, what, extra ->
                                     isPlayingInline = false
                                     isInlinePaused = false
                                     TellmeMediaPlaybackCoordinator.release(playerKey)
+                                    if (canTryChunkDownload) {
+                                        runCatching { targetFile.delete() }
+                                        cachedFile = null
+                                    }
+                                    Toast.makeText(
+                                        ctx,
+                                        "Gagal memutar video ($what/$extra). Ketuk untuk memuat ulang.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                     true
                                 }
                                 videoViewRef = this
@@ -2915,7 +2961,8 @@ private fun FullscreenVideoDialog(
             AndroidView(
                 factory = { ctx ->
                     VideoView(ctx).apply {
-                        setVideoPath(file.absolutePath)
+                        setVideoURI(Uri.fromFile(file))
+                        requestFocus()
                         setOnPreparedListener { mp ->
                             durMs = mp.duration.toLong().coerceAtLeast(0L)
                             start()
@@ -2924,6 +2971,15 @@ private fun FullscreenVideoDialog(
                         setOnCompletionListener {
                             isPlaying = false
                             posMs = durMs
+                        }
+                        setOnErrorListener { _, what, extra ->
+                            isPlaying = false
+                            Toast.makeText(
+                                ctx,
+                                "Gagal memutar video layar penuh ($what/$extra)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            true
                         }
                         fsVideoView = this
                     }

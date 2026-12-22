@@ -1385,6 +1385,11 @@ class TellmeRepository(
                     put("attachmentData", attachment.dataBase64)
                     put("attachmentSize", attachment.sizeBytes)
                     put("durationSec", attachment.durationSec)
+                    if (attachment.thumbnailBase64.isNotBlank()) put("thumbnailBase64", attachment.thumbnailBase64)
+                    if (attachment.chunkCount > 0) put("chunkCount", attachment.chunkCount)
+                    if (attachment.chunkRoomId.isNotBlank()) put("chunkRoomId", attachment.chunkRoomId)
+                    if (attachment.chunkMsgId.isNotBlank()) put("chunkMsgId", attachment.chunkMsgId)
+                    if (attachment.stickerId.isNotBlank()) put("stickerId", attachment.stickerId)
                 }
             }.toString()
 
@@ -3829,8 +3834,40 @@ class TellmeRepository(
             val db = databaseOrNull()
                 ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
             val baseRef = db.getReference("media_chunks/$roomId/$msgId")
+            val effectiveChunkCount = if (chunkCount > 0) {
+                chunkCount
+            } else {
+                val metaSnap = baseRef.get().awaitResult()
+                if (!metaSnap.exists() || metaSnap.childrenCount <= 0L) {
+                    throw IllegalStateException("Video tidak ditemukan di server atau belum selesai diunggah.")
+                }
+                val keys = metaSnap.children.mapNotNull { it.key?.toIntOrNull() }.sorted()
+                if (keys.isEmpty()) {
+                    throw IllegalStateException("Data potongan video kosong di server.")
+                }
+                java.io.FileOutputStream(tmpFile).use { fos ->
+                    keys.forEachIndexed { idx, chunkKey ->
+                        val b64 = metaSnap.child(chunkKey.toString()).getValue(String::class.java).orEmpty()
+                        if (b64.isBlank()) throw IllegalStateException("Potongan video #$chunkKey kosong")
+                        val decoded = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                        fos.write(decoded)
+                        val pct = (((idx + 1) * 100f) / keys.size.toFloat()).toInt().coerceIn(1, 100)
+                        onProgress(pct)
+                    }
+                    fos.flush()
+                }
+                if (tmpFile.length() <= 0L) {
+                    throw IllegalStateException("File video hasil unduhan kosong.")
+                }
+                if (!tmpFile.renameTo(outFile)) {
+                    tmpFile.copyTo(outFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                TellmeMediaCacheManager.evictToLimit(context)
+                return@withContext Result.success(outFile)
+            }
             java.io.FileOutputStream(tmpFile).use { fos ->
-                for (i in 0 until chunkCount) {
+                for (i in 0 until effectiveChunkCount) {
                     val snap = baseRef.child(i.toString()).get().awaitResult()
                     val b64 = snap.getValue(String::class.java).orEmpty()
                     if (b64.isBlank()) {
@@ -3838,10 +3875,13 @@ class TellmeRepository(
                     }
                     val decoded = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
                     fos.write(decoded)
-                    val pct = (((i + 1) * 100f) / chunkCount.coerceAtLeast(1).toFloat()).toInt().coerceIn(1, 100)
+                    val pct = (((i + 1) * 100f) / effectiveChunkCount.coerceAtLeast(1).toFloat()).toInt().coerceIn(1, 100)
                     onProgress(pct)
                 }
                 fos.flush()
+            }
+            if (tmpFile.length() <= 0L) {
+                throw IllegalStateException("File video hasil unduhan kosong.")
             }
             if (!tmpFile.renameTo(outFile)) {
                 tmpFile.copyTo(outFile, overwrite = true)

@@ -418,6 +418,84 @@ object MediaAttachmentHelper {
         }
     }
 
+    /**
+     * Streams an already-cached local media file (e.g. chunked trimmed video) directly to
+     * MediaStore / Downloads without loading the whole file into RAM.
+     */
+    suspend fun saveLocalFileToDeviceWithUri(
+        context: Context,
+        sourceFile: File,
+        attachment: ChatAttachment
+    ): Result<Pair<String, String?>> = withContext(Dispatchers.IO) {
+        try {
+            if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+                return@withContext Result.failure(IllegalStateException("File video lokal tidak ditemukan atau kosong"))
+            }
+            val safeName = attachment.fileName
+                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                .ifBlank {
+                    when (attachment.type) {
+                        AttachmentType.VIDEO -> "tellme_${System.currentTimeMillis()}.mp4"
+                        AttachmentType.IMAGE -> "tellme_${System.currentTimeMillis()}.jpg"
+                        AttachmentType.VOICE -> "tellme_voice_${System.currentTimeMillis()}.m4a"
+                        AttachmentType.AUDIO -> "tellme_audio_${System.currentTimeMillis()}.mp3"
+                        else -> "tellme_file_${System.currentTimeMillis()}"
+                    }
+                }
+            val mime = attachment.mimeType.ifBlank { guessMimeType(safeName, attachment.type) }
+
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val (collection, relPath) = when (attachment.type) {
+                    AttachmentType.IMAGE ->
+                        android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI to
+                            (android.os.Environment.DIRECTORY_PICTURES + "/Tellme")
+                    AttachmentType.VIDEO ->
+                        android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI to
+                            (android.os.Environment.DIRECTORY_MOVIES + "/Tellme")
+                    AttachmentType.VOICE, AttachmentType.AUDIO ->
+                        android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to
+                            (android.os.Environment.DIRECTORY_MUSIC + "/Tellme")
+                    else ->
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI to
+                            (android.os.Environment.DIRECTORY_DOWNLOADS + "/Tellme")
+                }
+
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+
+                val uri = resolver.insert(collection, values)
+                    ?: return@withContext Result.failure(IllegalStateException("Gagal membuat file tujuan"))
+                resolver.openOutputStream(uri)?.use { out ->
+                    sourceFile.inputStream().use { input -> input.copyTo(out) }
+                } ?: return@withContext Result.failure(IllegalStateException("Gagal menulis file"))
+
+                values.clear()
+                values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                Result.success("Tersimpan di $relPath/$safeName" to uri.toString())
+            } else {
+                val subDir = when (attachment.type) {
+                    AttachmentType.IMAGE -> android.os.Environment.DIRECTORY_PICTURES
+                    AttachmentType.VIDEO -> android.os.Environment.DIRECTORY_MOVIES
+                    AttachmentType.VOICE, AttachmentType.AUDIO -> android.os.Environment.DIRECTORY_MUSIC
+                    else -> android.os.Environment.DIRECTORY_DOWNLOADS
+                }
+                val baseDir = context.getExternalFilesDir(subDir) ?: context.filesDir
+                val targetDir = File(baseDir, "Tellme").apply { mkdirs() }
+                val targetFile = File(targetDir, safeName)
+                sourceFile.copyTo(targetFile, overwrite = true)
+                Result.success("Tersimpan: ${targetFile.name}" to targetFile.absolutePath)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     suspend fun deleteSavedMediaUris(context: Context, uriStrings: Set<String>): Int =
         withContext(Dispatchers.IO) {
             var deleted = 0

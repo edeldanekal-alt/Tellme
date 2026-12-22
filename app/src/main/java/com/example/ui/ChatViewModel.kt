@@ -2172,12 +2172,51 @@ class ChatViewModel @JvmOverloads constructor(
     fun saveAttachmentToDevice(messageId: String, attachment: ChatAttachment) {
         val currentUser = _uiState.value.currentUser
         val activeFriend = _uiState.value.activePrivateFriend
+        val activeGroup = _uiState.value.activeGroup
+        val appCtx = getApplication<Application>().applicationContext
         viewModelScope.launch {
-            val res = MediaAttachmentHelper.saveAttachmentToDeviceWithUri(
-                getApplication<Application>().applicationContext,
-                messageId,
-                attachment
-            )
+            val res = if (attachment.dataBase64.isNotBlank()) {
+                MediaAttachmentHelper.saveAttachmentToDeviceWithUri(appCtx, messageId, attachment)
+            } else if (attachment.type == AttachmentType.VIDEO || attachment.isChunkedMedia) {
+                val roomId = attachment.chunkRoomId.ifBlank {
+                    when {
+                        currentUser != null && activeFriend != null ->
+                            PinGenerator.buildPrivateRoomId(currentUser.uid, activeFriend.uid)
+                        activeGroup != null -> "grp_${activeGroup.groupId}"
+                        else -> ""
+                    }
+                }
+                val chunkMsgId = attachment.chunkMsgId.ifBlank { messageId }
+                val ext = attachment.fileName.substringAfterLast('.', "mp4").ifBlank { "mp4" }
+                val cachedCandidate = if (roomId.isNotBlank() && chunkMsgId.isNotBlank()) {
+                    val roomDir = TellmeMediaCacheManager.getRoomMediaCacheDir(appCtx, roomId)
+                    File(roomDir, "${chunkMsgId.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$ext")
+                } else null
+
+                val localFile = when {
+                    cachedCandidate != null && cachedCandidate.exists() && cachedCandidate.length() > 0L ->
+                        Result.success(cachedCandidate)
+                    roomId.isNotBlank() && chunkMsgId.isNotBlank() -> {
+                        _uiState.update { it.copy(toastFeedback = "Menyiapkan video untuk disimpan...") }
+                        repository.downloadChunkedMediaToCache(
+                            context = appCtx,
+                            roomId = roomId,
+                            msgId = chunkMsgId,
+                            chunkCount = attachment.chunkCount,
+                            fileName = attachment.fileName
+                        )
+                    }
+                    else -> Result.failure(IllegalStateException("Data file kosong"))
+                }
+                localFile.fold(
+                    onSuccess = { file ->
+                        MediaAttachmentHelper.saveLocalFileToDeviceWithUri(appCtx, file, attachment)
+                    },
+                    onFailure = { err -> Result.failure(err) }
+                )
+            } else {
+                MediaAttachmentHelper.saveAttachmentToDeviceWithUri(appCtx, messageId, attachment)
+            }
             res.fold(
                 onSuccess = { (msg, savedUri) ->
                     if (currentUser != null && activeFriend != null && !savedUri.isNullOrBlank()) {
@@ -2993,11 +3032,20 @@ class ChatViewModel @JvmOverloads constructor(
                     pendingGroupMessages = pendingGroupMessages.filterNot { it.id == optimisticId }
                     sendRes.fold(
                         onSuccess = { createdKey ->
-                            runCatching { file.delete() }
+                            val appCtx = getApplication<Application>().applicationContext
+                            runCatching {
+                                val ext = baseAttachment.fileName.substringAfterLast('.', "mp4").ifBlank { "mp4" }
+                                val roomDir = TellmeMediaCacheManager.getRoomMediaCacheDir(appCtx, chunkRoomId)
+                                val cacheTarget = File(roomDir, "${chunkMsgId.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$ext")
+                                if (file.exists() && file.length() > 0L) {
+                                    file.copyTo(cacheTarget, overwrite = true)
+                                }
+                                file.delete()
+                            }
                             if (createdKey.isNotBlank()) {
                                 seenGroupMessageIds.getOrPut(group.groupId) { mutableSetOf() }.add(createdKey)
                             }
-                            TellmeSoundPlayer.playOutgoingSentPing(getApplication<Application>().applicationContext)
+                            TellmeSoundPlayer.playOutgoingSentPing(appCtx)
                             refreshGroupMessages(user, group)
                         },
                         onFailure = { err ->
@@ -3535,13 +3583,26 @@ class ChatViewModel @JvmOverloads constructor(
         val clearedBeforeTs = _uiState.value.privateChatClearedBeforeTs[friend.uid] ?: 0L
         val latestFriend = _uiState.value.friends.firstOrNull { it.uid == friend.uid } ?: friend
         val serverNow = repository.serverNowMillis()
+        val currentRoomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
         val merged = activePrivateMessagesMap.values
             .filterNot {
                 it.id in hiddenSet ||
                     it.id in activePrivateDeletedIds ||
                     (clearedBeforeTs > 0L && it.timestampMillis <= clearedBeforeTs)
             }
-            .map { msg ->
+            .map { rawMsg ->
+                val msg = rawMsg.attachment?.let { att ->
+                    if (att.type == AttachmentType.VIDEO && att.dataBase64.isBlank() &&
+                        (att.chunkRoomId.isBlank() || att.chunkMsgId.isBlank())
+                    ) {
+                        rawMsg.copy(
+                            attachment = att.copy(
+                                chunkRoomId = att.chunkRoomId.ifBlank { currentRoomId },
+                                chunkMsgId = att.chunkMsgId.ifBlank { rawMsg.id }
+                            )
+                        )
+                    } else rawMsg
+                } ?: rawMsg
                 if (msg.isFailed || msg.isPending) {
                     msg
                 } else {
@@ -4083,9 +4144,18 @@ class ChatViewModel @JvmOverloads constructor(
             )
             uploadRes.fold(
                 onSuccess = { totalChunks ->
-                    pausedVideoUploads.remove(messageKey)
-                    pausedUploadMsgIds.remove(messageKey)
-                    runCatching { file.delete() }
+                    // Persist sender's trimmed MP4 inside the 20 MB LRU media cache so the sender
+                    // can play and save immediately with 0 KB re-download!
+                    val appCtx = getApplication<Application>().applicationContext
+                    runCatching {
+                        val ext = baseAttachment.fileName.substringAfterLast('.', "mp4").ifBlank { "mp4" }
+                        val roomDir = TellmeMediaCacheManager.getRoomMediaCacheDir(appCtx, roomId)
+                        val cacheTarget = File(roomDir, "${messageKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$ext")
+                        if (file.exists() && file.length() > 0L) {
+                            file.copyTo(cacheTarget, overwrite = true)
+                        }
+                        file.delete()
+                    }
                     val finalAtt = baseAttachment.copy(
                         chunkCount = totalChunks,
                         uploadProgress = -1,
@@ -4097,6 +4167,8 @@ class ChatViewModel @JvmOverloads constructor(
                             publishActivePrivateMessages(user, friend)
                         }
                     }
+                    pausedVideoUploads.remove(messageKey)
+                    pausedUploadMsgIds.remove(messageKey)
                     dispatchPrivateMessageSend(
                         user = user,
                         friend = friend,
@@ -4416,7 +4488,12 @@ class ChatViewModel @JvmOverloads constructor(
 
     private fun flushPendingPrivateMessages(user: TellmeUser, friend: TellmeUser) {
         val pendingList = activePrivateMessagesMap.values
-            .filter { it.isPending && it.senderUid == user.uid && it.id !in pausedVideoUploads.keys }
+            .filter { msg ->
+                val att = msg.attachment
+                val isUploadingVideo = att != null && att.type == AttachmentType.VIDEO &&
+                    (att.uploadProgress in 0..99 || att.isUploadPaused || (att.dataBase64.isBlank() && att.chunkCount <= 0))
+                msg.isPending && msg.senderUid == user.uid && msg.id !in pausedVideoUploads.keys && !isUploadingVideo
+            }
             .toList()
         pendingList.forEach { pending ->
             dispatchPrivateMessageSend(

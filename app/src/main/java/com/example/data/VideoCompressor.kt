@@ -180,6 +180,20 @@ object VideoCompressor {
                 )
             }
 
+            // Validate output MP4 is actually readable/playable before uploading
+            val outDurMs = getVideoDurationMs(context, Uri.fromFile(trimmedFile))
+            val resolvedDurationSec = if (outDurMs > 0L) {
+                (outDurMs / 1000L).toInt().coerceAtLeast(1)
+            } else {
+                durationSec
+            }
+            if (outDurMs <= 0L) {
+                trimmedFile.delete()
+                return@withContext Result.failure(
+                    IllegalStateException("Hasil potong video tidak valid. Coba geser titik awal/akhir sedikit.")
+                )
+            }
+
             onProgress(82)
             val thumb = extractThumbnailFromFileBase64(trimmedFile, timeMs = 0L, maxDim = 320)
             onProgress(95)
@@ -188,7 +202,7 @@ object VideoCompressor {
                 PreparedVideoResult(
                     file = trimmedFile,
                     thumbnailBase64 = thumb,
-                    durationSec = durationSec,
+                    durationSec = resolvedDurationSec,
                     sizeBytes = finalSize,
                     fileName = "video_${System.currentTimeMillis()}.mp4"
                 )
@@ -224,13 +238,25 @@ object VideoCompressor {
 
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val trackIndexMap = mutableMapOf<Int, Int>()
+            val videoSrcTracks = mutableSetOf<Int>()
             var rotationDeg = 0
+            var maxBufferSize = 1024 * 1024 // 1 MB default direct buffer (safe, zero OOM)
+
             for (i in 0 until trackCount) {
                 val format = extractor.getTrackFormat(i)
                 val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
                 if (mime.startsWith("video/") || mime.startsWith("audio/")) {
-                    if (mime.startsWith("video/") && format.containsKey(MediaFormat.KEY_ROTATION)) {
-                        rotationDeg = format.getInteger(MediaFormat.KEY_ROTATION)
+                    if (mime.startsWith("video/")) {
+                        videoSrcTracks.add(i)
+                        if (format.containsKey(MediaFormat.KEY_ROTATION)) {
+                            rotationDeg = format.getInteger(MediaFormat.KEY_ROTATION)
+                        }
+                    }
+                    if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                        val reqSize = format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
+                        if (reqSize > maxBufferSize) {
+                            maxBufferSize = reqSize.coerceAtMost(2 * 1024 * 1024)
+                        }
                     }
                     extractor.selectTrack(i)
                     trackIndexMap[i] = muxer.addTrack(format)
@@ -245,44 +271,93 @@ object VideoCompressor {
             muxerStarted = true
 
             if (startUs > 0L) {
+                // Land on the previous keyframe (I-frame) so the trimmed MP4 ALWAYS starts
+                // with a decodable sync frame on every Android MediaPlayer/VideoView!
                 extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             }
 
-            val buffer = ByteBuffer.allocateDirect(STREAM_BUFFER_BYTES)
+            val buffer = ByteBuffer.allocateDirect(maxBufferSize)
             val bufferInfo = MediaCodec.BufferInfo()
             val totalSpanUs = if (endUs > startUs) (endUs - startUs).coerceAtLeast(1L) else 0L
+            val hasVideoTrack = videoSrcTracks.isNotEmpty()
+            var hasStartedVideo = !hasVideoTrack
             var firstSampleUs = -1L
             var lastReportedPct = -1
+            var wroteAnyVideo = false
+            val lastPtsByDstTrack = mutableMapOf<Int, Long>()
 
             while (true) {
+                buffer.clear()
                 bufferInfo.offset = 0
                 val sampleSize = extractor.readSampleData(buffer, 0)
                 if (sampleSize < 0) break
 
                 val sampleTimeUs = extractor.sampleTime
-                if (endUs > 0L && sampleTimeUs > endUs) break
+                if (sampleTimeUs < 0L) {
+                    extractor.advance()
+                    continue
+                }
+                if (endUs > 0L && sampleTimeUs > endUs && wroteAnyVideo) break
 
                 val srcTrack = extractor.sampleTrackIndex
                 val dstTrack = trackIndexMap[srcTrack]
-                if (dstTrack != null && sampleTimeUs >= startUs) {
-                    if (firstSampleUs < 0L) firstSampleUs = sampleTimeUs
-                    bufferInfo.size = sampleSize
-                    bufferInfo.presentationTimeUs = (sampleTimeUs - firstSampleUs).coerceAtLeast(0L)
-                    bufferInfo.flags = extractor.sampleFlags
-                    muxer.writeSampleData(dstTrack, buffer, bufferInfo)
+                if (dstTrack == null) {
+                    extractor.advance()
+                    continue
+                }
 
-                    if (totalSpanUs > 0L) {
-                        val pct = (((sampleTimeUs - startUs) * 100L) / totalSpanUs).toInt().coerceIn(0, 100)
-                        if (pct != lastReportedPct && pct % 10 == 0) {
-                            lastReportedPct = pct
-                            onProgress(pct)
-                        }
+                val sampleFlags = extractor.sampleFlags
+                val isSync = (sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                val isVideo = srcTrack in videoSrcTracks
+
+                if (!hasStartedVideo) {
+                    if (isVideo && isSync) {
+                        hasStartedVideo = true
+                        firstSampleUs = sampleTimeUs
+                    } else {
+                        extractor.advance()
+                        continue
+                    }
+                }
+
+                if (firstSampleUs < 0L) {
+                    firstSampleUs = sampleTimeUs
+                }
+                if (sampleTimeUs < firstSampleUs) {
+                    extractor.advance()
+                    continue
+                }
+
+                var relPtsUs = (sampleTimeUs - firstSampleUs).coerceAtLeast(0L)
+                val prevPts = lastPtsByDstTrack[dstTrack]
+                if (prevPts != null && relPtsUs <= prevPts) {
+                    relPtsUs = prevPts + 1L
+                }
+                lastPtsByDstTrack[dstTrack] = relPtsUs
+
+                var muxFlags = 0
+                if (isSync) muxFlags = muxFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+                if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0) {
+                    muxFlags = muxFlags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+                }
+
+                bufferInfo.size = sampleSize
+                bufferInfo.presentationTimeUs = relPtsUs
+                bufferInfo.flags = muxFlags
+                muxer.writeSampleData(dstTrack, buffer, bufferInfo)
+                if (isVideo) wroteAnyVideo = true
+
+                if (totalSpanUs > 0L) {
+                    val pct = (((sampleTimeUs - firstSampleUs) * 100L) / totalSpanUs).toInt().coerceIn(0, 100)
+                    if (pct != lastReportedPct && pct % 10 == 0) {
+                        lastReportedPct = pct
+                        onProgress(pct)
                     }
                 }
                 extractor.advance()
             }
             onProgress(100)
-            return true
+            return if (hasVideoTrack) wroteAnyVideo else lastPtsByDstTrack.isNotEmpty()
         } catch (_: OutOfMemoryError) {
             return false
         } catch (e: Exception) {
