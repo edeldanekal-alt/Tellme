@@ -30,10 +30,15 @@ data class ChatAttachment(
     val chunkMsgId: String = "",
     val uploadProgress: Int = -1,
     val isUploadPaused: Boolean = false,
-    val stickerId: String = ""
+    val stickerId: String = "",
+    val mediaUrl: String = ""
 ) {
     val isChunkedMedia: Boolean
         get() = chunkCount > 0 && chunkRoomId.isNotBlank() && chunkMsgId.isNotBlank()
+
+    val hasRemoteUrl: Boolean
+        get() = mediaUrl.startsWith("https://", ignoreCase = true) ||
+            mediaUrl.startsWith("http://", ignoreCase = true)
 }
 
 data class ChatMessage(

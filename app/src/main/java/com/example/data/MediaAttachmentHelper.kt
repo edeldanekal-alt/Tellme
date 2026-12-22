@@ -207,6 +207,136 @@ object MediaAttachmentHelper {
             }
         }
 
+    data class PreparedUploadFile(
+        val file: File,
+        val fileName: String,
+        val mimeType: String,
+        val sizeBytes: Long
+    )
+
+    suspend fun prepareImageFileForUpload(context: Context, uri: Uri): Result<PreparedUploadFile> =
+        withContext(Dispatchers.IO) {
+            try {
+                val uploadDir = File(context.cacheDir, "upload_tmp").apply { mkdirs() }
+                val isGif = isGifUri(context, uri)
+                if (isGif) {
+                    val rawName = queryDisplayName(context, uri) ?: "animasi_${System.currentTimeMillis()}.gif"
+                    val name = if (rawName.endsWith(".gif", ignoreCase = true)) rawName else "$rawName.gif"
+                    val outFile = File(uploadDir, "img_${System.currentTimeMillis()}_${name.replace(Regex("[^a-zA-Z0-9._-]"), "_")}")
+                    var total = 0L
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(outFile).use { fos ->
+                            val buf = ByteArray(16 * 1024)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                total += read
+                                if (total > MAX_ATTACHMENT_BYTES) {
+                                    outFile.delete()
+                                    return@withContext Result.failure(IllegalArgumentException("Ukuran file maksimal 30 MB"))
+                                }
+                                fos.write(buf, 0, read)
+                            }
+                            fos.flush()
+                        }
+                    } ?: return@withContext Result.failure(IllegalStateException("Gagal membaca GIF"))
+                    if (total <= 0L) {
+                        outFile.delete()
+                        return@withContext Result.failure(IllegalStateException("File GIF kosong"))
+                    }
+                    return@withContext Result.success(
+                        PreparedUploadFile(
+                            file = outFile,
+                            fileName = name,
+                            mimeType = "image/gif",
+                            sizeBytes = total
+                        )
+                    )
+                }
+
+                val name = queryDisplayName(context, uri) ?: "gambar_${System.currentTimeMillis()}.jpg"
+                val jpgName = if (name.endsWith(".jpg", ignoreCase = true) || name.endsWith(".jpeg", ignoreCase = true)) {
+                    name
+                } else {
+                    "${name.substringBeforeLast('.')}.jpg"
+                }
+                val bytes = compressBitmapFromUri(context, uri, maxDim = 1280, quality = 82)
+                    ?: return@withContext Result.failure(IllegalStateException("Gagal memproses gambar"))
+                if (bytes.size > MAX_ATTACHMENT_BYTES) {
+                    return@withContext Result.failure(IllegalArgumentException("Ukuran file maksimal 30 MB"))
+                }
+                val outFile = File(uploadDir, "img_${System.currentTimeMillis()}_${jpgName.replace(Regex("[^a-zA-Z0-9._-]"), "_")}")
+                FileOutputStream(outFile).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                }
+                Result.success(
+                    PreparedUploadFile(
+                        file = outFile,
+                        fileName = jpgName,
+                        mimeType = "image/jpeg",
+                        sizeBytes = outFile.length()
+                    )
+                )
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun copyUriToTempFile(
+        context: Context,
+        uri: Uri,
+        type: AttachmentType
+    ): Result<PreparedUploadFile> = withContext(Dispatchers.IO) {
+        var outFile: File? = null
+        try {
+            val resolver = context.contentResolver
+            val fallbackName = when (type) {
+                AttachmentType.VIDEO -> "video_${System.currentTimeMillis()}.mp4"
+                AttachmentType.IMAGE -> "gambar_${System.currentTimeMillis()}.jpg"
+                else -> "media_${System.currentTimeMillis()}"
+            }
+            val name = queryDisplayName(context, uri) ?: fallbackName
+            val mime = resolver.getType(uri)?.takeIf { it.isNotBlank() && it != "*/*" }
+                ?: guessMimeType(name, type)
+            val uploadDir = File(context.cacheDir, "upload_tmp").apply { mkdirs() }
+            val target = File(uploadDir, "vid_${System.currentTimeMillis()}_${name.replace(Regex("[^a-zA-Z0-9._-]"), "_")}")
+            outFile = target
+            var total = 0L
+            resolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(target).use { fos ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > MAX_ATTACHMENT_BYTES) {
+                            target.delete()
+                            return@withContext Result.failure(IllegalArgumentException("Ukuran file maksimal 30 MB"))
+                        }
+                        fos.write(buf, 0, read)
+                    }
+                    fos.flush()
+                }
+            } ?: return@withContext Result.failure(IllegalStateException("Gagal membaca file"))
+            if (total <= 0L) {
+                target.delete()
+                return@withContext Result.failure(IllegalStateException("File kosong"))
+            }
+            Result.success(
+                PreparedUploadFile(
+                    file = target,
+                    fileName = name,
+                    mimeType = mime,
+                    sizeBytes = total
+                )
+            )
+        } catch (e: Exception) {
+            runCatching { outFile?.delete() }
+            Result.failure(e)
+        }
+    }
+
     suspend fun encodeFileAttachment(
         context: Context,
         uri: Uri,

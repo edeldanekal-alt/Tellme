@@ -473,6 +473,7 @@ class TellmeOfflineCache(private val context: Context) {
             if (att.chunkRoomId.isNotBlank()) put("attChunkRoomId", att.chunkRoomId)
             if (att.chunkMsgId.isNotBlank()) put("attChunkMsgId", att.chunkMsgId)
             if (att.stickerId.isNotBlank()) put("attStickerId", att.stickerId)
+            if (att.mediaUrl.isNotBlank()) put("attMediaUrl", att.mediaUrl)
         }
     }
 
@@ -490,7 +491,8 @@ class TellmeOfflineCache(private val context: Context) {
                 chunkCount = o.optInt("attChunkCount", 0),
                 chunkRoomId = o.optString("attChunkRoomId", ""),
                 chunkMsgId = o.optString("attChunkMsgId", ""),
-                stickerId = o.optString("attStickerId", "")
+                stickerId = o.optString("attStickerId", ""),
+                mediaUrl = o.optString("attMediaUrl", "")
             )
         } else {
             null

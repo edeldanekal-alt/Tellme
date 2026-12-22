@@ -325,6 +325,7 @@ fun WhatsAppBubbleItem(
 ) {
     val context = LocalContext.current
     var previewImageBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var previewImageUrl by remember { mutableStateOf<String?>(null) }
     var previewImageIsGif by remember { mutableStateOf(false) }
     var showActionMenu by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
@@ -503,18 +504,62 @@ fun WhatsAppBubbleItem(
                     if (attachment != null && attachment.type != AttachmentType.NONE) {
                         when (attachment.type) {
                             AttachmentType.IMAGE -> {
+                                val isUploadingImage = attachment.uploadProgress in 0..99
                                 val bytes = remember(attachment.dataBase64) {
-                                    MediaAttachmentHelper.decodeBase64Bytes(attachment.dataBase64)
+                                    if (attachment.hasRemoteUrl) null
+                                    else MediaAttachmentHelper.decodeBase64Bytes(attachment.dataBase64)
                                 }
-                                if (bytes != null) {
-                                    val isGif = remember(attachment.mimeType, attachment.fileName, bytes) {
+                                if (isUploadingImage && !attachment.hasRemoteUrl && bytes == null) {
+                                    val pct = attachment.uploadProgress.coerceIn(0, 99)
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = Color(0xFF10202C),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(148.dp)
+                                            .testTag("image_uploading_$messageId")
+                                    ) {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.Center,
+                                            modifier = Modifier.padding(horizontal = 20.dp)
+                                        ) {
+                                            CircularProgressIndicator(
+                                                progress = { (pct / 100f).coerceIn(0.05f, 1f) },
+                                                color = TellmeSendGreen,
+                                                strokeWidth = 3.dp,
+                                                modifier = Modifier.size(36.dp)
+                                            )
+                                            Spacer(modifier = Modifier.height(10.dp))
+                                            Text(
+                                                text = "Mengunggah foto $pct%...",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                color = Color.White
+                                            )
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            LinearProgressIndicator(
+                                                progress = { pct / 100f },
+                                                color = TellmeSendGreen,
+                                                trackColor = Color.White.copy(alpha = 0.25f),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(5.dp)
+                                                    .clip(RoundedCornerShape(4.dp))
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                } else if (attachment.hasRemoteUrl || bytes != null) {
+                                    val isGif = remember(attachment.mimeType, attachment.fileName, attachment.mediaUrl, bytes) {
                                         attachment.mimeType.equals("image/gif", ignoreCase = true) ||
                                             attachment.fileName.endsWith(".gif", ignoreCase = true) ||
+                                            attachment.mediaUrl.substringBefore('?').endsWith(".gif", ignoreCase = true) ||
                                             MediaAttachmentHelper.isGifBytes(bytes)
                                     }
-                                    val thumbReq = remember(bytes, context, isGif) {
+                                    val imageModel: Any = if (attachment.hasRemoteUrl) attachment.mediaUrl else bytes!!
+                                    val thumbReq = remember(imageModel, context, isGif) {
                                         ImageRequest.Builder(context)
-                                            .data(bytes)
+                                            .data(imageModel)
                                             .apply {
                                                 if (isGif) {
                                                     allowHardware(false)
@@ -534,7 +579,13 @@ fun WhatsAppBubbleItem(
                                             .combinedClickable(
                                                 onClick = {
                                                     previewImageIsGif = isGif
-                                                    previewImageBytes = bytes
+                                                    if (attachment.hasRemoteUrl) {
+                                                        previewImageUrl = attachment.mediaUrl
+                                                        previewImageBytes = null
+                                                    } else {
+                                                        previewImageBytes = bytes
+                                                        previewImageUrl = null
+                                                    }
                                                 },
                                                 onLongClick = { if (hasActions) showActionMenu = true }
                                             )
@@ -543,6 +594,21 @@ fun WhatsAppBubbleItem(
                                             model = thumbReq,
                                             contentDescription = attachment.fileName,
                                             contentScale = if (isGif) ContentScale.Fit else ContentScale.Crop,
+                                            loading = {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(160.dp)
+                                                        .background(Color(0xFF10202C)),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    CircularProgressIndicator(
+                                                        color = TellmeSendGreen,
+                                                        strokeWidth = 2.5.dp,
+                                                        modifier = Modifier.size(28.dp)
+                                                    )
+                                                }
+                                            },
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .heightIn(min = 140.dp, max = 230.dp)
@@ -1060,19 +1126,26 @@ fun WhatsAppBubbleItem(
         )
     }
 
-    if (previewImageBytes != null) {
+    if (previewImageBytes != null || !previewImageUrl.isNullOrBlank()) {
+        val activePreviewData: Any? = previewImageUrl?.takeIf { it.isNotBlank() } ?: previewImageBytes
         Dialog(
-            onDismissRequest = { previewImageBytes = null },
+            onDismissRequest = {
+                previewImageBytes = null
+                previewImageUrl = null
+            },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black.copy(alpha = 0.94f))
-                    .clickable { previewImageBytes = null }
+                    .clickable {
+                        previewImageBytes = null
+                        previewImageUrl = null
+                    }
             ) {
-                val fullPreviewReq = remember(previewImageBytes, previewImageIsGif, context) {
-                    previewImageBytes?.let { raw ->
+                val fullPreviewReq = remember(activePreviewData, previewImageIsGif, context) {
+                    activePreviewData?.let { raw ->
                         ImageRequest.Builder(context)
                             .data(raw)
                             .apply {
@@ -1086,9 +1159,14 @@ fun WhatsAppBubbleItem(
                     }
                 }
                 SubcomposeAsyncImage(
-                    model = fullPreviewReq ?: previewImageBytes,
+                    model = fullPreviewReq ?: activePreviewData,
                     contentDescription = "Pratinjau gambar",
                     contentScale = ContentScale.Fit,
+                    loading = {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = TellmeSendGreen, strokeWidth = 3.dp)
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(16.dp)
@@ -1114,6 +1192,7 @@ fun WhatsAppBubbleItem(
                         IconButton(
                             onClick = {
                                 previewImageBytes = null
+                                previewImageUrl = null
                                 onForwardMessage(ForwardPayload(text = text, attachment = attachment))
                             }
                         ) {
@@ -1124,7 +1203,10 @@ fun WhatsAppBubbleItem(
                             )
                         }
                     }
-                    IconButton(onClick = { previewImageBytes = null }) {
+                    IconButton(onClick = {
+                        previewImageBytes = null
+                        previewImageUrl = null
+                    }) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "Tutup",
@@ -2452,14 +2534,16 @@ private fun VideoBubblePlayer(
     val repo = remember { com.example.data.TellmeRepository() }
     val playerKey = remember(messageId) { "video_$messageId" }
     val isUploading = attachment.uploadProgress in 0..99 || attachment.isUploadPaused
-    val canTryChunkDownload = remember(attachment.isChunkedMedia, attachment.chunkRoomId, attachment.chunkMsgId, attachment.dataBase64) {
+    val canTryChunkDownload = remember(attachment.isChunkedMedia, attachment.chunkRoomId, attachment.chunkMsgId, attachment.dataBase64, attachment.mediaUrl) {
         attachment.isChunkedMedia || (
             attachment.type == AttachmentType.VIDEO &&
                 attachment.dataBase64.isBlank() &&
+                !attachment.hasRemoteUrl &&
                 attachment.chunkRoomId.isNotBlank() &&
                 attachment.chunkMsgId.isNotBlank()
             )
     }
+    val canDownloadRemote = attachment.hasRemoteUrl || canTryChunkDownload
 
     var cachedFile by remember(messageId) { mutableStateOf<File?>(null) }
     var thumbBitmap by remember(messageId, attachment.thumbnailBase64, attachment.dataBase64) { mutableStateOf<Bitmap?>(null) }
@@ -2586,6 +2670,35 @@ private fun VideoBubblePlayer(
                         }
                     }
                 }
+            } else if (attachment.hasRemoteUrl && !isDownloading) {
+                isDownloading = true
+                downloadProgress = 1
+                scope.launch {
+                    val roomId = attachment.chunkRoomId.ifBlank { "remote" }
+                    val cacheKey = attachment.chunkMsgId.ifBlank { messageId }
+                    val roomDir = com.example.data.TellmeMediaCacheManager.getRoomMediaCacheDir(context, roomId)
+                    val res = com.example.data.CloudinaryUploader.downloadUrlToFile(
+                        context = context,
+                        url = attachment.mediaUrl,
+                        targetDir = roomDir,
+                        cacheKey = cacheKey,
+                        fileName = attachment.fileName.ifBlank { "video.mp4" },
+                        onProgress = { pct -> downloadProgress = pct }
+                    )
+                    isDownloading = false
+                    res.onSuccess { file ->
+                        cachedFile = file
+                        TellmeMediaPlaybackCoordinator.claim(playerKey)
+                        isPlayingInline = true
+                        isInlinePaused = false
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: "Gagal memuat video",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
             } else if (canTryChunkDownload && !isDownloading) {
                 isDownloading = true
                 downloadProgress = 1
@@ -2667,7 +2780,7 @@ private fun VideoBubblePlayer(
                                     isPlayingInline = false
                                     isInlinePaused = false
                                     TellmeMediaPlaybackCoordinator.release(playerKey)
-                                    if (canTryChunkDownload) {
+                                    if (canDownloadRemote) {
                                         runCatching { targetFile.delete() }
                                         cachedFile = null
                                     }
@@ -2794,7 +2907,7 @@ private fun VideoBubblePlayer(
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
-                                    imageVector = if (cachedFile == null && attachment.isChunkedMedia) {
+                                    imageVector = if (cachedFile == null && canDownloadRemote) {
                                         Icons.Rounded.Download
                                     } else {
                                         Icons.Rounded.PlayArrow

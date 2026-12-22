@@ -291,6 +291,7 @@ class TellmeRepository(
                     put("attachmentData", attachment.dataBase64)
                     put("attachmentSize", attachment.sizeBytes)
                     put("durationSec", attachment.durationSec)
+                    if (attachment.mediaUrl.isNotBlank()) put("mediaUrl", attachment.mediaUrl)
                 }
             }.toString()
 
@@ -1390,6 +1391,7 @@ class TellmeRepository(
                     if (attachment.chunkRoomId.isNotBlank()) put("chunkRoomId", attachment.chunkRoomId)
                     if (attachment.chunkMsgId.isNotBlank()) put("chunkMsgId", attachment.chunkMsgId)
                     if (attachment.stickerId.isNotBlank()) put("stickerId", attachment.stickerId)
+                    if (attachment.mediaUrl.isNotBlank()) put("mediaUrl", attachment.mediaUrl)
                 }
             }.toString()
 
@@ -1497,6 +1499,7 @@ class TellmeRepository(
                     if (attachment.chunkRoomId.isNotBlank()) put("chunkRoomId", attachment.chunkRoomId)
                     if (attachment.chunkMsgId.isNotBlank()) put("chunkMsgId", attachment.chunkMsgId)
                     if (attachment.stickerId.isNotBlank()) put("stickerId", attachment.stickerId)
+                    if (attachment.mediaUrl.isNotBlank()) put("mediaUrl", attachment.mediaUrl)
                 }
             }.toString()
 
@@ -2802,7 +2805,8 @@ class TellmeRepository(
             chunkCount = obj.optInt("chunkCount", 0),
             chunkRoomId = obj.optString("chunkRoomId", ""),
             chunkMsgId = obj.optString("chunkMsgId", ""),
-            stickerId = obj.optString("stickerId", "")
+            stickerId = obj.optString("stickerId", ""),
+            mediaUrl = obj.optString("mediaUrl", "")
         )
     }
 
@@ -3635,6 +3639,7 @@ class TellmeRepository(
                     if (attachment.chunkRoomId.isNotBlank()) put("chunkRoomId", attachment.chunkRoomId)
                     if (attachment.chunkMsgId.isNotBlank()) put("chunkMsgId", attachment.chunkMsgId)
                     if (attachment.stickerId.isNotBlank()) put("stickerId", attachment.stickerId)
+                    if (attachment.mediaUrl.isNotBlank()) put("mediaUrl", attachment.mediaUrl)
                 }
             }.toString()
 

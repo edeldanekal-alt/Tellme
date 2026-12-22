@@ -21,6 +21,7 @@ import com.example.data.CallLogEntry
 import com.example.data.ChatAttachment
 import com.example.data.ChatBackgroundStyle
 import com.example.data.ChatMessage
+import com.example.data.CloudinaryUploader
 import com.example.data.FirebasePushIdDecoder
 import com.example.data.ForwardPayload
 import com.example.data.FriendRequest
@@ -2175,7 +2176,48 @@ class ChatViewModel @JvmOverloads constructor(
         val activeGroup = _uiState.value.activeGroup
         val appCtx = getApplication<Application>().applicationContext
         viewModelScope.launch {
-            val res = if (attachment.dataBase64.isNotBlank()) {
+            val res = if (attachment.hasRemoteUrl) {
+                val roomId = attachment.chunkRoomId.ifBlank {
+                    when {
+                        currentUser != null && activeFriend != null ->
+                            PinGenerator.buildPrivateRoomId(currentUser.uid, activeFriend.uid)
+                        activeGroup != null -> "grp_${activeGroup.groupId}"
+                        else -> "remote"
+                    }
+                }
+                val cacheKey = attachment.chunkMsgId.ifBlank { messageId }
+                val roomDir = TellmeMediaCacheManager.getRoomMediaCacheDir(appCtx, roomId)
+                val ext = attachment.fileName.substringAfterLast('.', "")
+                    .ifBlank { attachment.mediaUrl.substringBefore('?').substringAfterLast('.', "") }
+                    .ifBlank { if (attachment.type == AttachmentType.VIDEO) "mp4" else "jpg" }
+                val cachedCandidate = File(roomDir, "${cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$ext")
+                val localFile = if (cachedCandidate.exists() && cachedCandidate.length() > 0L) {
+                    Result.success(cachedCandidate)
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            toastFeedback = if (attachment.type == AttachmentType.VIDEO) {
+                                "Menyiapkan video untuk disimpan..."
+                            } else {
+                                "Menyiapkan foto untuk disimpan..."
+                            }
+                        )
+                    }
+                    CloudinaryUploader.downloadUrlToFile(
+                        context = appCtx,
+                        url = attachment.mediaUrl,
+                        targetDir = roomDir,
+                        cacheKey = cacheKey,
+                        fileName = attachment.fileName.ifBlank { "tellme.$ext" }
+                    )
+                }
+                localFile.fold(
+                    onSuccess = { file ->
+                        MediaAttachmentHelper.saveLocalFileToDeviceWithUri(appCtx, file, attachment)
+                    },
+                    onFailure = { err -> Result.failure(err) }
+                )
+            } else if (attachment.dataBase64.isNotBlank()) {
                 MediaAttachmentHelper.saveAttachmentToDeviceWithUri(appCtx, messageId, attachment)
             } else if (attachment.type == AttachmentType.VIDEO || attachment.isChunkedMedia) {
                 val roomId = attachment.chunkRoomId.ifBlank {
@@ -2985,14 +3027,12 @@ class ChatViewModel @JvmOverloads constructor(
         pausedVideoUploads[optimisticId] = stateEntry
         pausedUploadMsgIds.remove(optimisticId)
         viewModelScope.launch {
-            val uploadRes = repository.uploadMediaFileChunked(
-                roomId = chunkRoomId,
-                msgId = chunkMsgId,
+            val uploadRes = CloudinaryUploader.uploadFile(
                 file = file,
-                startChunkIndex = startChunkIndex,
-                isPaused = { optimisticId in pausedUploadMsgIds },
-                onProgress = { pct, uploaded, _ ->
-                    pausedVideoUploads[optimisticId]?.lastChunkIndex = uploaded
+                fileName = baseAttachment.fileName.ifBlank { file.name },
+                mimeType = baseAttachment.mimeType.ifBlank { "video/mp4" },
+                isCancelled = { optimisticId in pausedUploadMsgIds },
+                onProgress = { pct ->
                     val updatedList = pendingGroupMessages.map { m ->
                         if (m.id == optimisticId) {
                             m.copy(attachment = m.attachment?.copy(uploadProgress = pct, isUploadPaused = false))
@@ -3012,11 +3052,13 @@ class ChatViewModel @JvmOverloads constructor(
                 }
             )
             uploadRes.fold(
-                onSuccess = { totalChunks ->
+                onSuccess = { secureUrl ->
                     pausedVideoUploads.remove(optimisticId)
                     pausedUploadMsgIds.remove(optimisticId)
                     val finalAtt = baseAttachment.copy(
-                        chunkCount = totalChunks,
+                        dataBase64 = "",
+                        chunkCount = 0,
+                        mediaUrl = secureUrl,
                         uploadProgress = -1,
                         isUploadPaused = false
                     )
@@ -3060,16 +3102,15 @@ class ChatViewModel @JvmOverloads constructor(
                 },
                 onFailure = { err ->
                     val msg = err.message.orEmpty()
-                    if (msg.startsWith("PAUSED_AT:")) {
-                        val pausedIdx = msg.removePrefix("PAUSED_AT:").toIntOrNull() ?: startChunkIndex
-                        pausedVideoUploads[optimisticId]?.lastChunkIndex = pausedIdx
+                    if (msg == "UPLOAD_PAUSED" || optimisticId in pausedUploadMsgIds) {
+                        pausedVideoUploads[optimisticId]?.lastChunkIndex = 0
                         pendingGroupMessages = pendingGroupMessages.map { m ->
-                            if (m.id == optimisticId) m.copy(attachment = m.attachment?.copy(isUploadPaused = true)) else m
+                            if (m.id == optimisticId) m.copy(attachment = m.attachment?.copy(uploadProgress = 0, isUploadPaused = true)) else m
                         }
                         _uiState.update { s ->
                             s.copy(
                                 groupMessages = s.groupMessages.map { m ->
-                                    if (m.id == optimisticId) m.copy(attachment = m.attachment?.copy(isUploadPaused = true)) else m
+                                    if (m.id == optimisticId) m.copy(attachment = m.attachment?.copy(uploadProgress = 0, isUploadPaused = true)) else m
                                 }
                             )
                         }
@@ -3306,6 +3347,146 @@ class ChatViewModel @JvmOverloads constructor(
         val group = _uiState.value.activeGroup ?: return
         val caption = _uiState.value.groupMessageInput.trim()
         _uiState.update { it.copy(groupMessageInput = "", isSendingGroup = true, groupChatError = null) }
+        if (type == AttachmentType.IMAGE || type == AttachmentType.VIDEO) {
+            val chunkRoomId = "grp_${group.groupId}"
+            val chunkMsgId = "med_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+            val optimisticId = "pending_$chunkMsgId"
+            TellmeTransferService.launchTask(
+                context = context,
+                title = "Mengirim ${if (type == AttachmentType.IMAGE) "foto" else "video"} ke ${group.name}",
+                initialDetail = "Memproses media…"
+            ) { reportProgress ->
+                reportProgress(0.08f, "Menyiapkan file…")
+                val prepRes = if (type == AttachmentType.IMAGE) {
+                    MediaAttachmentHelper.prepareImageFileForUpload(context, uri)
+                } else {
+                    MediaAttachmentHelper.copyUriToTempFile(context, uri, type)
+                }
+                prepRes.fold(
+                    onSuccess = { prepared ->
+                        val now = System.currentTimeMillis()
+                        val baseAtt = ChatAttachment(
+                            type = type,
+                            fileName = prepared.fileName,
+                            mimeType = prepared.mimeType,
+                            sizeBytes = prepared.sizeBytes,
+                            chunkRoomId = chunkRoomId,
+                            chunkMsgId = chunkMsgId,
+                            uploadProgress = 0,
+                            isUploadPaused = false
+                        )
+                        val optimistic = PrivateMessage(
+                            id = optimisticId,
+                            senderUid = user.uid,
+                            senderName = user.username.ifBlank { user.nama },
+                            text = caption.ifBlank { attachmentSummary(baseAtt) },
+                            timestampMillis = now,
+                            formattedTime = FirebasePushIdDecoder.formatHourMinute(now),
+                            isPending = true,
+                            attachment = baseAtt
+                        )
+                        pendingGroupMessages = pendingGroupMessages + optimistic
+                        _uiState.update { s ->
+                            if (s.activeGroup?.groupId != group.groupId) s.copy(isSendingGroup = false)
+                            else s.copy(isSendingGroup = false, groupMessages = s.groupMessages + optimistic)
+                        }
+                        if (type == AttachmentType.VIDEO) {
+                            startChunkedGroupVideoUpload(
+                                user = user,
+                                group = group,
+                                optimisticId = optimisticId,
+                                chunkRoomId = chunkRoomId,
+                                chunkMsgId = chunkMsgId,
+                                file = prepared.file,
+                                caption = caption,
+                                baseAttachment = baseAtt,
+                                replyToMessageId = "",
+                                replyToText = "",
+                                replyToSender = "",
+                                startChunkIndex = 0
+                            )
+                            return@fold
+                        }
+                        val uploadRes = CloudinaryUploader.uploadFile(
+                            file = prepared.file,
+                            fileName = prepared.fileName,
+                            mimeType = prepared.mimeType,
+                            onProgress = { pct ->
+                                reportProgress(pct / 100f, "Mengunggah foto $pct%…")
+                                pendingGroupMessages = pendingGroupMessages.map { m ->
+                                    if (m.id == optimisticId) {
+                                        m.copy(attachment = m.attachment?.copy(uploadProgress = pct))
+                                    } else m
+                                }
+                                _uiState.update { s ->
+                                    if (s.activeGroup?.groupId != group.groupId) s
+                                    else s.copy(
+                                        groupMessages = s.groupMessages.map { m ->
+                                            if (m.id == optimisticId) {
+                                                m.copy(attachment = m.attachment?.copy(uploadProgress = pct))
+                                            } else m
+                                        }
+                                    )
+                                }
+                            }
+                        )
+                        runCatching { prepared.file.delete() }
+                        uploadRes.fold(
+                            onSuccess = { secureUrl ->
+                                val finalAtt = baseAtt.copy(
+                                    mediaUrl = secureUrl,
+                                    uploadProgress = -1
+                                )
+                                val sendRes = repository.sendGroupMessage(group.groupId, user, caption, finalAtt)
+                                pendingGroupMessages = pendingGroupMessages.filterNot { it.id == optimisticId }
+                                sendRes.fold(
+                                    onSuccess = { createdKey ->
+                                        reportProgress(1f, "Terkirim")
+                                        if (createdKey.isNotBlank()) {
+                                            seenGroupMessageIds.getOrPut(group.groupId) { mutableSetOf() }.add(createdKey)
+                                        }
+                                        TellmeSoundPlayer.playOutgoingSentPing(context)
+                                        refreshGroupMessages(user, group)
+                                    },
+                                    onFailure = { err ->
+                                        val errText = TellmeRepository.friendlyNetworkMessage(err, TellmeRepository.NO_CONNECTION_TEXT)
+                                        _uiState.update { s ->
+                                            s.copy(
+                                                groupMessages = s.groupMessages.filterNot { it.id == optimisticId },
+                                                groupChatError = errText,
+                                                toastFeedback = errText
+                                            )
+                                        }
+                                    }
+                                )
+                            },
+                            onFailure = { err ->
+                                val errText = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengunggah foto")
+                                pendingGroupMessages = pendingGroupMessages.filterNot { it.id == optimisticId }
+                                _uiState.update { s ->
+                                    s.copy(
+                                        groupMessages = s.groupMessages.filterNot { it.id == optimisticId },
+                                        groupChatError = errText,
+                                        toastFeedback = errText
+                                    )
+                                }
+                            }
+                        )
+                    },
+                    onFailure = { err ->
+                        val errText = err.message ?: "Gagal memproses file"
+                        _uiState.update {
+                            it.copy(
+                                isSendingGroup = false,
+                                groupChatError = errText,
+                                toastFeedback = errText
+                            )
+                        }
+                    }
+                )
+            }
+            return
+        }
         TellmeTransferService.launchTask(
             context = context,
             title = "Mengirim media ke ${group.name}",
@@ -3313,8 +3494,7 @@ class ChatViewModel @JvmOverloads constructor(
         ) { reportProgress ->
             reportProgress(0.25f, "Mengompresi media…")
             val encoded = when (type) {
-                AttachmentType.IMAGE -> MediaAttachmentHelper.encodeImageAttachment(context, uri)
-                AttachmentType.VIDEO, AttachmentType.OFFICE, AttachmentType.AUDIO, AttachmentType.FILE ->
+                AttachmentType.OFFICE, AttachmentType.AUDIO, AttachmentType.FILE ->
                     MediaAttachmentHelper.encodeFileAttachment(context, uri, type)
                 else -> Result.failure(IllegalArgumentException("Tipe lampiran tidak didukung"))
             }
@@ -4124,14 +4304,12 @@ class ChatViewModel @JvmOverloads constructor(
         pausedVideoUploads[messageKey] = stateEntry
         pausedUploadMsgIds.remove(messageKey)
         viewModelScope.launch {
-            val uploadRes = repository.uploadMediaFileChunked(
-                roomId = roomId,
-                msgId = messageKey,
+            val uploadRes = CloudinaryUploader.uploadFile(
                 file = file,
-                startChunkIndex = startChunkIndex,
-                isPaused = { messageKey in pausedUploadMsgIds },
-                onProgress = { pct, uploaded, _ ->
-                    pausedVideoUploads[messageKey]?.lastChunkIndex = uploaded
+                fileName = baseAttachment.fileName.ifBlank { file.name },
+                mimeType = baseAttachment.mimeType.ifBlank { "video/mp4" },
+                isCancelled = { messageKey in pausedUploadMsgIds },
+                onProgress = { pct ->
                     activePrivateMessagesMap[messageKey]?.let { cur ->
                         activePrivateMessagesMap[messageKey] = cur.copy(
                             attachment = cur.attachment?.copy(uploadProgress = pct, isUploadPaused = false)
@@ -4143,7 +4321,7 @@ class ChatViewModel @JvmOverloads constructor(
                 }
             )
             uploadRes.fold(
-                onSuccess = { totalChunks ->
+                onSuccess = { secureUrl ->
                     // Persist sender's trimmed MP4 inside the 20 MB LRU media cache so the sender
                     // can play and save immediately with 0 KB re-download!
                     val appCtx = getApplication<Application>().applicationContext
@@ -4157,7 +4335,9 @@ class ChatViewModel @JvmOverloads constructor(
                         file.delete()
                     }
                     val finalAtt = baseAttachment.copy(
-                        chunkCount = totalChunks,
+                        dataBase64 = "",
+                        chunkCount = 0,
+                        mediaUrl = secureUrl,
                         uploadProgress = -1,
                         isUploadPaused = false
                     )
@@ -4182,12 +4362,11 @@ class ChatViewModel @JvmOverloads constructor(
                 },
                 onFailure = { err ->
                     val msg = err.message.orEmpty()
-                    if (msg.startsWith("PAUSED_AT:")) {
-                        val pausedIdx = msg.removePrefix("PAUSED_AT:").toIntOrNull() ?: startChunkIndex
-                        pausedVideoUploads[messageKey]?.lastChunkIndex = pausedIdx
+                    if (msg == "UPLOAD_PAUSED" || messageKey in pausedUploadMsgIds) {
+                        pausedVideoUploads[messageKey]?.lastChunkIndex = 0
                         activePrivateMessagesMap[messageKey]?.let { cur ->
                             activePrivateMessagesMap[messageKey] = cur.copy(
-                                attachment = cur.attachment?.copy(isUploadPaused = true)
+                                attachment = cur.attachment?.copy(uploadProgress = 0, isUploadPaused = true)
                             )
                             if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
                                 publishActivePrivateMessages(user, friend)
@@ -4490,9 +4669,11 @@ class ChatViewModel @JvmOverloads constructor(
         val pendingList = activePrivateMessagesMap.values
             .filter { msg ->
                 val att = msg.attachment
-                val isUploadingVideo = att != null && att.type == AttachmentType.VIDEO &&
-                    (att.uploadProgress in 0..99 || att.isUploadPaused || (att.dataBase64.isBlank() && att.chunkCount <= 0))
-                msg.isPending && msg.senderUid == user.uid && msg.id !in pausedVideoUploads.keys && !isUploadingVideo
+                val isUploadingMedia = att != null &&
+                    (att.type == AttachmentType.VIDEO || att.type == AttachmentType.IMAGE) &&
+                    (att.uploadProgress in 0..99 || att.isUploadPaused ||
+                        (att.dataBase64.isBlank() && att.mediaUrl.isBlank() && att.chunkCount <= 0))
+                msg.isPending && msg.senderUid == user.uid && msg.id !in pausedVideoUploads.keys && !isUploadingMedia
             }
             .toList()
         pendingList.forEach { pending ->
@@ -4515,6 +4696,145 @@ class ChatViewModel @JvmOverloads constructor(
         val friend = _uiState.value.activePrivateFriend ?: return
         val caption = _uiState.value.privateMessageInput.trim()
         _uiState.update { it.copy(privateMessageInput = "", isSendingPrivate = true, privateChatError = null) }
+        if (type == AttachmentType.IMAGE || type == AttachmentType.VIDEO) {
+            val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
+            val messageKey = repository.preGeneratePrivateMessageId(user.uid, friend.uid)
+            TellmeTransferService.launchTask(
+                context = context,
+                title = "Mengirim ${if (type == AttachmentType.IMAGE) "foto" else "video"} ke ${friend.username.ifBlank { friend.nama }}",
+                initialDetail = "Memproses media…"
+            ) { reportProgress ->
+                reportProgress(0.08f, "Menyiapkan file…")
+                val prepRes = if (type == AttachmentType.IMAGE) {
+                    MediaAttachmentHelper.prepareImageFileForUpload(context, uri)
+                } else {
+                    MediaAttachmentHelper.copyUriToTempFile(context, uri, type)
+                }
+                prepRes.fold(
+                    onSuccess = { prepared ->
+                        val now = System.currentTimeMillis()
+                        val baseAtt = ChatAttachment(
+                            type = type,
+                            fileName = prepared.fileName,
+                            mimeType = prepared.mimeType,
+                            sizeBytes = prepared.sizeBytes,
+                            chunkRoomId = roomId,
+                            chunkMsgId = messageKey,
+                            uploadProgress = 0,
+                            isUploadPaused = false
+                        )
+                        val pending = PrivateMessage(
+                            id = messageKey,
+                            senderUid = user.uid,
+                            senderName = user.username,
+                            text = caption.ifBlank { attachmentSummary(baseAtt) },
+                            timestampMillis = now,
+                            formattedTime = FirebasePushIdDecoder.formatHourMinute(now),
+                            isPending = true,
+                            isFailed = false,
+                            attachment = baseAtt,
+                            deliveryState = MessageDeliveryState.PENDING
+                        )
+                        if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
+                            activePrivateMessagesMap[messageKey] = pending
+                            seenPrivateIds.getOrPut(friend.uid) { mutableSetOf() }.add(messageKey)
+                            publishActivePrivateMessages(user, friend)
+                        }
+                        _uiState.update { state ->
+                            state.copy(
+                                isSendingPrivate = false,
+                                privateChatLastTimestamp = state.privateChatLastTimestamp + (friend.uid to now)
+                            )
+                        }
+                        if (type == AttachmentType.VIDEO) {
+                            startChunkedPrivateVideoUpload(
+                                user = user,
+                                friend = friend,
+                                roomId = roomId,
+                                messageKey = messageKey,
+                                file = prepared.file,
+                                caption = caption,
+                                baseAttachment = baseAtt,
+                                replyToMessageId = "",
+                                replyToText = "",
+                                replyToSender = "",
+                                startChunkIndex = 0
+                            )
+                            return@fold
+                        }
+                        val uploadRes = CloudinaryUploader.uploadFile(
+                            file = prepared.file,
+                            fileName = prepared.fileName,
+                            mimeType = prepared.mimeType,
+                            onProgress = { pct ->
+                                reportProgress(pct / 100f, "Mengunggah foto $pct%…")
+                                activePrivateMessagesMap[messageKey]?.let { cur ->
+                                    activePrivateMessagesMap[messageKey] = cur.copy(
+                                        attachment = cur.attachment?.copy(uploadProgress = pct)
+                                    )
+                                    if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
+                                        publishActivePrivateMessages(user, friend)
+                                    }
+                                }
+                            }
+                        )
+                        runCatching { prepared.file.delete() }
+                        uploadRes.fold(
+                            onSuccess = { secureUrl ->
+                                val finalAtt = baseAtt.copy(
+                                    mediaUrl = secureUrl,
+                                    uploadProgress = -1
+                                )
+                                activePrivateMessagesMap[messageKey]?.let { cur ->
+                                    activePrivateMessagesMap[messageKey] = cur.copy(attachment = finalAtt)
+                                    if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
+                                        publishActivePrivateMessages(user, friend)
+                                    }
+                                }
+                                dispatchPrivateMessageSend(
+                                    user = user,
+                                    friend = friend,
+                                    messageKey = messageKey,
+                                    text = caption,
+                                    attachment = finalAtt
+                                )
+                                reportProgress(1f, "Terkirim")
+                            },
+                            onFailure = { err ->
+                                val errText = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengunggah foto")
+                                activePrivateMessagesMap[messageKey]?.let { cur ->
+                                    activePrivateMessagesMap[messageKey] = cur.copy(
+                                        isPending = false,
+                                        isFailed = true,
+                                        deliveryState = MessageDeliveryState.FAILED
+                                    )
+                                    if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
+                                        publishActivePrivateMessages(user, friend)
+                                    }
+                                }
+                                _uiState.update {
+                                    it.copy(
+                                        privateChatError = errText,
+                                        toastFeedback = errText
+                                    )
+                                }
+                            }
+                        )
+                    },
+                    onFailure = { err ->
+                        val errText = err.message ?: "Gagal memproses file"
+                        _uiState.update {
+                            it.copy(
+                                isSendingPrivate = false,
+                                privateChatError = errText,
+                                toastFeedback = errText
+                            )
+                        }
+                    }
+                )
+            }
+            return
+        }
         TellmeTransferService.launchTask(
             context = context,
             title = "Mengirim media ke ${friend.username.ifBlank { friend.nama }}",
@@ -4522,8 +4842,7 @@ class ChatViewModel @JvmOverloads constructor(
         ) { reportProgress ->
             reportProgress(0.25f, "Mengompresi media…")
             val encoded = when (type) {
-                AttachmentType.IMAGE -> MediaAttachmentHelper.encodeImageAttachment(context, uri)
-                AttachmentType.VIDEO, AttachmentType.OFFICE, AttachmentType.AUDIO, AttachmentType.FILE ->
+                AttachmentType.OFFICE, AttachmentType.AUDIO, AttachmentType.FILE ->
                     MediaAttachmentHelper.encodeFileAttachment(context, uri, type)
                 else -> Result.failure(IllegalArgumentException("Tipe lampiran tidak didukung"))
             }
