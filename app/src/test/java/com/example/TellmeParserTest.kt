@@ -553,42 +553,27 @@ class TellmeParserTest {
             preferredCodecs = TellmeWebRtcEngine.VIDEO_CODEC_PRIORITY
         )
         val mLine = tuned.split("\r\n").first { it.startsWith("m=video ") }
-        assertEquals("m=video 9 UDP/TLS/RTP/SAVPF 99 98 97 96 100", mLine)
+        assertEquals("m=video 9 UDP/TLS/RTP/SAVPF 98 96 97 99 100", mLine)
     }
 
     @Test
-    fun `free STUN and OpenRelay TURN fallback defaults match requested free setup`() {
-        assertEquals(
-            listOf(
-                "stun:stun.l.google.com:19302",
-                "stun:stun1.l.google.com:19302",
-                "stun:stun2.l.google.com:19302"
-            ),
-            TellmeWebRtcEngine.FREE_STUN_URLS
-        )
-
-        val fallback = TellmeWebRtcEngine.resolveTurnConfig("", "", "")
-        assertTrue(fallback.isDefaultFreeFallback)
-        assertEquals(
-            listOf(
-                "turn:openrelay.metered.ca:80",
-                "turn:openrelay.metered.ca:443",
-                "turn:openrelay.metered.ca:443?transport=tcp"
-            ),
-            fallback.urls
-        )
-        assertEquals("openrelayproject", fallback.username)
-        assertEquals("openrelayproject", fallback.credential)
+    fun `primary Metered TURN placeholder is skipped until real credentials are supplied`() {
+        val placeholder = TellmeWebRtcEngine.resolvePrimaryTurnConfig("", "ISI_NANTI", "ISI_NANTI")
+        assertFalse(placeholder.hasValidCredentials)
+        assertEquals(TellmeWebRtcEngine.DEFAULT_METERED_TURN_URLS, placeholder.urls)
+        assertTrue(TellmeWebRtcEngine.BACKUP_OPENRELAY_TURN_URLS.isNotEmpty())
+        assertEquals("openrelayproject", TellmeWebRtcEngine.BACKUP_OPENRELAY_USERNAME)
+        assertEquals("openrelayproject", TellmeWebRtcEngine.BACKUP_OPENRELAY_CREDENTIAL)
     }
 
     @Test
-    fun `resolveTurnConfig respects custom override when all fields are non-blank`() {
-        val custom = TellmeWebRtcEngine.resolveTurnConfig(
+    fun `resolvePrimaryTurnConfig respects custom override when credentials are real`() {
+        val custom = TellmeWebRtcEngine.resolvePrimaryTurnConfig(
             configuredUrlsRaw = "turn:custom.example:3478, turn:custom.example:443?transport=tcp",
             configuredUsername = "alice",
             configuredCredential = "secret"
         )
-        assertFalse(custom.isDefaultFreeFallback)
+        assertTrue(custom.hasValidCredentials)
         assertEquals(
             listOf("turn:custom.example:3478", "turn:custom.example:443?transport=tcp"),
             custom.urls

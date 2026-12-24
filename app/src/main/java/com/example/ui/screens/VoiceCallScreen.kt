@@ -165,12 +165,10 @@ fun VoiceCallScreen(
         else -> stringResource(id = R.string.voip_outgoing_status)
     }
 
-    val hasRemoteVideo = isVideoCall && session.status == VoipCallStatus.CONNECTED &&
-        remoteVideoTrack != null && eglContext != null
+    val hasRemoteVideo = isVideoCall && remoteVideoTrack != null && eglContext != null
     val hasLocalVideo = isVideoCall && session.status == VoipCallStatus.CONNECTED &&
         isCameraEnabled && localVideoTrack != null && eglContext != null
-    val hasFullscreenVideo = isVideoCall && session.status == VoipCallStatus.CONNECTED &&
-        (isLocalFullscreen || hasRemoteVideo)
+    val hasFullscreenVideo = isVideoCall && (isLocalFullscreen || hasRemoteVideo)
 
     Box(
         modifier = modifier
@@ -186,8 +184,8 @@ fun VoiceCallScreen(
             )
             .testTag("voip_call_screen")
     ) {
-        // Fullscreen Video Canvas: either remote peer or swapped local WebRTC video track
-        if (!isInPipMode && isVideoCall && session.status == VoipCallStatus.CONNECTED) {
+        // Fullscreen Video Canvas: either remote peer (immediately on onTrack) or swapped local WebRTC video track
+        if (!isInPipMode && isVideoCall && (session.status == VoipCallStatus.CONNECTED || hasRemoteVideo)) {
             if (isLocalFullscreen) {
                 if (hasLocalVideo) {
                     WebRtcVideoSurface(
@@ -399,7 +397,7 @@ fun VoiceCallScreen(
         }
 
         // Center Peer Avatar (for Audio Calls, Ringing Video Calls, or while waiting remote video when not swapped)
-        if (!isVideoCall || session.status != VoipCallStatus.CONNECTED || (!isLocalFullscreen && !hasRemoteVideo)) {
+        if (!isVideoCall || (!isLocalFullscreen && !hasRemoteVideo)) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)

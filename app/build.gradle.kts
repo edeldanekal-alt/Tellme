@@ -6,6 +6,7 @@ plugins {
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.secrets)
   alias(libs.plugins.google.services)
+  alias(libs.plugins.firebase.crashlytics)
 }
 
 android {
@@ -38,18 +39,25 @@ android {
         }
       }
     }
-    fun resolveQuotedConfig(key: String): String {
-      val raw = (dotEnv[key] ?: System.getenv(key).orEmpty())
+    fun resolveQuotedConfig(key: String, defaultValue: String = ""): String {
+      val candidate = (dotEnv[key]?.takeIf { it.isNotBlank() } ?: System.getenv(key)?.takeIf { it.isNotBlank() } ?: defaultValue)
         .trim()
         .removeSurrounding("\"")
         .removeSurrounding("'")
         .replace("\\", "\\\\")
         .replace("\"", "\\\"")
-      return "\"$raw\""
+      return "\"$candidate\""
     }
-    buildConfigField("String", "TURN_URLS", resolveQuotedConfig("TURN_URLS"))
-    buildConfigField("String", "TURN_USERNAME", resolveQuotedConfig("TURN_USERNAME"))
-    buildConfigField("String", "TURN_CREDENTIAL", resolveQuotedConfig("TURN_CREDENTIAL"))
+    buildConfigField(
+      "String",
+      "TURN_URLS",
+      resolveQuotedConfig(
+        "TURN_URLS",
+        "turn:a.relay.metered.ca:80, turn:a.relay.metered.ca:443, turns:a.relay.metered.ca:443?transport=tcp"
+      )
+    )
+    buildConfigField("String", "TURN_USERNAME", resolveQuotedConfig("TURN_USERNAME", "ISI_NANTI"))
+    buildConfigField("String", "TURN_CREDENTIAL", resolveQuotedConfig("TURN_CREDENTIAL", "ISI_NANTI"))
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -144,8 +152,9 @@ dependencies {
   implementation(libs.coil.gif)
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
-  // Uncomment to use Firestore:
-  // implementation(libs.firebase.firestore)
+  // Firestore enabled for parallel WebRTC ICE candidate signaling
+  implementation(libs.firebase.firestore)
+  implementation(libs.firebase.crashlytics)
 
   // Uncomment ALL FOUR of the following dependencies together to use Firebase Auth and Google
   // Sign-In via Credential Manager:

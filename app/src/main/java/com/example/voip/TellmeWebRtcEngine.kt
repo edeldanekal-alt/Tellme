@@ -6,9 +6,14 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import android.util.Log
 import com.aistudio.tellme.kqmtxz.BuildConfig
+import com.aistudio.tellme.kqmtxz.R
 import com.example.data.TellmeRepository
+import com.google.firebase.FirebaseApp
+import com.google.firebase.crashlytics.FirebaseCrashlytics
+import com.google.firebase.firestore.DocumentChange
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,6 +35,7 @@ import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpParameters
@@ -41,30 +47,37 @@ import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
-import org.webrtc.MediaStreamTrack
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Modern P2P WebRTC calling engine (UDP + DTLS-SRTP).
- * Firebase RTDB is used EXCLUSIVELY for signaling (SDP offer/answer + ICE candidates)
- * at calls/{callId}. Zero audio or video bytes pass through Firebase.
+ * - ICE order: HOST/LAN first -> STUN -> Metered TURN (primary from BuildConfig).
+ * - OpenRelay TURN is backup-only (activated automatically if not connected after 10s).
+ * - Auto ICE restart every 5s while CHECKING (max 2x).
+ * - Trickle ICE candidates sent & observed in parallel over RTDB + Firestore, buffered until setRemoteDescription.
+ * - Video codec priority: H.264 primary, VP8 fallback.
+ * - Logging strictly to Firebase Crashlytics only (no UI logs).
  */
 class TellmeWebRtcEngine(
     private val context: Context,
     private val repository: TellmeRepository
 ) {
     companion object {
-        private const val TAG = "TellmeWebRTC"
         private const val AUDIO_TRACK_ID = "tellme_audio_0"
         private const val VIDEO_TRACK_ID = "tellme_video_0"
         private const val STREAM_ID = "tellme_stream_0"
+        private const val MAX_AUTO_ICE_RESTARTS = 2
+        private const val CHECKING_RESTART_DELAY_MS = 5_000L
+        private const val BACKUP_TURN_FALLBACK_DELAY_MS = 10_000L
+        private const val PLACEHOLDER_SECRET = "ISI_NANTI"
 
         val AUDIO_CODEC_PRIORITY = listOf("opus")
-        // Hardware H264 first (fastest encode/decode & instant first frame on Android/MIUI), then VP8, then VP9
-        val VIDEO_CODEC_PRIORITY = listOf("H264", "VP8", "VP9")
+        // H.264 primary (hardware accelerated), VP8 fallback
+        val VIDEO_CODEC_PRIORITY = listOf("H264", "VP8")
 
         val FREE_STUN_URLS = listOf(
             "stun:stun.l.google.com:19302",
@@ -75,31 +88,36 @@ class TellmeWebRtcEngine(
             "stun:stun.cloudflare.com:3478",
             "stun:global.stun.twilio.com:3478"
         )
-        val FREE_OPENRELAY_TURN_URLS = listOf(
+
+        val DEFAULT_METERED_TURN_URLS = listOf(
+            "turn:a.relay.metered.ca:80",
+            "turn:a.relay.metered.ca:443",
+            "turns:a.relay.metered.ca:443?transport=tcp"
+        )
+
+        // Backup-only TURN fallback (NOT included in primary ICE server list)
+        val BACKUP_OPENRELAY_TURN_URLS = listOf(
             "turn:openrelay.metered.ca:80",
             "turn:openrelay.metered.ca:443",
             "turn:openrelay.metered.ca:80?transport=tcp",
             "turn:openrelay.metered.ca:443?transport=tcp",
-            "turns:openrelay.metered.ca:443?transport=tcp",
-            "turn:a.relay.metered.ca:80",
-            "turn:a.relay.metered.ca:443?transport=tcp"
+            "turns:openrelay.metered.ca:443?transport=tcp"
         )
-        const val FREE_OPENRELAY_USERNAME = "openrelayproject"
-        const val FREE_OPENRELAY_CREDENTIAL = "openrelayproject"
+        const val BACKUP_OPENRELAY_USERNAME = "openrelayproject"
+        const val BACKUP_OPENRELAY_CREDENTIAL = "openrelayproject"
 
         internal data class TurnConfig(
             val urls: List<String>,
             val username: String,
             val credential: String,
-            val isDefaultFreeFallback: Boolean
+            val hasValidCredentials: Boolean
         )
 
         /**
-         * Uses optional BuildConfig override when fully provided; otherwise defaults
-         * directly to the free OpenRelay TURN servers so no paid service or manual
-         * secret setup is required.
+         * Resolves primary Metered TURN config from BuildConfig.
+         * Leaves credentials unfilled when placeholder "ISI_NANTI" is still present.
          */
-        internal fun resolveTurnConfig(
+        internal fun resolvePrimaryTurnConfig(
             configuredUrlsRaw: String,
             configuredUsername: String,
             configuredCredential: String
@@ -107,30 +125,21 @@ class TellmeWebRtcEngine(
             val urls = configuredUrlsRaw.split(",")
                 .map { it.trim() }
                 .filter { it.isNotBlank() }
+                .ifEmpty { DEFAULT_METERED_TURN_URLS }
             val user = configuredUsername.trim()
             val cred = configuredCredential.trim()
-            return if (urls.isNotEmpty() && user.isNotBlank() && cred.isNotBlank()) {
-                TurnConfig(
-                    urls = urls,
-                    username = user,
-                    credential = cred,
-                    isDefaultFreeFallback = false
-                )
-            } else {
-                TurnConfig(
-                    urls = FREE_OPENRELAY_TURN_URLS,
-                    username = FREE_OPENRELAY_USERNAME,
-                    credential = FREE_OPENRELAY_CREDENTIAL,
-                    isDefaultFreeFallback = true
-                )
-            }
+            val isConfigured = user.isNotBlank() &&
+                cred.isNotBlank() &&
+                !user.equals(PLACEHOLDER_SECRET, ignoreCase = true) &&
+                !cred.equals(PLACEHOLDER_SECRET, ignoreCase = true)
+            return TurnConfig(
+                urls = urls,
+                username = user,
+                credential = cred,
+                hasValidCredentials = isConfigured
+            )
         }
 
-        /**
-         * Pure SDP helper that promotes preferred codecs (Opus for audio;
-         * VP9 -> H264 -> AV1 -> VP8 for video) to the top of the m= line and enables
-         * Opus FEC/DTX for resilient low-bandwidth voice.
-         */
         internal fun prioritizeSdpCodecs(
             sdp: String,
             mediaType: String,
@@ -174,7 +183,6 @@ class TellmeWebRtcEngine(
             }
             lines[mLineIndex] = (header + ordered).joinToString(" ")
 
-            // Optimize Opus for low-latency, packet-loss-resilient voice (FEC + DTX)
             if (mediaType.equals("audio", ignoreCase = true)) {
                 val opusPts = codecToPayloads["OPUS"].orEmpty()
                 if (opusPts.isNotEmpty()) {
@@ -251,16 +259,20 @@ class TellmeWebRtcEngine(
     private var offerObserverJob: Job? = null
     private var answerObserverJob: Job? = null
     private var iceObserverJob: Job? = null
+    private var firestoreIceListener: ListenerRegistration? = null
     private var statsJob: Job? = null
     private var iceRestartJob: Job? = null
     private var checkingWatchdogJob: Job? = null
+    private var backupTurnFallbackJob: Job? = null
     private val signalingExecutor = Executors.newSingleThreadExecutor()
 
     private val offerVersion = AtomicLong(0L)
     private val lastHandledOfferVersion = AtomicLong(0L)
     private val lastHandledAnswerVersion = AtomicLong(0L)
+    private val iceRestartCount = AtomicInteger(0)
+    private val usingBackupOpenRelay = AtomicBoolean(false)
     private val pendingRemoteCandidates = mutableListOf<IceCandidate>()
-    private val seenCandidateIds = mutableSetOf<String>()
+    private val seenCandidateKeys = mutableSetOf<String>()
     private val remoteDescSet = AtomicBoolean(false)
     private val isRestartingIce = AtomicBoolean(false)
 
@@ -271,6 +283,31 @@ class TellmeWebRtcEngine(
     private var prevPacketsReceived: Long = 0L
     private var poorStreak = 0
     private var goodStreak = 0
+
+    private fun logCrashlytics(message: String, error: Throwable? = null) {
+        runCatching {
+            val crashlytics = FirebaseCrashlytics.getInstance()
+            crashlytics.log("TellmeWebRTC: $message")
+            if (error != null) {
+                crashlytics.recordException(error)
+            }
+        }
+    }
+
+    private fun firestoreOrNull(): FirebaseFirestore? {
+        return runCatching {
+            val app = FirebaseApp.getInstance()
+            val dbId = runCatching { context.getString(R.string.firestore_database_id) }.getOrNull().orEmpty().trim()
+            if (dbId.isNotBlank()) {
+                runCatching { FirebaseFirestore.getInstance(app, dbId) }
+                    .getOrElse { FirebaseFirestore.getInstance(app) }
+            } else {
+                FirebaseFirestore.getInstance(app)
+            }
+        }.onFailure { err ->
+            logCrashlytics("Firestore init unavailable: ${err.message}", err)
+        }.getOrNull()
+    }
 
     @Synchronized
     private fun ensureFactoryInitialized(): Pair<EglBase, PeerConnectionFactory>? {
@@ -308,48 +345,79 @@ class TellmeWebRtcEngine(
             _eglContext.value = createdEgl.eglBaseContext
             createdEgl to createdFactory
         }.onFailure { err ->
-            Log.e(TAG, "WebRTC PeerConnectionFactory init FAILED: ${err.message}", err)
+            logCrashlytics("PeerConnectionFactory init failed: ${err.message}", err)
         }.getOrNull()
     }
 
-    /**
-     * Pre-initializes EglBase + PeerConnectionFactory in the background so
-     * starting or answering a call has near-zero cold-start delay.
-     */
     fun warmUp() {
         signalingExecutor.execute {
             ensureFactoryInitialized()
         }
     }
 
-    private fun buildIceServers(): List<PeerConnection.IceServer> {
+    /**
+     * ICE server ordering:
+     * 1. HOST/LAN candidates (gathered first automatically with iceTransportsType = ALL).
+     * 2. STUN servers (server-reflexive direct P2P).
+     * 3. Primary TURN (Metered via BuildConfig — skipped if placeholder ISI_NANTI is not replaced).
+     * 4. Backup TURN (OpenRelay) ONLY when includeBackupOpenRelay == true (10s unconnected fallback).
+     */
+    private fun buildIceServers(includeBackupOpenRelay: Boolean): List<PeerConnection.IceServer> {
         val servers = mutableListOf<PeerConnection.IceServer>()
 
-        // 1. Free Google STUN servers (direct P2P tried first — fastest & lowest latency)
+        // 1. STUN servers (after local HOST/LAN)
         FREE_STUN_URLS.forEach { stunUrl ->
             servers.add(PeerConnection.IceServer.builder(stunUrl).createIceServer())
         }
 
-        // 2. Free OpenRelay TURN fallback (UDP 80/443 + TCP 443 backup) when direct P2P fails
-        val turnConfig = resolveTurnConfig(
+        // 2. Primary TURN: Metered from BuildConfig
+        val primaryTurn = resolvePrimaryTurnConfig(
             configuredUrlsRaw = runCatching { BuildConfig.TURN_URLS }.getOrNull().orEmpty(),
             configuredUsername = runCatching { BuildConfig.TURN_USERNAME }.getOrNull().orEmpty(),
             configuredCredential = runCatching { BuildConfig.TURN_CREDENTIAL }.getOrNull().orEmpty()
         )
-        turnConfig.urls.forEach { turnUrl ->
-            servers.add(
-                PeerConnection.IceServer.builder(turnUrl)
-                    .setUsername(turnConfig.username)
-                    .setPassword(turnConfig.credential)
-                    .createIceServer()
-            )
-        }
-        if (turnConfig.isDefaultFreeFallback) {
-            Log.i(TAG, "Configured ${FREE_STUN_URLS.size} Google STUN + ${turnConfig.urls.size} free OpenRelay TURN fallback server(s)")
+        if (primaryTurn.hasValidCredentials) {
+            primaryTurn.urls.forEach { turnUrl ->
+                servers.add(
+                    PeerConnection.IceServer.builder(turnUrl)
+                        .setUsername(primaryTurn.username)
+                        .setPassword(primaryTurn.credential)
+                        .createIceServer()
+                )
+            }
+            logCrashlytics("Configured STUN(${FREE_STUN_URLS.size}) + Metered TURN(${primaryTurn.urls.size})")
         } else {
-            Log.i(TAG, "Configured ${FREE_STUN_URLS.size} Google STUN + ${turnConfig.urls.size} custom TURN server(s)")
+            logCrashlytics("Metered TURN credentials placeholder active — using HOST/LAN + STUN first")
         }
+
+        // 3. Backup-only OpenRelay TURN (activated only on 10s fallback)
+        if (includeBackupOpenRelay) {
+            BACKUP_OPENRELAY_TURN_URLS.forEach { backupUrl ->
+                servers.add(
+                    PeerConnection.IceServer.builder(backupUrl)
+                        .setUsername(BACKUP_OPENRELAY_USERNAME)
+                        .setPassword(BACKUP_OPENRELAY_CREDENTIAL)
+                        .createIceServer()
+                )
+            }
+            logCrashlytics("Backup OpenRelay TURN appended (${BACKUP_OPENRELAY_TURN_URLS.size})")
+        }
+
         return servers
+    }
+
+    private fun buildRtcConfig(includeBackupOpenRelay: Boolean): PeerConnection.RTCConfiguration {
+        return PeerConnection.RTCConfiguration(buildIceServers(includeBackupOpenRelay)).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            iceTransportsType = PeerConnection.IceTransportsType.ALL
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+            candidateNetworkPolicy = PeerConnection.CandidateNetworkPolicy.ALL
+            iceCandidatePoolSize = 4
+            keyType = PeerConnection.KeyType.ECDSA
+        }
     }
 
     fun start(
@@ -379,8 +447,10 @@ class TellmeWebRtcEngine(
         offerVersion.set(0L)
         lastHandledOfferVersion.set(0L)
         lastHandledAnswerVersion.set(0L)
-        pendingRemoteCandidates.clear()
-        seenCandidateIds.clear()
+        iceRestartCount.set(0)
+        usingBackupOpenRelay.set(false)
+        synchronized(pendingRemoteCandidates) { pendingRemoteCandidates.clear() }
+        synchronized(seenCandidateKeys) { seenCandidateKeys.clear() }
         remoteDescSet.set(false)
         isRestartingIce.set(false)
         prevPacketsLost = 0L
@@ -393,33 +463,27 @@ class TellmeWebRtcEngine(
 
         configureAudioRouting(speakerOn || isVideoCall)
 
-        val rtcConfig = PeerConnection.RTCConfiguration(buildIceServers()).apply {
-            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-            iceTransportsType = PeerConnection.IceTransportsType.ALL
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
-            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-            // Enable TCP candidates & pre-gather pool so restrictive WiFi/NATs connect fast
-            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
-            iceCandidatePoolSize = 4
-            keyType = PeerConnection.KeyType.ECDSA
-        }
+        val rtcConfig = buildRtcConfig(includeBackupOpenRelay = false)
 
         val pc = activeFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onSignalingChange(state: PeerConnection.SignalingState?) {
-                Log.d(TAG, "signalingState=$state callId=$callId")
+                logCrashlytics("signalingState=$state callId=$callId")
             }
 
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
-                Log.i(TAG, "iceConnectionState=$state callId=$callId")
+                logCrashlytics("iceConnectionState=$state callId=$callId backupOpenRelay=${usingBackupOpenRelay.get()}")
                 when (state) {
                     PeerConnection.IceConnectionState.CHECKING -> {
-                        if (isCallerRole) scheduleCheckingWatchdog(callId)
+                        scheduleCheckingWatchdog(callId)
+                        scheduleBackupOpenRelayFallback(callId)
                     }
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED -> {
                         checkingWatchdogJob?.cancel()
                         checkingWatchdogJob = null
+                        backupTurnFallbackJob?.cancel()
+                        backupTurnFallbackJob = null
+                        iceRestartCount.set(0)
                         _iceConnected.value = true
                         isRestartingIce.set(false)
                         if (poorStreak == 0) _networkQuality.value = VoipNetworkQuality.GOOD
@@ -427,18 +491,26 @@ class TellmeWebRtcEngine(
                     }
                     PeerConnection.IceConnectionState.DISCONNECTED -> {
                         _networkQuality.value = VoipNetworkQuality.WEAK
-                        if (isCallerRole) scheduleIceRestart(delayMs = 1_200L)
+                        if (isCallerRole && iceRestartCount.get() < MAX_AUTO_ICE_RESTARTS) {
+                            scheduleIceRestart(delayMs = 1_200L, countAsAutoRestart = true)
+                        }
                     }
                     PeerConnection.IceConnectionState.FAILED -> {
                         checkingWatchdogJob?.cancel()
                         checkingWatchdogJob = null
                         _iceConnected.value = false
                         _networkQuality.value = VoipNetworkQuality.WEAK
-                        if (isCallerRole) scheduleIceRestart(delayMs = 300L)
+                        if (!usingBackupOpenRelay.get()) {
+                            activateBackupOpenRelayFallback(callId)
+                        } else if (isCallerRole && iceRestartCount.get() < MAX_AUTO_ICE_RESTARTS) {
+                            scheduleIceRestart(delayMs = 300L, countAsAutoRestart = true)
+                        }
                     }
                     PeerConnection.IceConnectionState.CLOSED -> {
                         checkingWatchdogJob?.cancel()
                         checkingWatchdogJob = null
+                        backupTurnFallbackJob?.cancel()
+                        backupTurnFallbackJob = null
                         _iceConnected.value = false
                     }
                     else -> Unit
@@ -448,12 +520,20 @@ class TellmeWebRtcEngine(
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
 
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
-                Log.d(TAG, "iceGatheringState=$state callId=$callId")
+                logCrashlytics("iceGatheringState=$state callId=$callId")
             }
 
             override fun onIceCandidate(candidate: IceCandidate?) {
+                // Trickle ICE: send every candidate immediately without waiting for COMPLETE
                 if (candidate == null || !isRunning) return
                 repository.pushIceCandidate(
+                    callId = callId,
+                    isCaller = isCallerRole,
+                    sdpMid = candidate.sdpMid,
+                    sdpMLineIndex = candidate.sdpMLineIndex,
+                    candidate = candidate.sdp
+                )
+                pushIceCandidateToFirestore(
                     callId = callId,
                     isCaller = isCallerRole,
                     sdpMid = candidate.sdpMid,
@@ -473,34 +553,35 @@ class TellmeWebRtcEngine(
             override fun onRenegotiationNeeded() = Unit
 
             override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+                // Immediately publish remote video track without waiting for ICE CONNECTED
                 val track = receiver?.track()
                 if (track is VideoTrack || track?.kind() == MediaStreamTrack.VIDEO_TRACK_KIND) {
                     val vTrack = track as? VideoTrack ?: return
                     runCatching { vTrack.setEnabled(true) }
-                    Log.i(TAG, "Remote VideoTrack attached callId=$callId")
                     _remoteVideoTrack.value = vTrack
+                    logCrashlytics("Remote VideoTrack attached via onAddTrack callId=$callId")
                 }
             }
 
             override fun onTrack(transceiver: RtpTransceiver?) {
+                // Immediately show remote video as soon as the first track is received (do not wait for connected)
                 val track = transceiver?.receiver?.track()
                 if (track is VideoTrack || track?.kind() == MediaStreamTrack.VIDEO_TRACK_KIND) {
                     val vTrack = track as? VideoTrack ?: return
                     runCatching { vTrack.setEnabled(true) }
-                    Log.i(TAG, "Remote VideoTrack via onTrack callId=$callId")
                     _remoteVideoTrack.value = vTrack
+                    logCrashlytics("Remote VideoTrack attached via onTrack callId=$callId")
                 }
             }
         })
 
         if (pc == null) {
-            Log.e(TAG, "createPeerConnection returned null callId=$callId")
+            logCrashlytics("createPeerConnection returned null callId=$callId")
             stop()
             return
         }
         peerConnection = pc
 
-        // Audio track with AEC, NS, AGC, Highpass filter
         val audioConstraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
@@ -515,7 +596,6 @@ class TellmeWebRtcEngine(
         audioTrack = aTrack
         pc.addTrack(aTrack, listOf(STREAM_ID))
 
-        // Video track (640x480@24fps start for instant <1s first frame & low latency over WiFi/NAT)
         if (isVideoCall) {
             val capturer = createCameraCapturer(useFrontCamera)
             if (capturer != null) {
@@ -524,7 +604,7 @@ class TellmeWebRtcEngine(
                 capturer.initialize(helper, context.applicationContext, vSource.capturerObserver)
                 runCatching { capturer.startCapture(640, 480, 24) }
                     .onFailure {
-                        Log.w(TAG, "480p capture failed, falling back to 480x360@20: ${it.message}")
+                        logCrashlytics("480p capture failed, fallback 480x360@20: ${it.message}", it)
                         runCatching { capturer.startCapture(480, 360, 20) }
                     }
                 val vTrack = activeFactory.createVideoTrack(VIDEO_TRACK_ID, vSource).apply {
@@ -538,7 +618,7 @@ class TellmeWebRtcEngine(
                 videoSender = pc.addTrack(vTrack, listOf(STREAM_ID))
                 applyVideoQualityParams(scaleDown = 1.0, maxFps = 24, maxBitrateBps = 900_000, minBitrateBps = 150_000)
             } else {
-                Log.w(TAG, "No camera capturer available — ensuring recvonly video transceiver")
+                logCrashlytics("No camera capturer available — adding recvonly video transceiver")
                 runCatching {
                     pc.addTransceiver(
                         MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
@@ -548,14 +628,98 @@ class TellmeWebRtcEngine(
             }
         }
 
-        // Start signaling listeners (Firebase used ONLY for SDP & ICE)
         startSignalingObservers(scope, callId)
+        startFirestoreIceObserver(callId)
         registerNetworkSwitchCallback()
         startAdaptiveStatsMonitor(scope)
+        // Start 10s fallback timer immediately upon call start in case ICE never enters CONNECTED
+        scheduleBackupOpenRelayFallback(callId)
 
-        // Caller immediately creates and publishes Offer
         if (isCaller) {
-            createAndSendOffer(iceRestart = false)
+            signalingExecutor.execute {
+                if (isRunning && activeCallId == callId) {
+                    createAndSendOffer(iceRestart = false)
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingRemoteCandidate(sdpMid: String, sdpMLineIndex: Int, candidateSdp: String) {
+        if (candidateSdp.isBlank()) return
+        val fingerprint = "$sdpMid|$sdpMLineIndex|$candidateSdp"
+        synchronized(seenCandidateKeys) {
+            if (!seenCandidateKeys.add(fingerprint)) return
+        }
+        val candidate = IceCandidate(sdpMid, sdpMLineIndex, candidateSdp)
+        signalingExecutor.execute {
+            if (!isRunning) return@execute
+            if (remoteDescSet.get()) {
+                runCatching { peerConnection?.addIceCandidate(candidate) }
+                    .onFailure { err -> logCrashlytics("addIceCandidate failed: ${err.message}", err) }
+            } else {
+                // Buffer remote candidates arriving before setRemoteDescription
+                synchronized(pendingRemoteCandidates) {
+                    pendingRemoteCandidates.add(candidate)
+                }
+            }
+        }
+    }
+
+    private fun pushIceCandidateToFirestore(
+        callId: String,
+        isCaller: Boolean,
+        sdpMid: String?,
+        sdpMLineIndex: Int,
+        candidate: String
+    ) {
+        val fs = firestoreOrNull() ?: return
+        val bucket = if (isCaller) "callerCandidates" else "calleeCandidates"
+        val doc = hashMapOf<String, Any>(
+            "sdpMid" to (sdpMid ?: ""),
+            "sdpMLineIndex" to sdpMLineIndex,
+            "candidate" to candidate,
+            "createdAt" to System.currentTimeMillis()
+        )
+        runCatching {
+            fs.collection("calls")
+                .document(callId)
+                .collection(bucket)
+                .add(doc)
+                .addOnFailureListener { err ->
+                    logCrashlytics("Firestore pushIceCandidate failed ($bucket): ${err.message}", err)
+                }
+        }.onFailure { err ->
+            logCrashlytics("Firestore pushIceCandidate exception: ${err.message}", err)
+        }
+    }
+
+    private fun startFirestoreIceObserver(callId: String) {
+        firestoreIceListener?.remove()
+        firestoreIceListener = null
+        val fs = firestoreOrNull() ?: return
+        val bucket = if (!isCallerRole) "callerCandidates" else "calleeCandidates"
+        runCatching {
+            firestoreIceListener = fs.collection("calls")
+                .document(callId)
+                .collection(bucket)
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        logCrashlytics("Firestore ICE observer error ($bucket): ${error.message}", error)
+                        return@addSnapshotListener
+                    }
+                    if (!isRunning || activeCallId != callId || snapshot == null) return@addSnapshotListener
+                    for (change in snapshot.documentChanges) {
+                        if (change.type == DocumentChange.Type.ADDED) {
+                            val d = change.document
+                            val sdpMid = d.getString("sdpMid").orEmpty()
+                            val idx = (d.getLong("sdpMLineIndex") ?: 0L).toInt()
+                            val cand = d.getString("candidate").orEmpty()
+                            handleIncomingRemoteCandidate(sdpMid, idx, cand)
+                        }
+                    }
+                }
+        }.onFailure { err ->
+            logCrashlytics("Firestore ICE listener setup failed: ${err.message}", err)
         }
     }
 
@@ -563,20 +727,7 @@ class TellmeWebRtcEngine(
         iceObserverJob = scope.launch(Dispatchers.IO) {
             repository.observeIceCandidates(callId = callId, fromCaller = !isCallerRole).collect { ice ->
                 if (!isRunning || activeCallId != callId) return@collect
-                synchronized(seenCandidateIds) {
-                    if (!seenCandidateIds.add(ice.id)) return@collect
-                }
-                val candidate = IceCandidate(ice.sdpMid, ice.sdpMLineIndex, ice.candidate)
-                signalingExecutor.execute {
-                    if (!isRunning || activeCallId != callId) return@execute
-                    if (remoteDescSet.get()) {
-                        runCatching { peerConnection?.addIceCandidate(candidate) }
-                    } else {
-                        synchronized(pendingRemoteCandidates) {
-                            pendingRemoteCandidates.add(candidate)
-                        }
-                    }
-                }
+                handleIncomingRemoteCandidate(ice.sdpMid, ice.sdpMLineIndex, ice.candidate)
             }
         }
 
@@ -641,13 +792,13 @@ class TellmeWebRtcEngine(
                     }
 
                     override fun onSetFailure(error: String?) {
-                        Log.e(TAG, "setLocalDescription(offer) FAILED: $error")
+                        logCrashlytics("setLocalDescription(offer) failed: $error")
                     }
                 }, finalDesc)
             }
 
             override fun onCreateFailure(error: String?) {
-                Log.e(TAG, "createOffer FAILED (iceRestart=$iceRestart): $error")
+                logCrashlytics("createOffer failed (iceRestart=$iceRestart): $error")
                 isRestartingIce.set(false)
             }
         }, constraints)
@@ -687,19 +838,19 @@ class TellmeWebRtcEngine(
                             }
 
                             override fun onSetFailure(error: String?) {
-                                Log.e(TAG, "setLocalDescription(answer) FAILED: $error")
+                                logCrashlytics("setLocalDescription(answer) failed: $error")
                             }
                         }, finalAnswer)
                     }
 
                     override fun onCreateFailure(error: String?) {
-                        Log.e(TAG, "createAnswer FAILED: $error")
+                        logCrashlytics("createAnswer failed: $error")
                     }
                 }, constraints)
             }
 
             override fun onSetFailure(error: String?) {
-                Log.e(TAG, "setRemoteDescription(offer) FAILED: $error")
+                logCrashlytics("setRemoteDescription(offer) failed: $error")
             }
         }, remoteOffer)
     }
@@ -713,11 +864,11 @@ class TellmeWebRtcEngine(
                 drainPendingCandidates()
                 syncRemoteVideoTracks(pc)
                 isRestartingIce.set(false)
-                Log.i(TAG, "Remote Answer applied cleanly")
+                logCrashlytics("Remote Answer applied")
             }
 
             override fun onSetFailure(error: String?) {
-                Log.e(TAG, "setRemoteDescription(answer) FAILED: $error")
+                logCrashlytics("setRemoteDescription(answer) failed: $error")
             }
         }, remoteAnswer)
     }
@@ -730,6 +881,7 @@ class TellmeWebRtcEngine(
         }
         copy.forEach { cand ->
             runCatching { peerConnection?.addIceCandidate(cand) }
+                .onFailure { err -> logCrashlytics("drain addIceCandidate failed: ${err.message}", err) }
         }
     }
 
@@ -755,24 +907,69 @@ class TellmeWebRtcEngine(
         if (!isRunning || !isCallerRole) return
         if (checkingWatchdogJob?.isActive == true) return
         checkingWatchdogJob = activeScope?.launch(Dispatchers.IO) {
-            delay(5_000L)
-            if (!isRunning || activeCallId != callId || _iceConnected.value) return@launch
-            Log.w(TAG, "ICE stuck in CHECKING >5s, triggering fast ICE restart callId=$callId")
-            scheduleIceRestart(delayMs = 100L)
+            while (isActive && isRunning && activeCallId == callId && !_iceConnected.value) {
+                delay(CHECKING_RESTART_DELAY_MS)
+                if (!isRunning || activeCallId != callId || _iceConnected.value) break
+                val attempt = iceRestartCount.get()
+                if (attempt >= MAX_AUTO_ICE_RESTARTS) {
+                    logCrashlytics("Max auto ICE restarts ($MAX_AUTO_ICE_RESTARTS) reached callId=$callId")
+                    break
+                }
+                scheduleIceRestart(delayMs = 0L, countAsAutoRestart = true)
+            }
         }
     }
 
-    private fun scheduleIceRestart(delayMs: Long) {
+    private fun scheduleBackupOpenRelayFallback(callId: String) {
+        if (!isRunning || usingBackupOpenRelay.get()) return
+        if (backupTurnFallbackJob?.isActive == true) return
+        backupTurnFallbackJob = activeScope?.launch(Dispatchers.IO) {
+            delay(BACKUP_TURN_FALLBACK_DELAY_MS)
+            if (!isRunning || activeCallId != callId || _iceConnected.value) return@launch
+            activateBackupOpenRelayFallback(callId)
+        }
+    }
+
+    private fun activateBackupOpenRelayFallback(callId: String) {
+        if (!isRunning || activeCallId != callId || _iceConnected.value) return
+        if (!usingBackupOpenRelay.compareAndSet(false, true)) return
+        logCrashlytics("Not connected after 10s — falling back to backup OpenRelay TURN callId=$callId")
+        signalingExecutor.execute {
+            if (!isRunning || activeCallId != callId) return@execute
+            val pc = peerConnection ?: return@execute
+            runCatching {
+                pc.setConfiguration(buildRtcConfig(includeBackupOpenRelay = true))
+            }.onFailure { err ->
+                logCrashlytics("setConfiguration(backup OpenRelay) failed: ${err.message}", err)
+            }
+            if (isCallerRole) {
+                isRestartingIce.set(true)
+                createAndSendOffer(iceRestart = true)
+            }
+        }
+    }
+
+    private fun scheduleIceRestart(delayMs: Long, countAsAutoRestart: Boolean) {
         if (!isRunning || !isCallerRole) return
+        if (countAsAutoRestart && iceRestartCount.get() >= MAX_AUTO_ICE_RESTARTS) return
         if (!isRestartingIce.compareAndSet(false, true)) return
         iceRestartJob?.cancel()
         iceRestartJob = activeScope?.launch(Dispatchers.IO) {
-            delay(delayMs)
+            if (delayMs > 0L) delay(delayMs)
             if (!isRunning) {
                 isRestartingIce.set(false)
                 return@launch
             }
-            Log.i(TAG, "Triggering WebRTC ICE Restart for fast recovery callId=$activeCallId")
+            if (countAsAutoRestart) {
+                val n = iceRestartCount.incrementAndGet()
+                if (n > MAX_AUTO_ICE_RESTARTS) {
+                    isRestartingIce.set(false)
+                    return@launch
+                }
+                logCrashlytics("Auto ICE restart #$n/$MAX_AUTO_ICE_RESTARTS callId=$activeCallId")
+            } else {
+                logCrashlytics("Network handoff ICE restart callId=$activeCallId")
+            }
             signalingExecutor.execute {
                 if (isRunning) createAndSendOffer(iceRestart = true)
             }
@@ -787,8 +984,7 @@ class TellmeWebRtcEngine(
                 val prev = lastNetworkId
                 lastNetworkId = id
                 if (prev != null && prev != id && isRunning && isCallerRole) {
-                    Log.i(TAG, "Network changed ($prev -> $id), triggering ICE restart")
-                    scheduleIceRestart(delayMs = 300L)
+                    scheduleIceRestart(delayMs = 300L, countAsAutoRestart = false)
                 }
             }
         }
@@ -799,7 +995,7 @@ class TellmeWebRtcEngine(
                 .build()
             cm.registerNetworkCallback(req, cb)
         }.onFailure { err ->
-            Log.w(TAG, "NetworkCallback registration failed: ${err.message}")
+            logCrashlytics("NetworkCallback registration failed: ${err.message}", err)
         }
     }
 
@@ -846,7 +1042,7 @@ class TellmeWebRtcEngine(
                         when {
                             poorStreak >= 4 -> {
                                 _networkQuality.value = VoipNetworkQuality.AUDIO_ONLY
-                                applyVideoQualityParams(scaleDown = 4.0, maxFps = 10)
+                                applyVideoQualityParams(scaleDown = 4.0, maxFps = 10, maxBitrateBps = 200_000, minBitrateBps = 60_000)
                                 if (userCameraEnabled && !autoPausedVideoForNetwork) {
                                     autoPausedVideoForNetwork = true
                                     localVideoTrackInternal?.setEnabled(false)
@@ -958,12 +1154,16 @@ class TellmeWebRtcEngine(
         statsJob?.cancel()
         iceRestartJob?.cancel()
         checkingWatchdogJob?.cancel()
+        backupTurnFallbackJob?.cancel()
         offerObserverJob = null
         answerObserverJob = null
         iceObserverJob = null
         statsJob = null
         iceRestartJob = null
         checkingWatchdogJob = null
+        backupTurnFallbackJob = null
+        runCatching { firestoreIceListener?.remove() }
+        firestoreIceListener = null
 
         networkCallback?.let { cb ->
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -998,6 +1198,8 @@ class TellmeWebRtcEngine(
 
         _iceConnected.value = false
         _networkQuality.value = VoipNetworkQuality.GOOD
+        iceRestartCount.set(0)
+        usingBackupOpenRelay.set(false)
 
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         runCatching {
