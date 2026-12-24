@@ -242,6 +242,8 @@ class MainActivity : ComponentActivity() {
         handleIncomingNotificationIntent(intent)
         if (intent?.getBooleanExtra("wake_for_call", false) == true) {
             applyLockscreenWakeFlags()
+        } else if (savedInstanceState == null) {
+            com.example.notifications.TellmeSoundPlayer.playWelcomeNarration(this)
         }
         runCatching {
             enableEdgeToEdge(

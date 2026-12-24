@@ -38,6 +38,7 @@ import com.example.data.PrivateMessage
 import com.example.data.TellmeCrypto
 import com.example.data.TellmeDatabase
 import com.example.data.TellmeGroup
+import com.example.data.TellmeLocalMediaStore
 import com.example.data.TellmeMediaCacheManager
 import com.example.data.TellmeOfflineCache
 import com.example.data.TellmePreferences
@@ -374,6 +375,10 @@ class ChatViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             val loaded = CustomStickerStore.loadAll(getApplication<Application>().applicationContext)
             _uiState.update { it.copy(customStickers = loaded) }
+            CustomStickerStore.updates.collect {
+                val refreshed = CustomStickerStore.loadAll(getApplication<Application>().applicationContext)
+                _uiState.update { it.copy(customStickers = refreshed) }
+            }
         }
 
         viewModelScope.launch {
@@ -2360,38 +2365,23 @@ class ChatViewModel @JvmOverloads constructor(
         val appCtx = getApplication<Application>().applicationContext
         viewModelScope.launch {
             val res = if (attachment.hasRemoteUrl) {
-                val roomId = attachment.chunkRoomId.ifBlank {
-                    when {
-                        currentUser != null && activeFriend != null ->
-                            PinGenerator.buildPrivateRoomId(currentUser.uid, activeFriend.uid)
-                        activeGroup != null -> "grp_${activeGroup.groupId}"
-                        else -> "remote"
-                    }
-                }
-                val cacheKey = attachment.chunkMsgId.ifBlank { messageId }
-                val roomDir = TellmeMediaCacheManager.getRoomMediaCacheDir(appCtx, roomId)
-                val ext = attachment.fileName.substringAfterLast('.', "")
-                    .ifBlank { attachment.mediaUrl.substringBefore('?').substringAfterLast('.', "") }
-                    .ifBlank { if (attachment.type == AttachmentType.VIDEO) "mp4" else "jpg" }
-                val cachedCandidate = File(roomDir, "${cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$ext")
-                val localFile = if (cachedCandidate.exists() && cachedCandidate.length() > 0L) {
-                    Result.success(cachedCandidate)
+                val existingLocal = TellmeLocalMediaStore.findLocalFile(appCtx, messageId, attachment)
+                val localFile = if (existingLocal != null) {
+                    Result.success(existingLocal)
                 } else {
                     _uiState.update {
                         it.copy(
                             toastFeedback = if (attachment.type == AttachmentType.VIDEO) {
                                 "Menyiapkan video untuk disimpan..."
                             } else {
-                                "Menyiapkan foto untuk disimpan..."
+                                "Menyiapkan file untuk disimpan..."
                             }
                         )
                     }
-                    CloudinaryUploader.downloadUrlToFile(
+                    TellmeLocalMediaStore.ensureRemoteDownloaded(
                         context = appCtx,
-                        url = attachment.mediaUrl,
-                        targetDir = roomDir,
-                        cacheKey = cacheKey,
-                        fileName = attachment.fileName.ifBlank { "tellme.$ext" }
+                        messageId = messageId,
+                        attachment = attachment
                     )
                 }
                 localFile.fold(
@@ -2401,6 +2391,9 @@ class ChatViewModel @JvmOverloads constructor(
                     onFailure = { err -> Result.failure(err) }
                 )
             } else if (attachment.dataBase64.isNotBlank()) {
+                MediaAttachmentHelper.decodeBase64Bytes(attachment.dataBase64)?.let { raw ->
+                    TellmeLocalMediaStore.saveBytesCopy(appCtx, raw, messageId, attachment)
+                }
                 MediaAttachmentHelper.saveAttachmentToDeviceWithUri(appCtx, messageId, attachment)
             } else if (attachment.type == AttachmentType.VIDEO || attachment.isChunkedMedia) {
                 val roomId = attachment.chunkRoomId.ifBlank {
@@ -2412,11 +2405,7 @@ class ChatViewModel @JvmOverloads constructor(
                     }
                 }
                 val chunkMsgId = attachment.chunkMsgId.ifBlank { messageId }
-                val ext = attachment.fileName.substringAfterLast('.', "mp4").ifBlank { "mp4" }
-                val cachedCandidate = if (roomId.isNotBlank() && chunkMsgId.isNotBlank()) {
-                    val roomDir = TellmeMediaCacheManager.getRoomMediaCacheDir(appCtx, roomId)
-                    File(roomDir, "${chunkMsgId.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$ext")
-                } else null
+                val cachedCandidate = TellmeLocalMediaStore.findLocalFile(appCtx, messageId, attachment)
 
                 val localFile = when {
                     cachedCandidate != null && cachedCandidate.exists() && cachedCandidate.length() > 0L ->
@@ -2429,7 +2418,9 @@ class ChatViewModel @JvmOverloads constructor(
                             msgId = chunkMsgId,
                             chunkCount = attachment.chunkCount,
                             fileName = attachment.fileName
-                        )
+                        ).onSuccess { downloaded ->
+                            TellmeLocalMediaStore.saveLocalCopy(appCtx, downloaded, messageId, attachment)
+                        }
                     }
                     else -> Result.failure(IllegalStateException("Data file kosong"))
                 }
@@ -3283,11 +3274,13 @@ class ChatViewModel @JvmOverloads constructor(
                         onSuccess = { createdKey ->
                             val appCtx = getApplication<Application>().applicationContext
                             runCatching {
-                                val ext = baseAttachment.fileName.substringAfterLast('.', "mp4").ifBlank { "mp4" }
-                                val roomDir = TellmeMediaCacheManager.getRoomMediaCacheDir(appCtx, chunkRoomId)
-                                val cacheTarget = File(roomDir, "${chunkMsgId.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$ext")
                                 if (file.exists() && file.length() > 0L) {
-                                    file.copyTo(cacheTarget, overwrite = true)
+                                    TellmeLocalMediaStore.saveLocalCopy(
+                                        context = appCtx,
+                                        sourceFile = file,
+                                        messageId = createdKey.ifBlank { chunkMsgId },
+                                        attachment = finalAtt
+                                    )
                                 }
                                 file.delete()
                             }
@@ -3653,11 +3646,16 @@ class ChatViewModel @JvmOverloads constructor(
                         )
                         activeMediaUploadJobs.remove(optimisticId)
                         activeMediaTempFiles.remove(optimisticId)
-                        runCatching { prepared.file.delete() }
-                        if (optimisticId in cancelledUploadMsgIds) return@fold
+                        if (optimisticId in cancelledUploadMsgIds) {
+                            runCatching { prepared.file.delete() }
+                            return@fold
+                        }
                         uploadRes.fold(
                             onSuccess = { secureUrl ->
-                                if (optimisticId in cancelledUploadMsgIds) return@fold
+                                if (optimisticId in cancelledUploadMsgIds) {
+                                    runCatching { prepared.file.delete() }
+                                    return@fold
+                                }
                                 val finalAtt = baseAtt.copy(
                                     mediaUrl = secureUrl,
                                     uploadProgress = -1
@@ -3666,6 +3664,15 @@ class ChatViewModel @JvmOverloads constructor(
                                 pendingGroupMessages = pendingGroupMessages.filterNot { it.id == optimisticId }
                                 sendRes.fold(
                                     onSuccess = { createdKey ->
+                                        runCatching {
+                                            TellmeLocalMediaStore.saveLocalCopy(
+                                                context = context,
+                                                sourceFile = prepared.file,
+                                                messageId = createdKey.ifBlank { optimisticId },
+                                                attachment = finalAtt
+                                            )
+                                            prepared.file.delete()
+                                        }
                                         reportProgress(1f, "Terkirim")
                                         if (createdKey.isNotBlank()) {
                                             seenGroupMessageIds.getOrPut(group.groupId) { mutableSetOf() }.add(createdKey)
@@ -3686,6 +3693,7 @@ class ChatViewModel @JvmOverloads constructor(
                                 )
                             },
                             onFailure = { err ->
+                                runCatching { prepared.file.delete() }
                                 if (optimisticId in cancelledUploadMsgIds || err.message == "UPLOAD_PAUSED") {
                                     return@fold
                                 }
@@ -3733,6 +3741,16 @@ class ChatViewModel @JvmOverloads constructor(
                     _uiState.update { it.copy(isSendingGroup = false) }
                     sendRes.fold(
                         onSuccess = { createdKey ->
+                            runCatching {
+                                MediaAttachmentHelper.decodeBase64Bytes(attachment.dataBase64)?.let { raw ->
+                                    TellmeLocalMediaStore.saveBytesCopy(
+                                        context = context,
+                                        bytes = raw,
+                                        messageId = createdKey,
+                                        attachment = attachment
+                                    )
+                                }
+                            }
                             reportProgress(1f, "Terkirim")
                             if (createdKey.isNotBlank()) {
                                 seenGroupMessageIds.getOrPut(group.groupId) { mutableSetOf() }.add(createdKey)
@@ -3776,7 +3794,6 @@ class ChatViewModel @JvmOverloads constructor(
         ) { reportProgress ->
             reportProgress(0.3f, "Mengenkripsi audio…")
             val encoded = MediaAttachmentHelper.encodeVoiceAttachment(file, durationSec)
-            runCatching { file.delete() }
             encoded.fold(
                 onSuccess = { attachment ->
                     reportProgress(0.7f, "Mengunggah ke grup…")
@@ -3784,6 +3801,10 @@ class ChatViewModel @JvmOverloads constructor(
                     _uiState.update { it.copy(isSendingGroup = false) }
                     sendRes.fold(
                         onSuccess = { createdKey ->
+                            runCatching {
+                                TellmeLocalMediaStore.saveLocalCopy(context, file, createdKey, attachment)
+                                file.delete()
+                            }
                             reportProgress(1f, "Terkirim")
                             if (createdKey.isNotBlank()) {
                                 seenGroupMessageIds.getOrPut(group.groupId) { mutableSetOf() }.add(createdKey)
@@ -4632,18 +4653,9 @@ class ChatViewModel @JvmOverloads constructor(
                         runCatching { file.delete() }
                         return@fold
                     }
-                    // Persist sender's trimmed MP4 inside the 20 MB LRU media cache so the sender
+                    // Persist sender's trimmed MP4 permanently inside TellmeMedia/videos/ so the sender
                     // can play and save immediately with 0 KB re-download!
                     val appCtx = getApplication<Application>().applicationContext
-                    runCatching {
-                        val ext = baseAttachment.fileName.substringAfterLast('.', "mp4").ifBlank { "mp4" }
-                        val roomDir = TellmeMediaCacheManager.getRoomMediaCacheDir(appCtx, roomId)
-                        val cacheTarget = File(roomDir, "${messageKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$ext")
-                        if (file.exists() && file.length() > 0L) {
-                            file.copyTo(cacheTarget, overwrite = true)
-                        }
-                        file.delete()
-                    }
                     val finalAtt = baseAttachment.copy(
                         dataBase64 = "",
                         chunkCount = 0,
@@ -4651,6 +4663,17 @@ class ChatViewModel @JvmOverloads constructor(
                         uploadProgress = -1,
                         isUploadPaused = false
                     )
+                    runCatching {
+                        if (file.exists() && file.length() > 0L) {
+                            TellmeLocalMediaStore.saveLocalCopy(
+                                context = appCtx,
+                                sourceFile = file,
+                                messageId = messageKey,
+                                attachment = finalAtt
+                            )
+                        }
+                        file.delete()
+                    }
                     activePrivateMessagesMap[messageKey]?.let { cur ->
                         activePrivateMessagesMap[messageKey] = cur.copy(attachment = finalAtt)
                         if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
@@ -5133,15 +5156,29 @@ class ChatViewModel @JvmOverloads constructor(
                         )
                         activeMediaUploadJobs.remove(messageKey)
                         activeMediaTempFiles.remove(messageKey)
-                        runCatching { prepared.file.delete() }
-                        if (messageKey in cancelledUploadMsgIds) return@fold
+                        if (messageKey in cancelledUploadMsgIds) {
+                            runCatching { prepared.file.delete() }
+                            return@fold
+                        }
                         uploadRes.fold(
                             onSuccess = { secureUrl ->
-                                if (messageKey in cancelledUploadMsgIds) return@fold
+                                if (messageKey in cancelledUploadMsgIds) {
+                                    runCatching { prepared.file.delete() }
+                                    return@fold
+                                }
                                 val finalAtt = baseAtt.copy(
                                     mediaUrl = secureUrl,
                                     uploadProgress = -1
                                 )
+                                runCatching {
+                                    TellmeLocalMediaStore.saveLocalCopy(
+                                        context = context,
+                                        sourceFile = prepared.file,
+                                        messageId = messageKey,
+                                        attachment = finalAtt
+                                    )
+                                    prepared.file.delete()
+                                }
                                 activePrivateMessagesMap[messageKey]?.let { cur ->
                                     activePrivateMessagesMap[messageKey] = cur.copy(attachment = finalAtt)
                                     if (_uiState.value.activePrivateFriend?.uid == friend.uid) {
@@ -5158,6 +5195,7 @@ class ChatViewModel @JvmOverloads constructor(
                                 reportProgress(1f, "Terkirim")
                             },
                             onFailure = { err ->
+                                runCatching { prepared.file.delete() }
                                 if (messageKey in cancelledUploadMsgIds || err.message == "UPLOAD_PAUSED") {
                                     return@fold
                                 }
@@ -5211,6 +5249,11 @@ class ChatViewModel @JvmOverloads constructor(
                     reportProgress(0.68f, "Mengunggah media…")
                     val now = System.currentTimeMillis()
                     val messageKey = repository.preGeneratePrivateMessageId(user.uid, friend.uid)
+                    runCatching {
+                        MediaAttachmentHelper.decodeBase64Bytes(attachment.dataBase64)?.let { raw ->
+                            TellmeLocalMediaStore.saveBytesCopy(context, raw, messageKey, attachment)
+                        }
+                    }
                     val summary = caption.ifBlank { attachmentSummary(attachment) }
                     val pending = PrivateMessage(
                         id = messageKey,
@@ -5268,12 +5311,15 @@ class ChatViewModel @JvmOverloads constructor(
         ) { reportProgress ->
             reportProgress(0.3f, "Mengenkripsi audio…")
             val encoded = MediaAttachmentHelper.encodeVoiceAttachment(file, durationSec)
-            runCatching { file.delete() }
             encoded.fold(
                 onSuccess = { attachment ->
                     reportProgress(0.7f, "Mengunggah audio…")
                     val now = System.currentTimeMillis()
                     val messageKey = repository.preGeneratePrivateMessageId(user.uid, friend.uid)
+                    runCatching {
+                        TellmeLocalMediaStore.saveLocalCopy(context, file, messageKey, attachment)
+                        file.delete()
+                    }
                     val summary = attachmentSummary(attachment)
                     val pending = PrivateMessage(
                         id = messageKey,

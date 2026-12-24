@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -327,7 +328,9 @@ fun WhatsAppBubbleItem(
     val context = LocalContext.current
     var previewImageBytes by remember { mutableStateOf<ByteArray?>(null) }
     var previewImageUrl by remember { mutableStateOf<String?>(null) }
+    var previewImageLocalFile by remember { mutableStateOf<File?>(null) }
     var previewImageIsGif by remember { mutableStateOf(false) }
+    var showStickerPreview by remember { mutableStateOf(false) }
     var showActionMenu by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
 
@@ -590,7 +593,40 @@ fun WhatsAppBubbleItem(
                                             attachment.mediaUrl.substringBefore('?').endsWith(".gif", ignoreCase = true) ||
                                             MediaAttachmentHelper.isGifBytes(bytes)
                                     }
-                                    val imageModel: Any = if (attachment.hasRemoteUrl) attachment.mediaUrl else bytes!!
+                                    var localImageFile by remember(messageId, attachment.mediaUrl) {
+                                        mutableStateOf(
+                                            com.example.data.TellmeLocalMediaStore.findLocalFile(
+                                                context,
+                                                messageId,
+                                                attachment
+                                            )
+                                        )
+                                    }
+                                    LaunchedEffect(messageId, attachment.mediaUrl, bytes) {
+                                        if (localImageFile == null) {
+                                            withContext(Dispatchers.IO) {
+                                                if (attachment.hasRemoteUrl) {
+                                                    com.example.data.TellmeLocalMediaStore.ensureRemoteDownloaded(
+                                                        context = context,
+                                                        messageId = messageId,
+                                                        attachment = attachment
+                                                    ).getOrNull()?.let { localImageFile = it }
+                                                } else if (bytes != null && bytes.isNotEmpty()) {
+                                                    com.example.data.TellmeLocalMediaStore.saveBytesCopy(
+                                                        context = context,
+                                                        bytes = bytes,
+                                                        messageId = messageId,
+                                                        attachment = attachment
+                                                    )?.let { localImageFile = it }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    val imageModel: Any = when {
+                                        localImageFile != null && localImageFile!!.exists() && localImageFile!!.length() > 0L -> localImageFile!!
+                                        attachment.hasRemoteUrl -> attachment.mediaUrl
+                                        else -> bytes!!
+                                    }
                                     val thumbReq = remember(imageModel, context, isGif) {
                                         ImageRequest.Builder(context)
                                             .data(imageModel)
@@ -613,10 +649,17 @@ fun WhatsAppBubbleItem(
                                             .combinedClickable(
                                                 onClick = {
                                                     previewImageIsGif = isGif
-                                                    if (attachment.hasRemoteUrl) {
+                                                    val saved = localImageFile?.takeIf { it.exists() && it.length() > 0L }
+                                                    if (saved != null) {
+                                                        previewImageLocalFile = saved
+                                                        previewImageUrl = null
+                                                        previewImageBytes = null
+                                                    } else if (attachment.hasRemoteUrl) {
+                                                        previewImageLocalFile = null
                                                         previewImageUrl = attachment.mediaUrl
                                                         previewImageBytes = null
                                                     } else {
+                                                        previewImageLocalFile = null
                                                         previewImageBytes = bytes
                                                         previewImageUrl = null
                                                     }
@@ -762,18 +805,48 @@ fun WhatsAppBubbleItem(
                             }
 
                             AttachmentType.STICKER -> {
+                                val isCustomSticker = attachment.hasRemoteUrl
+                                var localStickerFile by remember(messageId, attachment.mediaUrl) {
+                                    mutableStateOf(
+                                        if (isCustomSticker) {
+                                            com.example.data.TellmeLocalMediaStore.findLocalFile(
+                                                context,
+                                                messageId,
+                                                attachment
+                                            )
+                                        } else null
+                                    )
+                                }
+                                LaunchedEffect(isCustomSticker, messageId, attachment.mediaUrl) {
+                                    if (isCustomSticker && localStickerFile == null) {
+                                        withContext(Dispatchers.IO) {
+                                            com.example.data.TellmeLocalMediaStore.ensureRemoteDownloaded(
+                                                context = context,
+                                                messageId = messageId,
+                                                attachment = attachment
+                                            ).getOrNull()?.let { localStickerFile = it }
+                                        }
+                                    }
+                                }
                                 Box(
                                     modifier = Modifier
                                         .padding(vertical = 2.dp)
                                         .combinedClickable(
-                                            onClick = {},
+                                            onClick = {
+                                                if (isCustomSticker) {
+                                                    showStickerPreview = true
+                                                }
+                                            },
                                             onLongClick = { if (hasActions) showActionMenu = true }
                                         )
                                         .testTag("sticker_bubble_$messageId")
                                 ) {
-                                    if (attachment.hasRemoteUrl) {
+                                    if (isCustomSticker) {
+                                        val stickerModel: Any = localStickerFile
+                                            ?.takeIf { it.exists() && it.length() > 0L }
+                                            ?: attachment.mediaUrl
                                         coil.compose.AsyncImage(
-                                            model = attachment.mediaUrl,
+                                            model = stickerModel,
                                             contentDescription = attachment.fileName.ifBlank { "Stiker" },
                                             contentScale = ContentScale.Fit,
                                             modifier = Modifier
@@ -1172,10 +1245,13 @@ fun WhatsAppBubbleItem(
         )
     }
 
-    if (previewImageBytes != null || !previewImageUrl.isNullOrBlank()) {
-        val activePreviewData: Any? = previewImageUrl?.takeIf { it.isNotBlank() } ?: previewImageBytes
+    if (previewImageLocalFile != null || previewImageBytes != null || !previewImageUrl.isNullOrBlank()) {
+        val activePreviewData: Any? = previewImageLocalFile?.takeIf { it.exists() && it.length() > 0L }
+            ?: previewImageUrl?.takeIf { it.isNotBlank() }
+            ?: previewImageBytes
         Dialog(
             onDismissRequest = {
+                previewImageLocalFile = null
                 previewImageBytes = null
                 previewImageUrl = null
             },
@@ -1186,6 +1262,7 @@ fun WhatsAppBubbleItem(
                     .fillMaxSize()
                     .background(Color.Black.copy(alpha = 0.94f))
                     .clickable {
+                        previewImageLocalFile = null
                         previewImageBytes = null
                         previewImageUrl = null
                     }
@@ -1237,6 +1314,7 @@ fun WhatsAppBubbleItem(
                     if (onForwardMessage != null) {
                         IconButton(
                             onClick = {
+                                previewImageLocalFile = null
                                 previewImageBytes = null
                                 previewImageUrl = null
                                 onForwardMessage(ForwardPayload(text = text, attachment = attachment))
@@ -1250,6 +1328,7 @@ fun WhatsAppBubbleItem(
                         }
                     }
                     IconButton(onClick = {
+                        previewImageLocalFile = null
                         previewImageBytes = null
                         previewImageUrl = null
                     }) {
@@ -1258,6 +1337,151 @@ fun WhatsAppBubbleItem(
                             contentDescription = "Tutup",
                             tint = Color.White
                         )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showStickerPreview && attachment != null && attachment.type == AttachmentType.STICKER && attachment.hasRemoteUrl) {
+        val stickerScope = rememberCoroutineScope()
+        var isSavingSticker by remember { mutableStateOf(false) }
+        var isSavedSticker by remember { mutableStateOf(false) }
+        LaunchedEffect(attachment.mediaUrl, attachment.stickerId) {
+            val savedList = com.example.data.CustomStickerStore.loadAll(context)
+            isSavedSticker = savedList.any {
+                it.mediaUrl == attachment.mediaUrl ||
+                    (attachment.stickerId.isNotBlank() && it.id == attachment.stickerId)
+            }
+        }
+        val stickerLabel = remember(attachment.fileName) {
+            attachment.fileName.substringBeforeLast('.').ifBlank { "Stiker Kustom" }
+        }
+        val stickerIsAnimated = remember(attachment.mimeType, attachment.fileName, attachment.mediaUrl) {
+            attachment.mimeType.contains("gif", ignoreCase = true) ||
+                attachment.fileName.endsWith(".gif", ignoreCase = true) ||
+                attachment.mediaUrl.substringBefore('?').endsWith(".gif", ignoreCase = true)
+        }
+        val localSavedFile = remember(messageId, attachment.mediaUrl) {
+            com.example.data.TellmeLocalMediaStore.findLocalFile(context, messageId, attachment)
+        }
+        val previewModel: Any = localSavedFile?.takeIf { it.exists() && it.length() > 0L } ?: attachment.mediaUrl
+        Dialog(
+            onDismissRequest = { showStickerPreview = false },
+            properties = DialogProperties(usePlatformDefaultWidth = true)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 6.dp
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = stickerLabel,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val previewReq = remember(previewModel, stickerIsAnimated, context) {
+                        ImageRequest.Builder(context)
+                            .data(previewModel)
+                            .apply {
+                                if (stickerIsAnimated) {
+                                    allowHardware(false)
+                                    repeatCount(-1)
+                                }
+                            }
+                            .crossfade(false)
+                            .build()
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier.size(228.dp)
+                    ) {
+                        coil.compose.AsyncImage(
+                            model = previewReq,
+                            contentDescription = stickerLabel,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(10.dp)
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            if (!isSavingSticker) {
+                                isSavingSticker = true
+                                stickerScope.launch {
+                                    val res = com.example.data.CustomStickerStore.saveReceivedSticker(
+                                        context = context,
+                                        stickerId = attachment.stickerId,
+                                        label = stickerLabel,
+                                        mediaUrl = attachment.mediaUrl,
+                                        isAnimated = stickerIsAnimated
+                                    )
+                                    isSavingSticker = false
+                                    res.onSuccess {
+                                        isSavedSticker = true
+                                        Toast.makeText(
+                                            context,
+                                            "Stiker disimpan ke Stiker Saya",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }.onFailure { err ->
+                                        Toast.makeText(
+                                            context,
+                                            err.message ?: "Gagal menyimpan stiker",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            }
+                        },
+                        enabled = !isSavingSticker,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("save_custom_sticker_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = TellmeSendGreen,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        if (isSavingSticker) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Menyimpan...")
+                        } else {
+                            Icon(
+                                imageVector = if (isSavedSticker) Icons.Rounded.Check else Icons.Rounded.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(if (isSavedSticker) "Tersimpan di Stiker Saya" else "Simpan ke Stiker Saya")
+                        }
+                    }
+                    TextButton(
+                        onClick = { showStickerPreview = false },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("close_sticker_preview_button")
+                    ) {
+                        Text("Tutup")
                     }
                 }
             }
@@ -2615,41 +2839,47 @@ private fun VideoBubblePlayer(
                     }
                 }
             }
-            if (attachment.chunkRoomId.isNotBlank() && attachment.chunkMsgId.isNotBlank()) {
-                val ext = attachment.fileName.substringAfterLast('.', "mp4").ifBlank { "mp4" }
-                val roomDir = com.example.data.TellmeMediaCacheManager.getRoomMediaCacheDir(context, attachment.chunkRoomId)
-                val localFile = File(roomDir, "${attachment.chunkMsgId.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$ext")
-                if (localFile.exists() && localFile.length() > 0L) {
-                    cachedFile = localFile
-                    if (thumbBitmap == null || durationSec <= 0) {
-                        val retriever = MediaMetadataRetriever()
-                        runCatching {
-                            retriever.setDataSource(localFile.absolutePath)
-                            if (thumbBitmap == null) {
-                                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let {
-                                    thumbBitmap = it
-                                }
-                            }
-                            if (durationSec <= 0) {
-                                val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                                if (durMs > 0L) {
-                                    durationSec = (durMs / 1000L).toInt().coerceAtLeast(1)
-                                    inlineDurMs = durMs
-                                }
+            val permanentVideoFile = com.example.data.TellmeLocalMediaStore.findLocalFile(
+                context = context,
+                messageId = messageId,
+                attachment = attachment
+            )
+            if (permanentVideoFile != null && permanentVideoFile.exists() && permanentVideoFile.length() > 0L) {
+                cachedFile = permanentVideoFile
+                if (thumbBitmap == null || durationSec <= 0) {
+                    val retriever = MediaMetadataRetriever()
+                    runCatching {
+                        retriever.setDataSource(permanentVideoFile.absolutePath)
+                        if (thumbBitmap == null) {
+                            retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let {
+                                thumbBitmap = it
                             }
                         }
-                        runCatching { retriever.release() }
+                        if (durationSec <= 0) {
+                            val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                            if (durMs > 0L) {
+                                durationSec = (durMs / 1000L).toInt().coerceAtLeast(1)
+                                inlineDurMs = durMs
+                            }
+                        }
                     }
+                    runCatching { retriever.release() }
                 }
             }
             if (cachedFile == null && attachment.dataBase64.isNotBlank()) {
                 val file = MediaAttachmentHelper.writeAttachmentToCache(context, messageId, attachment)
                 if (file != null && file.exists()) {
-                    cachedFile = file
+                    val savedPermanent = com.example.data.TellmeLocalMediaStore.saveLocalCopy(
+                        context = context,
+                        sourceFile = file,
+                        messageId = messageId,
+                        attachment = attachment
+                    ) ?: file
+                    cachedFile = savedPermanent
                     if (thumbBitmap == null || durationSec <= 0) {
                         val retriever = MediaMetadataRetriever()
                         runCatching {
-                            retriever.setDataSource(file.absolutePath)
+                            retriever.setDataSource(savedPermanent.absolutePath)
                             if (thumbBitmap == null) {
                                 retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let {
                                     thumbBitmap = it
@@ -2721,15 +2951,10 @@ private fun VideoBubblePlayer(
                 isDownloading = true
                 downloadProgress = 1
                 scope.launch {
-                    val roomId = attachment.chunkRoomId.ifBlank { "remote" }
-                    val cacheKey = attachment.chunkMsgId.ifBlank { messageId }
-                    val roomDir = com.example.data.TellmeMediaCacheManager.getRoomMediaCacheDir(context, roomId)
-                    val res = com.example.data.CloudinaryUploader.downloadUrlToFile(
+                    val res = com.example.data.TellmeLocalMediaStore.ensureRemoteDownloaded(
                         context = context,
-                        url = attachment.mediaUrl,
-                        targetDir = roomDir,
-                        cacheKey = cacheKey,
-                        fileName = attachment.fileName.ifBlank { "video.mp4" },
+                        messageId = messageId,
+                        attachment = attachment,
                         onProgress = { pct -> downloadProgress = pct }
                     )
                     isDownloading = false

@@ -9,6 +9,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,8 +34,8 @@ data class CustomStickerItem(
         get() {
             val local = localPath.takeIf { it.isNotBlank() }?.let { File(it) }
             return when {
-                mediaUrl.startsWith("https://", ignoreCase = true) || mediaUrl.startsWith("http://", ignoreCase = true) -> mediaUrl
                 local != null && local.exists() && local.length() > 0L -> local
+                mediaUrl.startsWith("https://", ignoreCase = true) || mediaUrl.startsWith("http://", ignoreCase = true) -> mediaUrl
                 else -> mediaUrl
             }
         }
@@ -49,6 +50,8 @@ object CustomStickerStore {
     private const val DIR_NAME = "custom_stickers"
     private const val INDEX_FILE = "stickers.json"
     private const val MAX_IMAGE_STICKER_PX = 384
+
+    val updates = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     private fun dir(context: Context): File = File(context.filesDir, DIR_NAME).apply { mkdirs() }
     private fun indexFile(context: Context): File = File(dir(context), INDEX_FILE)
@@ -98,6 +101,7 @@ object CustomStickerStore {
             )
         }
         indexFile(context).writeText(arr.toString())
+        updates.tryEmit(Unit)
     }
 
     suspend fun deleteSticker(context: Context, stickerId: String): List<CustomStickerItem> =
@@ -111,6 +115,70 @@ object CustomStickerStore {
             saveAll(context, updated)
             updated
         }
+
+    /**
+     * Saves a custom sticker sent by another user (or yourself) into this device's permanent
+     * Tellme sticker collection (`filesDir/custom_stickers/`). Returns success with the saved item.
+     */
+    suspend fun saveReceivedSticker(
+        context: Context,
+        stickerId: String,
+        label: String,
+        mediaUrl: String,
+        isAnimated: Boolean
+    ): Result<CustomStickerItem> = withContext(Dispatchers.IO) {
+        try {
+            val cleanUrl = mediaUrl.trim()
+            if (cleanUrl.isBlank()) {
+                return@withContext Result.failure(IllegalStateException("URL stiker kosong."))
+            }
+            val existingList = loadAll(context)
+            val already = existingList.firstOrNull {
+                it.mediaUrl == cleanUrl || (stickerId.isNotBlank() && it.id == stickerId)
+            }
+            if (already != null) {
+                val localOk = already.localPath.isNotBlank() && File(already.localPath).let { it.exists() && it.length() > 0L }
+                if (localOk) {
+                    return@withContext Result.success(already)
+                }
+            }
+            val urlPath = cleanUrl.substringBefore('?').substringBefore('#').lowercase(Locale.ROOT)
+            val ext = when {
+                isAnimated || urlPath.endsWith(".gif") -> "gif"
+                urlPath.endsWith(".webp") -> "webp"
+                urlPath.endsWith(".jpg") || urlPath.endsWith(".jpeg") -> "jpg"
+                else -> "png"
+            }
+            val safeId = stickerId.takeIf { it.isNotBlank() }
+                ?.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                ?.take(48)
+                ?: "stk_saved_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(5)}"
+            val targetDir = dir(context)
+            val downloadRes = CloudinaryUploader.downloadUrlToFile(
+                context = context,
+                url = cleanUrl,
+                targetDir = targetDir,
+                cacheKey = safeId,
+                fileName = "$safeId.$ext"
+            )
+            val savedFile = downloadRes.getOrElse { return@withContext Result.failure(it) }
+            val safeLabel = label.trim().ifBlank { "Stiker" }.take(24)
+            val item = CustomStickerItem(
+                id = safeId,
+                label = safeLabel,
+                mediaUrl = cleanUrl,
+                localPath = savedFile.absolutePath,
+                isAnimated = isAnimated || ext == "gif",
+                isVideoSource = false,
+                createdAt = System.currentTimeMillis()
+            )
+            val updated = listOf(item) + existingList.filterNot { it.id == safeId || it.mediaUrl == cleanUrl }
+            saveAll(context, updated)
+            Result.success(item)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 
     /**
      * Copies a selected device audio ringtone (.mp3/.ogg/.wav) permanently into internal storage.
@@ -263,11 +331,20 @@ object CustomStickerStore {
                     startSec = if (alreadyTrimmed) 0.0 else trimStartMs / 1000.0,
                     endSec = if (alreadyTrimmed) ((clippedEndMs - trimStartMs).coerceAtLeast(500L) / 1000.0) else clippedEndMs / 1000.0
                 )
+                val localAnimatedPath = runCatching {
+                    CloudinaryUploader.downloadUrlToFile(
+                        context = context,
+                        url = stickerUrl,
+                        targetDir = dir(context),
+                        cacheKey = stickerId,
+                        fileName = "$stickerId.gif"
+                    ).getOrNull()?.absolutePath.orEmpty()
+                }.getOrDefault("")
                 val item = CustomStickerItem(
                     id = stickerId,
                     label = safeLabel,
                     mediaUrl = stickerUrl,
-                    localPath = "",
+                    localPath = localAnimatedPath,
                     isAnimated = true,
                     isVideoSource = true
                 )
@@ -302,11 +379,20 @@ object CustomStickerStore {
                     rightFrac = r,
                     bottomFrac = b
                 )
+                val localGifPath = runCatching {
+                    CloudinaryUploader.downloadUrlToFile(
+                        context = context,
+                        url = stickerUrl,
+                        targetDir = dir(context),
+                        cacheKey = stickerId,
+                        fileName = "$stickerId.gif"
+                    ).getOrNull()?.absolutePath.orEmpty()
+                }.getOrDefault("")
                 val item = CustomStickerItem(
                     id = stickerId,
                     label = safeLabel,
                     mediaUrl = stickerUrl,
-                    localPath = "",
+                    localPath = localGifPath,
                     isAnimated = true,
                     isVideoSource = false
                 )

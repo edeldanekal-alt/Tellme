@@ -16,7 +16,49 @@ object TellmeSoundPlayer {
     private var activePreviewPlayer: MediaPlayer? = null
     private var activeIncomingPlayer: MediaPlayer? = null
     private var activeLoopPlayer: MediaPlayer? = null
+    private var activeWelcomePlayer: MediaPlayer? = null
+    @Volatile
+    private var welcomePlayedThisProcess: Boolean = false
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * Plays the Asian female narration "Welcome to Tellme" once per app open,
+     * no looping, at exactly 50% volume.
+     */
+    fun playWelcomeNarration(context: Context) {
+        if (welcomePlayedThisProcess) return
+        welcomePlayedThisProcess = true
+        val appCtx = context.applicationContext
+        mainHandler.post {
+            try {
+                val previous = activeWelcomePlayer
+                activeWelcomePlayer = null
+                if (previous != null) {
+                    runCatching { if (previous.isPlaying) previous.stop() }
+                    runCatching { previous.release() }
+                }
+                val mp = createConfiguredPlayer(
+                    context = appCtx,
+                    resId = R.raw.welcome_tellme,
+                    usage = AudioAttributes.USAGE_MEDIA,
+                    volume = 0.50f,
+                    looping = false
+                ) ?: return@post
+                mp.setOnCompletionListener { player ->
+                    if (activeWelcomePlayer === player) activeWelcomePlayer = null
+                    runCatching { player.release() }
+                }
+                mp.setOnErrorListener { player, _, _ ->
+                    if (activeWelcomePlayer === player) activeWelcomePlayer = null
+                    runCatching { player.release() }
+                    true
+                }
+                activeWelcomePlayer = mp
+                mp.start()
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     fun rawResForRingtone(ringtone: TellmeRingtone): Int? {
         return when (ringtone) {

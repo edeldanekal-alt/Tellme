@@ -3082,90 +3082,193 @@ private fun FriendsTabContent(
                         .clip(RoundedCornerShape(18.dp))
                         .clickable { onFriendClick(friend) }
                 ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
                     ) {
-                        Box(
-                            contentAlignment = Alignment.BottomEnd,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable { onInspectFriendProfile(friend) }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            TellmeUserAvatar(
-                                photoUrl = friend.foto,
-                                displayName = friend.username.ifBlank { friend.nama },
-                                size = 46.dp
-                            )
                             Box(
+                                contentAlignment = Alignment.BottomEnd,
                                 modifier = Modifier
-                                    .size(12.dp)
                                     .clip(CircleShape)
-                                    .background(
-                                        if (friendOnline) TellmeMintOnline else TellmeOfflineGray
+                                    .clickable { onInspectFriendProfile(friend) }
+                            ) {
+                                TellmeUserAvatar(
+                                    photoUrl = friend.foto,
+                                    displayName = friend.username.ifBlank { friend.nama },
+                                    size = 48.dp
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(13.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (friendOnline) TellmeMintOnline else TellmeOfflineGray
+                                        )
+                                        .border(2.dp, Color.White, CircleShape)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = friend.username.ifBlank { friend.nama },
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = TellmeThemeColors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
                                     )
-                                    .border(2.dp, Color.White, CircleShape)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = friend.username,
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                color = TellmeThemeColors.textPrimary
-                            )
-                            Text(
-                                text = "${friend.nama} • PIN: ${friend.pin} • ${if (friendOnline) "Online" else "Offline"}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (friendOnline) TellmeTealGreen else TellmeThemeColors.textSecondary
-                            )
-                            if (friend.statusText.isNotBlank()) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (friendOnline) "Online" else "Offline",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        color = if (friendOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
+                                        maxLines = 1
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = friend.statusText,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontStyle = FontStyle.Italic),
+                                    text = buildString {
+                                        if (friend.nama.isNotBlank()) append(friend.nama)
+                                        if (friend.pin.isNotBlank()) {
+                                            if (isNotEmpty()) append(" • ")
+                                            append("PIN: ${friend.pin}")
+                                        }
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
                                     color = TellmeThemeColors.textSecondary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (friend.statusText.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = friend.statusText,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontStyle = FontStyle.Italic),
+                                        color = TellmeThemeColors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = TellmeThemeColors.softMint
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        HorizontalDivider(color = TellmeThemeColors.divider)
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "Chat",
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                color = TellmeThemeColors.accentDarkOrMint,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(2.dp))
-                        IconButton(
-                            onClick = { friendPendingUnfriend = friend },
-                            modifier = Modifier.testTag("friend_unfriend_${friend.username}")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PersonRemove,
-                                contentDescription = "Hapus Pertemanan",
-                                tint = Color(0xFFD97706),
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = { friendPendingBlock = friend },
-                            modifier = Modifier.testTag("friend_block_${friend.username}")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Block,
-                                contentDescription = stringResource(id = R.string.block_user_action),
-                                tint = TellmeErrorRed,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            Surface(
+                                onClick = { onFriendClick(friend) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = TellmeThemeColors.softMint,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("friend_chat_${friend.username}")
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.Chat,
+                                        contentDescription = "Chat",
+                                        tint = TellmeThemeColors.accentDarkOrMint,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Chat",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = TellmeThemeColors.accentDarkOrMint,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                onClick = { friendPendingUnfriend = friend },
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFFD97706).copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("friend_unfriend_${friend.username}")
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PersonRemove,
+                                        contentDescription = "Hapus Pertemanan",
+                                        tint = Color(0xFFD97706),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Unfriend",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = Color(0xFFD97706),
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                onClick = { friendPendingBlock = friend },
+                                shape = RoundedCornerShape(12.dp),
+                                color = TellmeErrorRed.copy(alpha = 0.13f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("friend_block_${friend.username}")
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Block,
+                                        contentDescription = stringResource(id = R.string.block_user_action),
+                                        tint = TellmeErrorRed,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Blokir",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = TellmeErrorRed,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
                     }
                 }
