@@ -22,6 +22,9 @@ import com.example.data.ChatAttachment
 import com.example.data.ChatBackgroundStyle
 import com.example.data.ChatMessage
 import com.example.data.CloudinaryUploader
+import com.example.data.CustomRingtoneItem
+import com.example.data.CustomStickerItem
+import com.example.data.CustomStickerStore
 import com.example.data.FirebasePushIdDecoder
 import com.example.data.ForwardPayload
 import com.example.data.FriendRequest
@@ -112,6 +115,10 @@ data class TellmeUiState(
     // App Settings (DataStore)
     val selectedRingtone: TellmeRingtone = TellmeRingtone.DEFAULT_MESSAGE,
     val selectedCallRingtone: TellmeRingtone = TellmeRingtone.DEFAULT_CALL,
+    val customRingtones: List<CustomRingtoneItem> = emptyList(),
+    val selectedCustomMessageRingtoneId: String = "",
+    val selectedCustomCallRingtoneId: String = "",
+    val customStickers: List<CustomStickerItem> = emptyList(),
     val vibrateEnabled: Boolean = true,
     val themeMode: AppThemeMode = AppThemeMode.DEFAULT,
     val chatBackground: ChatBackgroundStyle = ChatBackgroundStyle.DEFAULT,
@@ -344,6 +351,29 @@ class ChatViewModel @JvmOverloads constructor(
                     vibrateEnabled = _uiState.value.vibrateEnabled
                 )
             }
+        }
+
+        viewModelScope.launch {
+            preferences.customRingtonesFlow.collect { items ->
+                _uiState.update { it.copy(customRingtones = items) }
+            }
+        }
+
+        viewModelScope.launch {
+            preferences.selectedCustomMessageRingtoneIdFlow.collect { id ->
+                _uiState.update { it.copy(selectedCustomMessageRingtoneId = id) }
+            }
+        }
+
+        viewModelScope.launch {
+            preferences.selectedCustomCallRingtoneIdFlow.collect { id ->
+                _uiState.update { it.copy(selectedCustomCallRingtoneId = id) }
+            }
+        }
+
+        viewModelScope.launch {
+            val loaded = CustomStickerStore.loadAll(getApplication<Application>().applicationContext)
+            _uiState.update { it.copy(customStickers = loaded) }
         }
 
         viewModelScope.launch {
@@ -1134,6 +1164,20 @@ class ChatViewModel @JvmOverloads constructor(
         _uiState.update { it.copy(showSettings = false, driveStatusMessage = null) }
     }
 
+    private fun activeCustomMessageRingtonePath(): String? {
+        val state = _uiState.value
+        val id = state.selectedCustomMessageRingtoneId
+        if (id.isBlank()) return null
+        return state.customRingtones.firstOrNull { it.id == id && !it.isForCall }?.filePath
+    }
+
+    private fun activeCustomCallRingtonePath(): String? {
+        val state = _uiState.value
+        val id = state.selectedCustomCallRingtoneId
+        if (id.isBlank()) return null
+        return state.customRingtones.firstOrNull { it.id == id && it.isForCall }?.filePath
+    }
+
     fun selectRingtone(ringtone: TellmeRingtone) {
         viewModelScope.launch {
             preferences.setRingtone(ringtone)
@@ -1143,6 +1187,69 @@ class ChatViewModel @JvmOverloads constructor(
     fun selectCallRingtone(ringtone: TellmeRingtone) {
         viewModelScope.launch {
             preferences.setCallRingtone(ringtone)
+        }
+    }
+
+    fun selectCustomMessageRingtone(item: CustomRingtoneItem) {
+        viewModelScope.launch {
+            preferences.selectCustomMessageRingtone(item.id)
+        }
+        TellmeSoundPlayer.previewCustomAudioFile(item.filePath)
+    }
+
+    fun selectCustomCallRingtone(item: CustomRingtoneItem) {
+        viewModelScope.launch {
+            preferences.selectCustomCallRingtone(item.id)
+        }
+        TellmeSoundPlayer.previewCustomAudioFile(item.filePath)
+    }
+
+    fun importCustomRingtone(uri: Uri, isForCall: Boolean) {
+        val appCtx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            val res = CustomStickerStore.copyRingtoneToInternal(appCtx, uri, isForCall)
+            res.fold(
+                onSuccess = { item ->
+                    preferences.addCustomRingtone(item, selectImmediately = true)
+                    TellmeSoundPlayer.previewCustomAudioFile(item.filePath)
+                    _uiState.update { it.copy(toastFeedback = "Ringtone \"${item.name}\" ditambahkan") }
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(toastFeedback = err.message ?: "Gagal menambahkan ringtone") }
+                }
+            )
+        }
+    }
+
+    fun deleteCustomRingtone(item: CustomRingtoneItem) {
+        viewModelScope.launch {
+            val removed = preferences.deleteCustomRingtone(item.id)
+            if (removed != null) {
+                runCatching { java.io.File(removed.filePath).delete() }
+            }
+            _uiState.update { it.copy(toastFeedback = "Ringtone \"${item.name}\" dihapus") }
+        }
+    }
+
+    fun onCustomStickerCreated(item: CustomStickerItem) {
+        _uiState.update {
+            it.copy(
+                customStickers = listOf(item) + it.customStickers.filterNot { s -> s.id == item.id },
+                toastFeedback = "Stiker \"${item.label}\" disimpan"
+            )
+        }
+    }
+
+    fun deleteCustomSticker(item: CustomStickerItem) {
+        val appCtx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            val updated = CustomStickerStore.deleteSticker(appCtx, item.id)
+            _uiState.update {
+                it.copy(
+                    customStickers = updated,
+                    toastFeedback = "Stiker \"${item.label}\" dihapus"
+                )
+            }
         }
     }
 
@@ -1778,6 +1885,44 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    fun unfriendUser(target: TellmeUser) {
+        val user = _uiState.value.currentUser ?: return
+        val prevFriends = _uiState.value.friends
+        val nextFriends = prevFriends.filterNot { it.uid == target.uid }
+        seenFriendUids.remove(target.uid)
+
+        if (_uiState.value.activePrivateFriend?.uid == target.uid) {
+            closePrivateChat()
+        }
+        if (_uiState.value.activeCall?.peerUid(user.uid) == target.uid) {
+            endActiveCall()
+        }
+        _uiState.update {
+            it.copy(
+                friends = nextFriends,
+                inspectedFriendProfile = null,
+                toastFeedback = "Pertemanan dengan ${target.username.ifBlank { target.nama }} dihapus"
+            )
+        }
+        viewModelScope.launch {
+            offlineCache.saveFriends(user.uid, nextFriends)
+            val result = repository.unfriendUser(user.uid, target.uid)
+            result.fold(
+                onSuccess = { refreshFriendsAndRequests(user.uid) },
+                onFailure = { err ->
+                    seenFriendUids.add(target.uid)
+                    _uiState.update {
+                        it.copy(
+                            friends = prevFriends,
+                            toastFeedback = err.message ?: "Gagal menghapus pertemanan"
+                        )
+                    }
+                    offlineCache.saveFriends(user.uid, prevFriends)
+                }
+            )
+        }
+    }
+
     fun blockUser(target: TellmeUser) {
         val user = _uiState.value.currentUser ?: return
         val prevFriends = _uiState.value.friends
@@ -1935,7 +2080,11 @@ class ChatViewModel @JvmOverloads constructor(
                                 vibrateEnabled = vibrateOn
                             )
                             if (isAppInForeground) {
-                                TellmeSoundPlayer.playIncomingMessageTone(appCtx, msgTone)
+                                TellmeSoundPlayer.playIncomingMessageTone(
+                                    context = appCtx,
+                                    ringtone = msgTone,
+                                    customFilePath = activeCustomMessageRingtonePath()
+                                )
                             }
                             showTopBanner(
                                 InAppBannerAlert(
@@ -2019,7 +2168,11 @@ class ChatViewModel @JvmOverloads constructor(
                                     vibrateEnabled = vibrateOn
                                 )
                                 if (isAppInForeground) {
-                                    TellmeSoundPlayer.playIncomingMessageTone(appCtx, msgTone)
+                                    TellmeSoundPlayer.playIncomingMessageTone(
+                                        context = appCtx,
+                                        ringtone = msgTone,
+                                        customFilePath = activeCustomMessageRingtonePath()
+                                    )
                                 }
                                 showTopBanner(
                                     InAppBannerAlert(
@@ -2179,7 +2332,11 @@ class ChatViewModel @JvmOverloads constructor(
                 vibrateEnabled = _uiState.value.vibrateEnabled
             )
             if (isAppInForeground) {
-                TellmeSoundPlayer.playIncomingMessageTone(appCtx, msgTone)
+                TellmeSoundPlayer.playIncomingMessageTone(
+                    context = appCtx,
+                    ringtone = msgTone,
+                    customFilePath = activeCustomMessageRingtonePath()
+                )
             }
             showTopBanner(
                 InAppBannerAlert(
@@ -2942,6 +3099,17 @@ class ChatViewModel @JvmOverloads constructor(
         sendGroupMessage(attachment = attachment)
     }
 
+    fun sendGroupCustomSticker(sticker: CustomStickerItem) {
+        val attachment = ChatAttachment(
+            type = AttachmentType.STICKER,
+            fileName = "${sticker.label}.sticker",
+            mimeType = if (sticker.isAnimated) "image/gif" else "image/png",
+            stickerId = sticker.id,
+            mediaUrl = sticker.mediaUrl
+        )
+        sendGroupMessage(attachment = attachment)
+    }
+
     fun sendGroupTrimmedVideo(uri: Uri, startMs: Long, endMs: Long) {
         val context = getApplication<Application>().applicationContext
         val user = _uiState.value.currentUser ?: return
@@ -3672,7 +3840,8 @@ class ChatViewModel @JvmOverloads constructor(
                             TellmeSoundPlayer.playIncomingMessageTone(
                                 context = appCtx,
                                 ringtone = _uiState.value.selectedRingtone,
-                                volume = 0.58f
+                                volume = 0.58f,
+                                customFilePath = activeCustomMessageRingtonePath()
                             )
                         } else {
                             val latest = incomingWhileOpen.last()
@@ -3794,7 +3963,11 @@ class ChatViewModel @JvmOverloads constructor(
             silentInNotification = isAppInForeground
         )
         if (isAppInForeground) {
-            TellmeSoundPlayer.playIncomingMessageTone(appCtx, ringtone)
+            TellmeSoundPlayer.playIncomingMessageTone(
+                context = appCtx,
+                ringtone = ringtone,
+                customFilePath = activeCustomMessageRingtonePath()
+            )
         }
         showTopBanner(
             InAppBannerAlert(
@@ -3995,7 +4168,8 @@ class ChatViewModel @JvmOverloads constructor(
                                 TellmeSoundPlayer.playIncomingMessageTone(
                                     context = appCtx,
                                     ringtone = _uiState.value.selectedRingtone,
-                                    volume = 0.58f
+                                    volume = 0.58f,
+                                    customFilePath = activeCustomMessageRingtonePath()
                                 )
                             } else {
                                 TellmeNotificationHelper.showIncomingMessageNotification(
@@ -4305,6 +4479,17 @@ class ChatViewModel @JvmOverloads constructor(
             fileName = "${sticker.id}.sticker",
             mimeType = "application/x-tellme-sticker",
             stickerId = sticker.id
+        )
+        sendPrivateMessage(attachment = attachment)
+    }
+
+    fun sendPrivateCustomSticker(sticker: CustomStickerItem) {
+        val attachment = ChatAttachment(
+            type = AttachmentType.STICKER,
+            fileName = "${sticker.label}.sticker",
+            mimeType = if (sticker.isAnimated) "image/gif" else "image/png",
+            stickerId = sticker.id,
+            mediaUrl = sticker.mediaUrl
         )
         sendPrivateMessage(attachment = attachment)
     }
@@ -5164,7 +5349,8 @@ class ChatViewModel @JvmOverloads constructor(
                             TellmeSoundPlayer.playIncomingMessageTone(
                                 context = appCtx,
                                 ringtone = _uiState.value.selectedRingtone,
-                                volume = 0.58f
+                                volume = 0.58f,
+                                customFilePath = activeCustomMessageRingtonePath()
                             )
                         } else {
                             val latest = incomingWhileOpen.last()
@@ -5316,7 +5502,11 @@ class ChatViewModel @JvmOverloads constructor(
                         vibrateEnabled = _uiState.value.vibrateEnabled
                     )
                     if (isAppInForeground) {
-                        TellmeSoundPlayer.playIncomingMessageTone(appCtx, ringtone)
+                        TellmeSoundPlayer.playIncomingMessageTone(
+                            context = appCtx,
+                            ringtone = ringtone,
+                            customFilePath = activeCustomMessageRingtonePath()
+                        )
                     }
                     showTopBanner(
                         InAppBannerAlert(
@@ -5731,7 +5921,8 @@ class ChatViewModel @JvmOverloads constructor(
         TellmeSoundPlayer.startCallRingTone(
             context = appCtx,
             ringtone = callRingtone,
-            isIncoming = true
+            isIncoming = true,
+            customFilePath = activeCustomCallRingtonePath()
         )
     }
 

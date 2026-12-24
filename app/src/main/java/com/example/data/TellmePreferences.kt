@@ -11,6 +11,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
+import org.json.JSONArray
+import org.json.JSONObject
+
 private val Context.tellmeDataStore by preferencesDataStore(name = "tellme_settings_prefs")
 
 enum class RingtoneCategory {
@@ -18,6 +21,13 @@ enum class RingtoneCategory {
     CALL,
     BOTH
 }
+
+data class CustomRingtoneItem(
+    val id: String,
+    val name: String,
+    val filePath: String,
+    val isForCall: Boolean
+)
 
 enum class TellmeRingtone(
     val id: String,
@@ -114,6 +124,9 @@ data class AppLockConfig(
 class TellmePreferences(private val context: Context) {
     private val keyMessageRingtone = stringPreferencesKey("incoming_ringtone_id")
     private val keyCallRingtone = stringPreferencesKey("incoming_call_ringtone_id")
+    private val keyCustomRingtones = stringPreferencesKey("custom_ringtones_json")
+    private val keySelectedCustomMessageRingtoneId = stringPreferencesKey("selected_custom_msg_ringtone_id")
+    private val keySelectedCustomCallRingtoneId = stringPreferencesKey("selected_custom_call_ringtone_id")
     private val keyTheme = stringPreferencesKey("app_theme_mode")
     private val keyChatBg = stringPreferencesKey("chat_background_style")
     private val keyLockEnabled = booleanPreferencesKey("app_lock_enabled")
@@ -138,12 +151,86 @@ class TellmePreferences(private val context: Context) {
     private fun savedMediaUrisKey(uid: String, friendUid: String) =
         stringSetPreferencesKey("saved_media_${uid.ifBlank { "anon" }}_${friendUid.ifBlank { "none" }}")
 
+    private fun parseCustomRingtones(raw: String?): List<CustomRingtoneItem> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").trim()
+                    val name = obj.optString("name").trim()
+                    val path = obj.optString("filePath").trim()
+                    if (id.isNotBlank() && path.isNotBlank()) {
+                        add(
+                            CustomRingtoneItem(
+                                id = id,
+                                name = name.ifBlank { "Nada Kustom" },
+                                filePath = path,
+                                isForCall = obj.optBoolean("isForCall", false)
+                            )
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeCustomRingtones(list: List<CustomRingtoneItem>): String {
+        val arr = JSONArray()
+        list.forEach { item ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("name", item.name)
+                    put("filePath", item.filePath)
+                    put("isForCall", item.isForCall)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
     val selectedRingtoneFlow: Flow<TellmeRingtone> = context.tellmeDataStore.data.map { prefs ->
         TellmeRingtone.fromId(prefs[keyMessageRingtone], TellmeRingtone.DEFAULT_MESSAGE)
     }
 
     val selectedCallRingtoneFlow: Flow<TellmeRingtone> = context.tellmeDataStore.data.map { prefs ->
         TellmeRingtone.fromId(prefs[keyCallRingtone], TellmeRingtone.DEFAULT_CALL)
+    }
+
+    val customRingtonesFlow: Flow<List<CustomRingtoneItem>> = context.tellmeDataStore.data.map { prefs ->
+        parseCustomRingtones(prefs[keyCustomRingtones])
+    }
+
+    val selectedCustomMessageRingtoneIdFlow: Flow<String> = context.tellmeDataStore.data.map { prefs ->
+        prefs[keySelectedCustomMessageRingtoneId].orEmpty()
+    }
+
+    val selectedCustomCallRingtoneIdFlow: Flow<String> = context.tellmeDataStore.data.map { prefs ->
+        prefs[keySelectedCustomCallRingtoneId].orEmpty()
+    }
+
+    suspend fun getSelectedCustomMessageRingtonePath(): String? {
+        return runCatching {
+            val prefs = context.tellmeDataStore.data.first()
+            val selId = prefs[keySelectedCustomMessageRingtoneId].orEmpty()
+            if (selId.isBlank()) return@runCatching null
+            parseCustomRingtones(prefs[keyCustomRingtones])
+                .firstOrNull { it.id == selId && !it.isForCall }
+                ?.filePath
+        }.getOrNull()
+    }
+
+    suspend fun getSelectedCustomCallRingtonePath(): String? {
+        return runCatching {
+            val prefs = context.tellmeDataStore.data.first()
+            val selId = prefs[keySelectedCustomCallRingtoneId].orEmpty()
+            if (selId.isBlank()) return@runCatching null
+            parseCustomRingtones(prefs[keyCustomRingtones])
+                .firstOrNull { it.id == selId && it.isForCall }
+                ?.filePath
+        }.getOrNull()
     }
 
     val themeModeFlow: Flow<AppThemeMode> = context.tellmeDataStore.data.map { prefs ->
@@ -225,13 +312,59 @@ class TellmePreferences(private val context: Context) {
     suspend fun setRingtone(ringtone: TellmeRingtone) {
         context.tellmeDataStore.edit { prefs ->
             prefs[keyMessageRingtone] = ringtone.id
+            prefs[keySelectedCustomMessageRingtoneId] = ""
         }
     }
 
     suspend fun setCallRingtone(ringtone: TellmeRingtone) {
         context.tellmeDataStore.edit { prefs ->
             prefs[keyCallRingtone] = ringtone.id
+            prefs[keySelectedCustomCallRingtoneId] = ""
         }
+    }
+
+    suspend fun addCustomRingtone(item: CustomRingtoneItem, selectImmediately: Boolean = true) {
+        context.tellmeDataStore.edit { prefs ->
+            val current = parseCustomRingtones(prefs[keyCustomRingtones])
+            val updated = (current.filterNot { it.id == item.id }) + item
+            prefs[keyCustomRingtones] = encodeCustomRingtones(updated)
+            if (selectImmediately) {
+                if (item.isForCall) {
+                    prefs[keySelectedCustomCallRingtoneId] = item.id
+                } else {
+                    prefs[keySelectedCustomMessageRingtoneId] = item.id
+                }
+            }
+        }
+    }
+
+    suspend fun selectCustomMessageRingtone(id: String) {
+        context.tellmeDataStore.edit { prefs ->
+            prefs[keySelectedCustomMessageRingtoneId] = id
+        }
+    }
+
+    suspend fun selectCustomCallRingtone(id: String) {
+        context.tellmeDataStore.edit { prefs ->
+            prefs[keySelectedCustomCallRingtoneId] = id
+        }
+    }
+
+    suspend fun deleteCustomRingtone(id: String): CustomRingtoneItem? {
+        var removed: CustomRingtoneItem? = null
+        context.tellmeDataStore.edit { prefs ->
+            val current = parseCustomRingtones(prefs[keyCustomRingtones])
+            removed = current.firstOrNull { it.id == id }
+            val updated = current.filterNot { it.id == id }
+            prefs[keyCustomRingtones] = encodeCustomRingtones(updated)
+            if (prefs[keySelectedCustomMessageRingtoneId] == id) {
+                prefs[keySelectedCustomMessageRingtoneId] = ""
+            }
+            if (prefs[keySelectedCustomCallRingtoneId] == id) {
+                prefs[keySelectedCustomCallRingtoneId] = ""
+            }
+        }
+        return removed
     }
 
     suspend fun setThemeMode(mode: AppThemeMode) {

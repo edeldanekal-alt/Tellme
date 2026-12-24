@@ -212,6 +212,7 @@ class TellmeBackgroundSyncService : Service() {
                             lastNotifiedCallId = call.callId
                             val callTone = runCatching { preferences.selectedCallRingtoneFlow.first() }
                                 .getOrDefault(TellmeRingtone.DEFAULT_CALL)
+                            val customCallPath = runCatching { preferences.getSelectedCustomCallRingtonePath() }.getOrNull()
                             val vibrate = runCatching { preferences.vibrateEnabledFlow.first() }.getOrDefault(true)
                             TellmeNotificationHelper.showIncomingCallNotification(
                                 context = applicationContext,
@@ -225,7 +226,8 @@ class TellmeBackgroundSyncService : Service() {
                             TellmeSoundPlayer.startCallRingTone(
                                 context = applicationContext,
                                 ringtone = callTone,
-                                isIncoming = true
+                                isIncoming = true,
+                                customFilePath = customCallPath
                             )
                         }
                     } else {
@@ -298,6 +300,7 @@ class TellmeBackgroundSyncService : Service() {
                                             if (added && isFresh && latest.senderUid != uid) {
                                                 val msgTone = runCatching { preferences.selectedRingtoneFlow.first() }
                                                     .getOrDefault(TellmeRingtone.DEFAULT_MESSAGE)
+                                                val customMsgPath = runCatching { preferences.getSelectedCustomMessageRingtonePath() }.getOrNull()
                                                 val vibrate = runCatching { preferences.vibrateEnabledFlow.first() }.getOrDefault(true)
                                                 val body = latest.text.ifBlank { "Pesan baru masuk" }
                                                 TellmeNotificationHelper.showIncomingMessageNotification(
@@ -309,8 +312,16 @@ class TellmeBackgroundSyncService : Service() {
                                                     chatId = roomId,
                                                     senderUid = friend.uid,
                                                     useTellmeChatChannel = true,
+                                                    silentInNotification = !customMsgPath.isNullOrBlank(),
                                                     vibrateEnabled = vibrate
                                                 )
+                                                if (!customMsgPath.isNullOrBlank()) {
+                                                    TellmeSoundPlayer.playIncomingMessageTone(
+                                                        context = applicationContext,
+                                                        ringtone = msgTone,
+                                                        customFilePath = customMsgPath
+                                                    )
+                                                }
                                             }
                                         }
                                 }

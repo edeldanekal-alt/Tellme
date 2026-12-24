@@ -53,6 +53,7 @@ import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.PersonRemove
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Schedule
@@ -104,8 +105,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -157,6 +161,7 @@ fun HomeScreen(
     onDeclineFriendRequest: (FriendRequest) -> Unit,
     onCancelOutgoingFriendRequest: (OutgoingFriendRequest) -> Unit = {},
     onBlockFriend: (TellmeUser) -> Unit,
+    onUnfriendFriend: (TellmeUser) -> Unit = {},
     onUnblockUser: (TellmeUser) -> Unit,
     onCreateGroup: (String, List<String>) -> Unit,
     onAcceptGroupInvite: (GroupInvite) -> Unit,
@@ -205,17 +210,26 @@ fun HomeScreen(
                 ) {
                     Surface(
                         modifier = Modifier
-                            .size(38.dp)
-                            .border(1.dp, TellmeThemeColors.glassHighlight, CircleShape),
+                            .size(40.dp)
+                            .border(
+                                width = 1.25.dp,
+                                brush = Brush.linearGradient(
+                                    colors = listOf(
+                                        Color.White.copy(alpha = 0.85f),
+                                        Color(0xFF5EEAD4).copy(alpha = 0.85f)
+                                    )
+                                ),
+                                shape = CircleShape
+                            ),
                         shape = CircleShape,
-                        color = Color.White.copy(alpha = 0.16f)
+                        color = Color(0xFF0A4D45).copy(alpha = 0.55f),
+                        shadowElevation = 3.dp
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                painter = painterResource(id = R.drawable.ic_dove_logo),
+                            androidx.compose.foundation.Image(
+                                painter = painterResource(id = R.drawable.ic_dove_brand_modern),
                                 contentDescription = stringResource(id = R.string.chat_dove_cd),
-                                tint = Color.White,
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier.size(26.dp)
                             )
                         }
                     }
@@ -225,14 +239,30 @@ fun HomeScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = stringResource(id = R.string.app_name),
-                                style = MaterialTheme.typography.titleLarge.copy(
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                color = Color.White,
+                                text = buildAnnotatedString {
+                                    withStyle(
+                                        SpanStyle(
+                                            color = Color.White,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            letterSpacing = (-0.4).sp
+                                        )
+                                    ) {
+                                        append("Tell")
+                                    }
+                                    withStyle(
+                                        SpanStyle(
+                                            color = Color(0xFF7CF7D4),
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = (-0.3).sp
+                                        )
+                                    ) {
+                                        append("me")
+                                    }
+                                },
+                                style = MaterialTheme.typography.titleLarge.copy(fontSize = 21.sp),
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("home_brand_wordmark")
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
@@ -523,6 +553,7 @@ fun HomeScreen(
                     onDeclineRequest = onDeclineFriendRequest,
                     onCancelOutgoingRequest = onCancelOutgoingFriendRequest,
                     onBlockFriend = onBlockFriend,
+                    onUnfriendFriend = onUnfriendFriend,
                     onUnblockUser = onUnblockUser,
                     onFriendClick = onOpenPrivateChat,
                     onInspectFriendProfile = onInspectFriendProfile
@@ -2566,6 +2597,7 @@ private fun FriendsTabContent(
     onDeclineRequest: (FriendRequest) -> Unit,
     onCancelOutgoingRequest: (OutgoingFriendRequest) -> Unit = {},
     onBlockFriend: (TellmeUser) -> Unit,
+    onUnfriendFriend: (TellmeUser) -> Unit = {},
     onUnblockUser: (TellmeUser) -> Unit,
     onFriendClick: (TellmeUser) -> Unit,
     onInspectFriendProfile: (TellmeUser) -> Unit
@@ -2573,6 +2605,7 @@ private fun FriendsTabContent(
     val context = LocalContext.current
     var copiedBanner by remember { mutableStateOf(false) }
     var friendPendingBlock by remember { mutableStateOf<TellmeUser?>(null) }
+    var friendPendingUnfriend by remember { mutableStateOf<TellmeUser?>(null) }
 
     PullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -3111,7 +3144,18 @@ private fun FriendsTabContent(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                             )
                         }
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(2.dp))
+                        IconButton(
+                            onClick = { friendPendingUnfriend = friend },
+                            modifier = Modifier.testTag("friend_unfriend_${friend.username}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PersonRemove,
+                                contentDescription = "Hapus Pertemanan",
+                                tint = Color(0xFFD97706),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                         IconButton(
                             onClick = { friendPendingBlock = friend },
                             modifier = Modifier.testTag("friend_block_${friend.username}")
@@ -3212,6 +3256,34 @@ private fun FriendsTabContent(
             },
             dismissButton = {
                 TextButton(onClick = { friendPendingBlock = null }) {
+                    Text(stringResource(id = R.string.confirm_cancel))
+                }
+            }
+        )
+    }
+
+    val targetToUnfriend = friendPendingUnfriend
+    if (targetToUnfriend != null) {
+        AlertDialog(
+            onDismissRequest = { friendPendingUnfriend = null },
+            title = { Text("Hapus pertemanan dengan ${targetToUnfriend.username}?") },
+            text = {
+                Text("Pertemanan akan dihapus dari daftar temanmu dan juga dari daftar teman ${targetToUnfriend.username}.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        friendPendingUnfriend = null
+                        onUnfriendFriend(targetToUnfriend)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706)),
+                    modifier = Modifier.testTag("confirm_unfriend_btn")
+                ) {
+                    Text("Unfriend", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { friendPendingUnfriend = null }) {
                     Text(stringResource(id = R.string.confirm_cancel))
                 }
             }

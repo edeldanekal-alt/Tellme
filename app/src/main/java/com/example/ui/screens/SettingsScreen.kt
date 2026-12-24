@@ -35,19 +35,25 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyHorizontalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
@@ -100,7 +106,9 @@ import com.example.auth.findActivity
 import com.example.data.AppLockConfig
 import com.example.data.AppLockMode
 import com.example.data.AppThemeMode
+import androidx.compose.ui.text.style.TextAlign
 import com.example.data.ChatBackgroundStyle
+import com.example.data.CustomRingtoneItem
 import com.example.data.DriveAuthOutcome
 import com.example.data.GoogleDriveBackupHelper
 import com.example.data.TellmeCrypto
@@ -125,6 +133,9 @@ private enum class PendingDriveAction {
 fun SettingsScreen(
     selectedRingtone: TellmeRingtone,
     selectedCallRingtone: TellmeRingtone,
+    customRingtones: List<CustomRingtoneItem> = emptyList(),
+    selectedCustomMessageRingtoneId: String = "",
+    selectedCustomCallRingtoneId: String = "",
     vibrateEnabled: Boolean = true,
     themeMode: AppThemeMode,
     chatBackground: ChatBackgroundStyle,
@@ -138,6 +149,10 @@ fun SettingsScreen(
     lastBackupMillis: Long,
     onSelectRingtone: (TellmeRingtone) -> Unit,
     onSelectCallRingtone: (TellmeRingtone) -> Unit,
+    onSelectCustomMessageRingtone: (CustomRingtoneItem) -> Unit = {},
+    onSelectCustomCallRingtone: (CustomRingtoneItem) -> Unit = {},
+    onImportCustomRingtone: (Uri, Boolean) -> Unit = { _, _ -> },
+    onDeleteCustomRingtone: (CustomRingtoneItem) -> Unit = {},
     onToggleVibrate: (Boolean) -> Unit = {},
     onSelectThemeMode: (AppThemeMode) -> Unit,
     onSelectChatBackground: (ChatBackgroundStyle) -> Unit,
@@ -165,6 +180,18 @@ fun SettingsScreen(
     var verifySecretError by remember { mutableStateOf<String?>(null) }
     var pendingDriveAction by remember { mutableStateOf<PendingDriveAction?>(null) }
     var lastDriveAccessToken by remember { mutableStateOf<String?>(null) }
+
+    val customMsgRingtonePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onImportCustomRingtone(uri, false)
+    }
+
+    val customCallRingtonePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onImportCustomRingtone(uri, true)
+    }
 
     val driveAuthLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
@@ -729,32 +756,50 @@ fun SettingsScreen(
                     }
                 }
 
-                // 4. Incoming Message Ringtone Card (Default: Tellme Chime)
+                // 4. Incoming Message Ringtone Card (Compact Scrollable Square Grid + Custom Audio)
                 RingtonePickerCard(
                     title = stringResource(id = R.string.settings_ringtone_title),
-                    subtitle = stringResource(id = R.string.settings_ringtone_desc),
+                    subtitle = "Geser untuk memilih • dukung MP3, OGG, WAV",
                     headerIcon = Icons.Rounded.NotificationsActive,
                     options = TellmeRingtone.MESSAGE_OPTIONS,
+                    customOptions = remember(customRingtones) { customRingtones.filterNot { it.isForCall } },
                     selected = selectedRingtone,
+                    selectedCustomId = selectedCustomMessageRingtoneId,
                     testTagPrefix = "ringtone_option",
                     onSelect = { ringtone ->
                         onSelectRingtone(ringtone)
                         TellmeSoundPlayer.previewRingtone(context, ringtone)
-                    }
+                    },
+                    onSelectCustom = onSelectCustomMessageRingtone,
+                    onAddCustomClick = {
+                        customMsgRingtonePicker.launch(
+                            arrayOf("audio/mpeg", "audio/mp3", "audio/ogg", "audio/wav", "audio/x-wav", "application/ogg")
+                        )
+                    },
+                    onDeleteCustom = onDeleteCustomRingtone
                 )
 
-                // 5. Incoming Call Ringtone Card (Default: Dering Klasik — distinct from message ringtone)
+                // 5. Incoming Call Ringtone Card (Compact Scrollable Square Grid + Custom Audio)
                 RingtonePickerCard(
                     title = stringResource(id = R.string.settings_call_ringtone_title),
-                    subtitle = stringResource(id = R.string.settings_call_ringtone_desc),
+                    subtitle = "Geser untuk memilih • dukung MP3, OGG, WAV",
                     headerIcon = Icons.Rounded.Call,
                     options = TellmeRingtone.CALL_OPTIONS,
+                    customOptions = remember(customRingtones) { customRingtones.filter { it.isForCall } },
                     selected = selectedCallRingtone,
+                    selectedCustomId = selectedCustomCallRingtoneId,
                     testTagPrefix = "call_ringtone_option",
                     onSelect = { ringtone ->
                         onSelectCallRingtone(ringtone)
                         TellmeSoundPlayer.previewRingtone(context, ringtone)
-                    }
+                    },
+                    onSelectCustom = onSelectCustomCallRingtone,
+                    onAddCustomClick = {
+                        customCallRingtonePicker.launch(
+                            arrayOf("audio/mpeg", "audio/mp3", "audio/ogg", "audio/wav", "audio/x-wav", "application/ogg")
+                        )
+                    },
+                    onDeleteCustom = onDeleteCustomRingtone
                 )
 
                 // 5b. Notification Vibration Toggle + Battery Optimization Shortcut
@@ -1213,9 +1258,14 @@ private fun RingtonePickerCard(
     subtitle: String,
     headerIcon: androidx.compose.ui.graphics.vector.ImageVector,
     options: List<TellmeRingtone>,
+    customOptions: List<CustomRingtoneItem>,
     selected: TellmeRingtone,
+    selectedCustomId: String,
     testTagPrefix: String,
-    onSelect: (TellmeRingtone) -> Unit
+    onSelect: (TellmeRingtone) -> Unit,
+    onSelectCustom: (CustomRingtoneItem) -> Unit,
+    onAddCustomClick: () -> Unit,
+    onDeleteCustom: (CustomRingtoneItem) -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -1225,90 +1275,250 @@ private fun RingtonePickerCard(
             .fillMaxWidth()
             .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
     ) {
-        Column(modifier = Modifier.padding(18.dp)) {
+        Column(modifier = Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = TellmeThemeColors.softMint,
-                    modifier = Modifier.size(38.dp)
+                    modifier = Modifier.size(36.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = headerIcon,
                             contentDescription = null,
                             tint = TellmeThemeColors.accentDarkOrMint,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                 }
-                Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = title,
                         style = MaterialTheme.typography.titleMedium.copy(
                             fontWeight = FontWeight.Bold
                         ),
-                        color = TellmeThemeColors.textPrimary
+                        color = TellmeThemeColors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = subtitle,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = TellmeThemeColors.textSecondary
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TellmeThemeColors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            options.forEachIndexed { idx, ringtone ->
-                if (idx > 0) {
-                    HorizontalDivider(
-                        color = TellmeThemeColors.divider,
-                        modifier = Modifier.padding(vertical = 4.dp)
-                    )
-                }
-                val isSelected = selected == ringtone
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { onSelect(ringtone) }
-                        .padding(vertical = 6.dp, horizontal = 4.dp)
-                        .testTag("${testTagPrefix}_${ringtone.id}")
-                ) {
-                    RadioButton(
-                        selected = isSelected,
-                        onClick = { onSelect(ringtone) },
-                        colors = RadioButtonDefaults.colors(
-                            selectedColor = TellmeSendGreen
-                        )
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = ringtone.label,
-                            style = MaterialTheme.typography.bodyLarge.copy(
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                            ),
-                            color = TellmeThemeColors.textPrimary
-                        )
-                        Text(
-                            text = ringtone.description,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TellmeThemeColors.textSecondary
-                        )
+            LazyHorizontalGrid(
+                rows = GridCells.Fixed(2),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(186.dp)
+                    .testTag("${testTagPrefix}_grid")
+            ) {
+                // First square tile: Add custom MP3/OGG/WAV from device
+                item(key = "${testTagPrefix}_add_custom") {
+                    Surface(
+                        onClick = onAddCustomClick,
+                        shape = RoundedCornerShape(14.dp),
+                        color = TellmeThemeColors.softMint,
+                        modifier = Modifier
+                            .size(88.dp)
+                            .border(1.5.dp, TellmeSendGreen.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                            .testTag("${testTagPrefix}_add_custom_btn")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(TellmeSendGreen)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = "Tambah Ringtone",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(5.dp))
+                            Text(
+                                text = "Tambah",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp
+                                ),
+                                color = TellmeThemeColors.accentDarkOrMint,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "MP3/OGG",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                color = TellmeThemeColors.textSecondary,
+                                maxLines = 1
+                            )
+                        }
                     }
-                    Icon(
-                        imageVector = if (ringtone == TellmeRingtone.SILENT) {
-                            Icons.Rounded.VolumeOff
+                }
+
+                // Custom imported ringtones
+                items(customOptions, key = { "custom_${it.id}" }) { custom ->
+                    val isSelected = selectedCustomId == custom.id
+                    Box(modifier = Modifier.size(88.dp)) {
+                        Surface(
+                            onClick = { onSelectCustom(custom) },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isSelected) {
+                                TellmeSendGreen.copy(alpha = 0.18f)
+                            } else {
+                                TellmeThemeColors.softMint.copy(alpha = 0.55f)
+                            },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .border(
+                                    width = if (isSelected) 2.dp else 1.dp,
+                                    color = if (isSelected) TellmeSendGreen else TellmeThemeColors.borderGreen,
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                .testTag("${testTagPrefix}_custom_${custom.id}")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 6.dp, vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.LibraryMusic,
+                                    contentDescription = custom.name,
+                                    tint = if (isSelected) TellmeSendGreen else TellmeThemeColors.accentDarkOrMint,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.height(5.dp))
+                                Text(
+                                    text = custom.name,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        fontSize = 10.sp,
+                                        lineHeight = 12.sp
+                                    ),
+                                    color = TellmeThemeColors.textPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+
+                        // Compact delete trigger on top-right with accessible minimum touch area
+                        Box(
+                            contentAlignment = Alignment.TopEnd,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .clickable { onDeleteCustom(custom) }
+                                .padding(4.dp)
+                                .testTag("${testTagPrefix}_delete_custom_${custom.id}")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(TellmeErrorRed.copy(alpha = 0.88f))
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Hapus Ringtone",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Built-in ringtone square tiles
+                items(options, key = { "${testTagPrefix}_${it.id}" }) { ringtone ->
+                    val isSelected = selectedCustomId.isBlank() && selected == ringtone
+                    Surface(
+                        onClick = { onSelect(ringtone) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isSelected) {
+                            TellmeSendGreen.copy(alpha = 0.18f)
                         } else {
-                            Icons.Rounded.MusicNote
+                            TellmeThemeColors.softMint.copy(alpha = 0.45f)
                         },
-                        contentDescription = null,
-                        tint = if (isSelected) TellmeSendGreen else TellmeThemeColors.textSecondary,
-                        modifier = Modifier.size(20.dp)
-                    )
+                        modifier = Modifier
+                            .size(88.dp)
+                            .border(
+                                width = if (isSelected) 2.dp else 1.dp,
+                                color = if (isSelected) TellmeSendGreen else TellmeThemeColors.borderGreen,
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            .testTag("${testTagPrefix}_${ringtone.id}")
+                    ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = "Terpilih",
+                                    tint = TellmeSendGreen,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(5.dp)
+                                        .size(15.dp)
+                                )
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 6.dp, vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (ringtone == TellmeRingtone.SILENT) {
+                                        Icons.Rounded.VolumeOff
+                                    } else {
+                                        Icons.Rounded.MusicNote
+                                    },
+                                    contentDescription = ringtone.label,
+                                    tint = if (isSelected) TellmeSendGreen else TellmeThemeColors.textSecondary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.height(5.dp))
+                                Text(
+                                    text = ringtone.label,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        fontSize = 10.sp,
+                                        lineHeight = 12.sp
+                                    ),
+                                    color = TellmeThemeColors.textPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

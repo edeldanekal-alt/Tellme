@@ -89,6 +89,8 @@ import com.aistudio.tellme.kqmtxz.R
 import com.example.data.AttachmentType
 import com.example.data.ChatAttachment
 import com.example.data.ChatBackgroundStyle
+import com.example.data.CustomStickerItem
+import com.example.ui.components.CustomStickerCreatorDialog
 import com.example.data.ForwardPayload
 import com.example.data.PrivateMessage
 import com.example.data.TellmeGroup
@@ -171,6 +173,10 @@ fun GroupChatScreen(
     onStartEdit: (PrivateMessage) -> Unit = {},
     onCancelEdit: () -> Unit = {},
     onSendSticker: (CartoonSticker) -> Unit = {},
+    customStickers: List<CustomStickerItem> = emptyList(),
+    onSendCustomSticker: (CustomStickerItem) -> Unit = {},
+    onCustomStickerCreated: (CustomStickerItem) -> Unit = {},
+    onDeleteCustomSticker: (CustomStickerItem) -> Unit = {},
     onSendTrimmedVideo: (Uri, Long, Long) -> Unit = { uri, _, _ -> onSendMediaAttachment(uri, AttachmentType.VIDEO) },
     onTogglePauseVideoUpload: (String) -> Unit = {},
     onCancelMediaUpload: (String) -> Unit = {},
@@ -197,6 +203,7 @@ fun GroupChatScreen(
     var isEmojiOpen by remember { mutableStateOf(false) }
     var showStickerTab by remember { mutableStateOf(false) }
     var pendingTrimVideoUri by remember { mutableStateOf<Uri?>(null) }
+    var showCustomStickerCreator by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var isRecordingVoice by remember { mutableStateOf(false) }
     var recordingSeconds by remember { mutableIntStateOf(0) }
@@ -988,7 +995,7 @@ fun GroupChatScreen(
                             modifier = Modifier.padding(vertical = 8.dp)
                         ) {
                             Text(
-                                text = "Stiker (20)",
+                                text = "Stiker (${20 + customStickers.size})",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                 color = if (showStickerTab) Color.White else TellmeThemeColors.textPrimary
                             )
@@ -997,7 +1004,11 @@ fun GroupChatScreen(
                 }
                 if (showStickerTab) {
                     StickerPickerTray(
-                        onSelectSticker = { sticker -> onSendSticker(sticker) }
+                        onSelectSticker = { sticker -> onSendSticker(sticker) },
+                        customStickers = customStickers,
+                        onSelectCustomSticker = { custom -> onSendCustomSticker(custom) },
+                        onCreateStickerClick = { showCustomStickerCreator = true },
+                        onDeleteCustomSticker = onDeleteCustomSticker
                     )
                 } else {
                     EmojiPickerPanel(
@@ -1007,6 +1018,16 @@ fun GroupChatScreen(
                 }
             }
         }
+    }
+
+    if (showCustomStickerCreator) {
+        CustomStickerCreatorDialog(
+            onDismiss = { showCustomStickerCreator = false },
+            onStickerCreated = { created ->
+                showCustomStickerCreator = false
+                onCustomStickerCreated(created)
+            }
+        )
     }
 
     val trimUri = pendingTrimVideoUri

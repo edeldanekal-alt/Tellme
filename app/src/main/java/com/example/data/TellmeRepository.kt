@@ -921,6 +921,28 @@ class TellmeRepository(
             }
         }
 
+    suspend fun unfriendUser(myUid: String, friendUid: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (myUid.isBlank() || friendUid.isBlank()) {
+                    return@withContext Result.failure(IllegalArgumentException("UID tidak valid"))
+                }
+                val database = requireDatabase()
+                val updates = hashMapOf<String, Any?>(
+                    "users/$myUid/friends/$friendUid" to null,
+                    "users/$friendUid/friends/$myUid" to null,
+                    "users/$myUid/friend_requests_in/$friendUid" to null,
+                    "users/$myUid/friend_requests_out/$friendUid" to null,
+                    "users/$friendUid/friend_requests_in/$myUid" to null,
+                    "users/$friendUid/friend_requests_out/$myUid" to null
+                )
+                database.reference.updateChildren(updates).awaitResult()
+                Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
     suspend fun blockUser(myUid: String, targetUid: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {

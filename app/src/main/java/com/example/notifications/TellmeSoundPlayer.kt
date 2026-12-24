@@ -10,6 +10,8 @@ import android.os.Looper
 import com.aistudio.tellme.kqmtxz.R
 import com.example.data.TellmeRingtone
 
+import java.io.File
+
 object TellmeSoundPlayer {
     private var activePreviewPlayer: MediaPlayer? = null
     private var activeIncomingPlayer: MediaPlayer? = null
@@ -74,6 +76,32 @@ object TellmeSoundPlayer {
         }
     }
 
+    private fun createConfiguredFilePlayer(
+        filePath: String,
+        usage: Int,
+        volume: Float,
+        looping: Boolean = false
+    ): MediaPlayer? {
+        val file = File(filePath)
+        if (!file.exists() || file.length() <= 0L) return null
+        return try {
+            MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(usage)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                setDataSource(file.absolutePath)
+                isLooping = looping
+                setVolume(volume, volume)
+                prepare()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun playOutgoingSentPing(context: Context) {
         mainHandler.post {
             try {
@@ -97,9 +125,11 @@ object TellmeSoundPlayer {
     fun playIncomingMessageTone(
         context: Context,
         ringtone: TellmeRingtone,
-        volume: Float = 0.88f
+        volume: Float = 0.88f,
+        customFilePath: String? = null
     ) {
-        val resId = rawResForRingtone(ringtone) ?: return
+        val validCustom = customFilePath?.takeIf { it.isNotBlank() && File(it).let { f -> f.exists() && f.length() > 0L } }
+        val resId = if (validCustom == null) rawResForRingtone(ringtone) ?: return else 0
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (audioManager != null && audioManager.ringerMode != AudioManager.RINGER_MODE_NORMAL) {
             return
@@ -112,12 +142,20 @@ object TellmeSoundPlayer {
                     runCatching { if (previous.isPlaying) previous.stop() }
                     runCatching { previous.release() }
                 }
-                val mp = createConfiguredPlayer(
-                    context = context,
-                    resId = resId,
-                    usage = AudioAttributes.USAGE_NOTIFICATION,
-                    volume = volume
-                ) ?: return@post
+                val mp = if (validCustom != null) {
+                    createConfiguredFilePlayer(
+                        filePath = validCustom,
+                        usage = AudioAttributes.USAGE_NOTIFICATION,
+                        volume = volume
+                    )
+                } else {
+                    createConfiguredPlayer(
+                        context = context,
+                        resId = resId,
+                        usage = AudioAttributes.USAGE_NOTIFICATION,
+                        volume = volume
+                    )
+                } ?: return@post
                 mp.setOnCompletionListener { player ->
                     if (activeIncomingPlayer === player) activeIncomingPlayer = null
                     runCatching { player.release() }
@@ -161,6 +199,32 @@ object TellmeSoundPlayer {
         }
     }
 
+    fun previewCustomAudioFile(filePath: String) {
+        stopPreview()
+        if (filePath.isBlank()) return
+        mainHandler.post {
+            try {
+                val mp = createConfiguredFilePlayer(
+                    filePath = filePath,
+                    usage = AudioAttributes.USAGE_MEDIA,
+                    volume = 0.88f
+                ) ?: return@post
+                mp.setOnCompletionListener { player ->
+                    if (activePreviewPlayer === player) activePreviewPlayer = null
+                    runCatching { player.release() }
+                }
+                mp.setOnErrorListener { player, _, _ ->
+                    if (activePreviewPlayer === player) activePreviewPlayer = null
+                    runCatching { player.release() }
+                    true
+                }
+                activePreviewPlayer = mp
+                mp.start()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     fun stopPreview() {
         mainHandler.post {
             val player = activePreviewPlayer
@@ -172,8 +236,18 @@ object TellmeSoundPlayer {
         }
     }
 
-    fun startCallRingTone(context: Context, ringtone: TellmeRingtone, isIncoming: Boolean) {
+    fun startCallRingTone(
+        context: Context,
+        ringtone: TellmeRingtone,
+        isIncoming: Boolean,
+        customFilePath: String? = null
+    ) {
         stopCallRingTone()
+        val validCustom = if (isIncoming) {
+            customFilePath?.takeIf { it.isNotBlank() && File(it).let { f -> f.exists() && f.length() > 0L } }
+        } else {
+            null
+        }
         val resId = if (isIncoming) {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             if (audioManager != null && audioManager.ringerMode == AudioManager.RINGER_MODE_SILENT) {
@@ -182,7 +256,7 @@ object TellmeSoundPlayer {
             if (audioManager != null && audioManager.ringerMode == AudioManager.RINGER_MODE_VIBRATE) {
                 return
             }
-            rawResForRingtone(ringtone) ?: return
+            if (validCustom == null) rawResForRingtone(ringtone) ?: return else 0
         } else {
             // Soft, calm conventional landline ringback tone ("tuut... tuut...") for outgoing calls
             R.raw.ringback_classic
@@ -195,13 +269,22 @@ object TellmeSoundPlayer {
                     AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING
                 }
                 val vol = if (isIncoming) 0.92f else 0.35f
-                val mp = createConfiguredPlayer(
-                    context = context,
-                    resId = resId,
-                    usage = usage,
-                    volume = vol,
-                    looping = true
-                ) ?: return@post
+                val mp = if (validCustom != null) {
+                    createConfiguredFilePlayer(
+                        filePath = validCustom,
+                        usage = usage,
+                        volume = vol,
+                        looping = true
+                    )
+                } else {
+                    createConfiguredPlayer(
+                        context = context,
+                        resId = resId,
+                        usage = usage,
+                        volume = vol,
+                        looping = true
+                    )
+                } ?: return@post
                 mp.setOnErrorListener { player, _, _ ->
                     if (activeLoopPlayer === player) activeLoopPlayer = null
                     runCatching { player.release() }

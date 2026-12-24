@@ -57,6 +57,7 @@ class TellmeFirebaseMessagingService : FirebaseMessagingService() {
                         data["isVideo"].equals("true", ignoreCase = true)
                     val callTone = runCatching { prefs.selectedCallRingtoneFlow.firstOrNull() }.getOrNull()
                         ?: TellmeRingtone.DEFAULT_CALL
+                    val customCallPath = runCatching { prefs.getSelectedCustomCallRingtonePath() }.getOrNull()
 
                     TellmeNotificationHelper.showIncomingCallNotification(
                         context = applicationContext,
@@ -70,7 +71,8 @@ class TellmeFirebaseMessagingService : FirebaseMessagingService() {
                     TellmeSoundPlayer.startCallRingTone(
                         context = applicationContext,
                         ringtone = callTone,
-                        isIncoming = true
+                        isIncoming = true,
+                        customFilePath = customCallPath
                     )
                 }
 
@@ -118,6 +120,7 @@ class TellmeFirebaseMessagingService : FirebaseMessagingService() {
                         }
                     }
 
+                    val customMsgPath = runCatching { prefs.getSelectedCustomMessageRingtonePath() }.getOrNull()
                     TellmeNotificationHelper.showIncomingMessageNotification(
                         context = applicationContext,
                         title = title,
@@ -127,8 +130,16 @@ class TellmeFirebaseMessagingService : FirebaseMessagingService() {
                         chatId = chatId,
                         senderUid = senderUid,
                         useTellmeChatChannel = true,
+                        silentInNotification = !customMsgPath.isNullOrBlank(),
                         vibrateEnabled = vibrateEnabled
                     )
+                    if (!customMsgPath.isNullOrBlank()) {
+                        TellmeSoundPlayer.playIncomingMessageTone(
+                            context = applicationContext,
+                            ringtone = msgTone,
+                            customFilePath = customMsgPath
+                        )
+                    }
                 }
             }
         }

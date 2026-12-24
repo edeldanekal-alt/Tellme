@@ -771,10 +771,21 @@ fun WhatsAppBubbleItem(
                                         )
                                         .testTag("sticker_bubble_$messageId")
                                 ) {
-                                    CartoonStickerGraphic(
-                                        stickerId = attachment.stickerId.ifBlank { "otw_bro" },
-                                        size = 132.dp
-                                    )
+                                    if (attachment.hasRemoteUrl) {
+                                        coil.compose.AsyncImage(
+                                            model = attachment.mediaUrl,
+                                            contentDescription = attachment.fileName.ifBlank { "Stiker" },
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier
+                                                .size(136.dp)
+                                                .clip(RoundedCornerShape(14.dp))
+                                        )
+                                    } else {
+                                        CartoonStickerGraphic(
+                                            stickerId = attachment.stickerId.ifBlank { "otw_bro" },
+                                            size = 132.dp
+                                        )
+                                    }
                                 }
                                 Spacer(modifier = Modifier.height(4.dp))
                             }
