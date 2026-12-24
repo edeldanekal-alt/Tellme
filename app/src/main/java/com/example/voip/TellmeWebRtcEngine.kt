@@ -103,8 +103,8 @@ class TellmeWebRtcEngine(
             "turn:openrelay.metered.ca:443?transport=tcp",
             "turns:openrelay.metered.ca:443?transport=tcp"
         )
-        const val BACKUP_OPENRELAY_USERNAME = "openrelayproject"
-        const val BACKUP_OPENRELAY_CREDENTIAL = "openrelayproject"
+        const val BACKUP_OPENRELAY_USERNAME = "8e24ff6222810b812dd4836c"
+        const val BACKUP_OPENRELAY_CREDENTIAL = "/yxc6ZQnh1cG3882"
 
         internal data class TurnConfig(
             val urls: List<String>,
