@@ -22,8 +22,8 @@ object TellmeSoundPlayer {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     /**
-     * Plays the Asian female narration "Welcome to Tellme" once per app open,
-     * no looping, at exactly 50% volume.
+     * Plays the soft-spoken female humanoid narration "Welcome to Tellme" once per app open,
+     * no looping, at 40% volume.
      */
     fun playWelcomeNarration(context: Context) {
         if (welcomePlayedThisProcess) return
@@ -41,7 +41,7 @@ object TellmeSoundPlayer {
                     context = appCtx,
                     resId = R.raw.welcome_tellme,
                     usage = AudioAttributes.USAGE_MEDIA,
-                    volume = 0.50f,
+                    volume = 0.40f,
                     looping = false
                 ) ?: return@post
                 mp.setOnCompletionListener { player ->

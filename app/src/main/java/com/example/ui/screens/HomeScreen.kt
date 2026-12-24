@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -208,75 +210,34 @@ fun HomeScreen(
                         .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
+                    androidx.compose.foundation.Image(
+                        painter = painterResource(id = R.drawable.tellme_logo_wordmark),
+                        contentDescription = stringResource(id = R.string.app_name),
+                        contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .size(40.dp)
-                            .border(
-                                width = 1.25.dp,
-                                brush = Brush.linearGradient(
-                                    colors = listOf(
-                                        Color.White.copy(alpha = 0.85f),
-                                        Color(0xFF5EEAD4).copy(alpha = 0.85f)
-                                    )
-                                ),
-                                shape = CircleShape
-                            ),
-                        shape = CircleShape,
-                        color = Color(0xFF0A4D45).copy(alpha = 0.55f),
-                        shadowElevation = 3.dp
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            androidx.compose.foundation.Image(
-                                painter = painterResource(id = R.drawable.ic_dove_brand_modern),
-                                contentDescription = stringResource(id = R.string.chat_dove_cd),
-                                modifier = Modifier.size(26.dp)
-                            )
-                        }
-                    }
+                            .height(44.dp)
+                            .widthIn(max = 128.dp)
+                            .testTag("home_brand_wordmark")
+                    )
 
                     Spacer(modifier = Modifier.width(12.dp))
 
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = buildAnnotatedString {
-                                    withStyle(
-                                        SpanStyle(
-                                            color = Color.White,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            letterSpacing = (-0.4).sp
-                                        )
-                                    ) {
-                                        append("Tell")
-                                    }
-                                    withStyle(
-                                        SpanStyle(
-                                            color = Color(0xFF7CF7D4),
-                                            fontWeight = FontWeight.Bold,
-                                            letterSpacing = (-0.3).sp
-                                        )
-                                    ) {
-                                        append("me")
-                                    }
-                                },
-                                style = MaterialTheme.typography.titleLarge.copy(fontSize = 21.sp),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.testTag("home_brand_wordmark")
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = greetingText,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium
-                                ),
-                                color = Color.White.copy(alpha = 0.84f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.testTag("top_english_greeting")
-                            )
-                        }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        horizontalAlignment = Alignment.Start
+                    ) {
+                        Text(
+                            text = greetingText,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = Color.White.copy(alpha = 0.94f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("top_english_greeting")
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (!uiState.isOnline) {
                                 Icon(

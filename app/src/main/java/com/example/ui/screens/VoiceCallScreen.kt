@@ -445,7 +445,7 @@ fun VoiceCallScreen(
                         text = when {
                             networkQuality == VoipNetworkQuality.AUDIO_ONLY -> "Jaringan melambat, mempertahankan audio…"
                             !iceConnected -> "Membangun koneksi P2P…"
-                            else -> "Menghubungkan video kamera jernih…"
+                            else -> "Menghubungkan video…"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White.copy(alpha = 0.78f)
@@ -729,13 +729,18 @@ fun WebRtcVideoSurface(
                 init(eglContext, null)
                 setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
                 setEnableHardwareScaler(true)
+                setZOrderOnTop(false)
                 setZOrderMediaOverlay(isOverlay)
                 setMirror(mirror)
             }
         }
 
         DisposableEffect(renderer, track) {
-            runCatching { track.addSink(renderer) }
+            runCatching {
+                track.setEnabled(true)
+                track.addSink(renderer)
+                renderer.requestLayout()
+            }
             onDispose {
                 runCatching { track.removeSink(renderer) }
             }

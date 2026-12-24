@@ -41,7 +41,9 @@ import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
+import org.webrtc.MediaStreamTrack
 import org.webrtc.audio.JavaAudioDeviceModule
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -61,17 +63,26 @@ class TellmeWebRtcEngine(
         private const val STREAM_ID = "tellme_stream_0"
 
         val AUDIO_CODEC_PRIORITY = listOf("opus")
-        val VIDEO_CODEC_PRIORITY = listOf("VP9", "H264", "AV1", "VP8")
+        // Hardware H264 first (fastest encode/decode & instant first frame on Android/MIUI), then VP8, then VP9
+        val VIDEO_CODEC_PRIORITY = listOf("H264", "VP8", "VP9")
 
         val FREE_STUN_URLS = listOf(
             "stun:stun.l.google.com:19302",
             "stun:stun1.l.google.com:19302",
-            "stun:stun2.l.google.com:19302"
+            "stun:stun2.l.google.com:19302",
+            "stun:stun3.l.google.com:19302",
+            "stun:stun4.l.google.com:19302",
+            "stun:stun.cloudflare.com:3478",
+            "stun:global.stun.twilio.com:3478"
         )
         val FREE_OPENRELAY_TURN_URLS = listOf(
             "turn:openrelay.metered.ca:80",
             "turn:openrelay.metered.ca:443",
-            "turn:openrelay.metered.ca:443?transport=tcp"
+            "turn:openrelay.metered.ca:80?transport=tcp",
+            "turn:openrelay.metered.ca:443?transport=tcp",
+            "turns:openrelay.metered.ca:443?transport=tcp",
+            "turn:a.relay.metered.ca:80",
+            "turn:a.relay.metered.ca:443?transport=tcp"
         )
         const val FREE_OPENRELAY_USERNAME = "openrelayproject"
         const val FREE_OPENRELAY_CREDENTIAL = "openrelayproject"
@@ -242,6 +253,8 @@ class TellmeWebRtcEngine(
     private var iceObserverJob: Job? = null
     private var statsJob: Job? = null
     private var iceRestartJob: Job? = null
+    private var checkingWatchdogJob: Job? = null
+    private val signalingExecutor = Executors.newSingleThreadExecutor()
 
     private val offerVersion = AtomicLong(0L)
     private val lastHandledOfferVersion = AtomicLong(0L)
@@ -297,6 +310,16 @@ class TellmeWebRtcEngine(
         }.onFailure { err ->
             Log.e(TAG, "WebRTC PeerConnectionFactory init FAILED: ${err.message}", err)
         }.getOrNull()
+    }
+
+    /**
+     * Pre-initializes EglBase + PeerConnectionFactory in the background so
+     * starting or answering a call has near-zero cold-start delay.
+     */
+    fun warmUp() {
+        signalingExecutor.execute {
+            ensureFactoryInitialized()
+        }
     }
 
     private fun buildIceServers(): List<PeerConnection.IceServer> {
@@ -376,7 +399,10 @@ class TellmeWebRtcEngine(
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.DISABLED
+            // Enable TCP candidates & pre-gather pool so restrictive WiFi/NATs connect fast
+            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+            iceCandidatePoolSize = 4
+            keyType = PeerConnection.KeyType.ECDSA
         }
 
         val pc = activeFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
@@ -387,22 +413,32 @@ class TellmeWebRtcEngine(
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
                 Log.i(TAG, "iceConnectionState=$state callId=$callId")
                 when (state) {
+                    PeerConnection.IceConnectionState.CHECKING -> {
+                        if (isCallerRole) scheduleCheckingWatchdog(callId)
+                    }
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED -> {
+                        checkingWatchdogJob?.cancel()
+                        checkingWatchdogJob = null
                         _iceConnected.value = true
                         isRestartingIce.set(false)
                         if (poorStreak == 0) _networkQuality.value = VoipNetworkQuality.GOOD
+                        syncRemoteVideoTracks(peerConnection)
                     }
                     PeerConnection.IceConnectionState.DISCONNECTED -> {
                         _networkQuality.value = VoipNetworkQuality.WEAK
-                        if (isCallerRole) scheduleIceRestart(delayMs = 2_500L)
+                        if (isCallerRole) scheduleIceRestart(delayMs = 1_200L)
                     }
                     PeerConnection.IceConnectionState.FAILED -> {
+                        checkingWatchdogJob?.cancel()
+                        checkingWatchdogJob = null
                         _iceConnected.value = false
                         _networkQuality.value = VoipNetworkQuality.WEAK
-                        if (isCallerRole) scheduleIceRestart(delayMs = 400L)
+                        if (isCallerRole) scheduleIceRestart(delayMs = 300L)
                     }
                     PeerConnection.IceConnectionState.CLOSED -> {
+                        checkingWatchdogJob?.cancel()
+                        checkingWatchdogJob = null
                         _iceConnected.value = false
                     }
                     else -> Unit
@@ -438,17 +474,21 @@ class TellmeWebRtcEngine(
 
             override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
                 val track = receiver?.track()
-                if (track is VideoTrack) {
+                if (track is VideoTrack || track?.kind() == MediaStreamTrack.VIDEO_TRACK_KIND) {
+                    val vTrack = track as? VideoTrack ?: return
+                    runCatching { vTrack.setEnabled(true) }
                     Log.i(TAG, "Remote VideoTrack attached callId=$callId")
-                    _remoteVideoTrack.value = track
+                    _remoteVideoTrack.value = vTrack
                 }
             }
 
             override fun onTrack(transceiver: RtpTransceiver?) {
                 val track = transceiver?.receiver?.track()
-                if (track is VideoTrack) {
+                if (track is VideoTrack || track?.kind() == MediaStreamTrack.VIDEO_TRACK_KIND) {
+                    val vTrack = track as? VideoTrack ?: return
+                    runCatching { vTrack.setEnabled(true) }
                     Log.i(TAG, "Remote VideoTrack via onTrack callId=$callId")
-                    _remoteVideoTrack.value = track
+                    _remoteVideoTrack.value = vTrack
                 }
             }
         })
@@ -475,17 +515,17 @@ class TellmeWebRtcEngine(
         audioTrack = aTrack
         pc.addTrack(aTrack, listOf(STREAM_ID))
 
-        // Video track (720p@30fps target with adaptive WebRTC GCC downscaling)
+        // Video track (640x480@24fps start for instant <1s first frame & low latency over WiFi/NAT)
         if (isVideoCall) {
             val capturer = createCameraCapturer(useFrontCamera)
             if (capturer != null) {
                 val vSource = activeFactory.createVideoSource(capturer.isScreencast)
                 val helper = SurfaceTextureHelper.create("TellmeCaptureThread", activeEgl.eglBaseContext)
                 capturer.initialize(helper, context.applicationContext, vSource.capturerObserver)
-                runCatching { capturer.startCapture(1280, 720, 30) }
+                runCatching { capturer.startCapture(640, 480, 24) }
                     .onFailure {
-                        Log.w(TAG, "720p capture failed, falling back to 640x480@30: ${it.message}")
-                        runCatching { capturer.startCapture(640, 480, 30) }
+                        Log.w(TAG, "480p capture failed, falling back to 480x360@20: ${it.message}")
+                        runCatching { capturer.startCapture(480, 360, 20) }
                     }
                 val vTrack = activeFactory.createVideoTrack(VIDEO_TRACK_ID, vSource).apply {
                     setEnabled(userCameraEnabled)
@@ -496,9 +536,15 @@ class TellmeWebRtcEngine(
                 localVideoTrackInternal = vTrack
                 _localVideoTrack.value = vTrack
                 videoSender = pc.addTrack(vTrack, listOf(STREAM_ID))
-                applyVideoQualityParams(scaleDown = 1.0, maxFps = 30)
+                applyVideoQualityParams(scaleDown = 1.0, maxFps = 24, maxBitrateBps = 900_000, minBitrateBps = 150_000)
             } else {
-                Log.w(TAG, "No camera capturer available — continuing as audio-only")
+                Log.w(TAG, "No camera capturer available — ensuring recvonly video transceiver")
+                runCatching {
+                    pc.addTransceiver(
+                        MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
+                        RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
+                    )
+                }
             }
         }
 
@@ -521,11 +567,14 @@ class TellmeWebRtcEngine(
                     if (!seenCandidateIds.add(ice.id)) return@collect
                 }
                 val candidate = IceCandidate(ice.sdpMid, ice.sdpMLineIndex, ice.candidate)
-                if (remoteDescSet.get()) {
-                    runCatching { peerConnection?.addIceCandidate(candidate) }
-                } else {
-                    synchronized(pendingRemoteCandidates) {
-                        pendingRemoteCandidates.add(candidate)
+                signalingExecutor.execute {
+                    if (!isRunning || activeCallId != callId) return@execute
+                    if (remoteDescSet.get()) {
+                        runCatching { peerConnection?.addIceCandidate(candidate) }
+                    } else {
+                        synchronized(pendingRemoteCandidates) {
+                            pendingRemoteCandidates.add(candidate)
+                        }
                     }
                 }
             }
@@ -537,7 +586,11 @@ class TellmeWebRtcEngine(
                     if (!isRunning || activeCallId != callId) return@collect
                     if (answer.version <= lastHandledAnswerVersion.get()) return@collect
                     lastHandledAnswerVersion.set(answer.version)
-                    handleRemoteAnswer(answer.sdp)
+                    signalingExecutor.execute {
+                        if (isRunning && activeCallId == callId) {
+                            handleRemoteAnswer(answer.sdp)
+                        }
+                    }
                 }
             }
         } else {
@@ -546,7 +599,11 @@ class TellmeWebRtcEngine(
                     if (!isRunning || activeCallId != callId) return@collect
                     if (offer.version <= lastHandledOfferVersion.get()) return@collect
                     lastHandledOfferVersion.set(offer.version)
-                    handleRemoteOfferAndSendAnswer(offer.sdp, offer.version)
+                    signalingExecutor.execute {
+                        if (isRunning && activeCallId == callId) {
+                            handleRemoteOfferAndSendAnswer(offer.sdp, offer.version)
+                        }
+                    }
                 }
             }
         }
@@ -604,6 +661,7 @@ class TellmeWebRtcEngine(
             override fun onSetSuccess() {
                 remoteDescSet.set(true)
                 drainPendingCandidates()
+                syncRemoteVideoTracks(pc)
                 val constraints = MediaConstraints().apply {
                     mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (isVideoCallActive) "true" else "false"))
@@ -653,6 +711,7 @@ class TellmeWebRtcEngine(
             override fun onSetSuccess() {
                 remoteDescSet.set(true)
                 drainPendingCandidates()
+                syncRemoteVideoTracks(pc)
                 isRestartingIce.set(false)
                 Log.i(TAG, "Remote Answer applied cleanly")
             }
@@ -674,6 +733,35 @@ class TellmeWebRtcEngine(
         }
     }
 
+    private fun syncRemoteVideoTracks(pc: PeerConnection?) {
+        if (!isVideoCallActive || pc == null) return
+        runCatching {
+            val fromTransceiver = pc.transceivers
+                .mapNotNull { it.receiver?.track() }
+                .firstOrNull { it is VideoTrack || it.kind() == MediaStreamTrack.VIDEO_TRACK_KIND } as? VideoTrack
+            val fromReceiver = fromTransceiver ?: pc.receivers
+                .mapNotNull { it.track() }
+                .firstOrNull { it is VideoTrack || it.kind() == MediaStreamTrack.VIDEO_TRACK_KIND } as? VideoTrack
+            if (fromReceiver != null) {
+                runCatching { fromReceiver.setEnabled(true) }
+                if (_remoteVideoTrack.value !== fromReceiver) {
+                    _remoteVideoTrack.value = fromReceiver
+                }
+            }
+        }
+    }
+
+    private fun scheduleCheckingWatchdog(callId: String) {
+        if (!isRunning || !isCallerRole) return
+        if (checkingWatchdogJob?.isActive == true) return
+        checkingWatchdogJob = activeScope?.launch(Dispatchers.IO) {
+            delay(5_000L)
+            if (!isRunning || activeCallId != callId || _iceConnected.value) return@launch
+            Log.w(TAG, "ICE stuck in CHECKING >5s, triggering fast ICE restart callId=$callId")
+            scheduleIceRestart(delayMs = 100L)
+        }
+    }
+
     private fun scheduleIceRestart(delayMs: Long) {
         if (!isRunning || !isCallerRole) return
         if (!isRestartingIce.compareAndSet(false, true)) return
@@ -684,8 +772,10 @@ class TellmeWebRtcEngine(
                 isRestartingIce.set(false)
                 return@launch
             }
-            Log.i(TAG, "Triggering WebRTC ICE Restart for seamless network handoff callId=$activeCallId")
-            createAndSendOffer(iceRestart = true)
+            Log.i(TAG, "Triggering WebRTC ICE Restart for fast recovery callId=$activeCallId")
+            signalingExecutor.execute {
+                if (isRunning) createAndSendOffer(iceRestart = true)
+            }
         }
     }
 
@@ -764,7 +854,7 @@ class TellmeWebRtcEngine(
                             }
                             poorStreak >= 2 -> {
                                 _networkQuality.value = VoipNetworkQuality.WEAK
-                                applyVideoQualityParams(scaleDown = 2.0, maxFps = 15)
+                                applyVideoQualityParams(scaleDown = 2.0, maxFps = 15, maxBitrateBps = 450_000, minBitrateBps = 100_000)
                                 if (userCameraEnabled && autoPausedVideoForNetwork) {
                                     autoPausedVideoForNetwork = false
                                     localVideoTrackInternal?.setEnabled(true)
@@ -772,7 +862,7 @@ class TellmeWebRtcEngine(
                             }
                             goodStreak >= 2 -> {
                                 _networkQuality.value = VoipNetworkQuality.GOOD
-                                applyVideoQualityParams(scaleDown = 1.0, maxFps = 30)
+                                applyVideoQualityParams(scaleDown = 1.0, maxFps = 24, maxBitrateBps = 900_000, minBitrateBps = 150_000)
                                 if (userCameraEnabled && autoPausedVideoForNetwork) {
                                     autoPausedVideoForNetwork = false
                                     localVideoTrackInternal?.setEnabled(true)
@@ -787,7 +877,12 @@ class TellmeWebRtcEngine(
         }
     }
 
-    private fun applyVideoQualityParams(scaleDown: Double, maxFps: Int) {
+    private fun applyVideoQualityParams(
+        scaleDown: Double,
+        maxFps: Int,
+        maxBitrateBps: Int = 900_000,
+        minBitrateBps: Int = 150_000
+    ) {
         val sender = videoSender ?: return
         runCatching {
             val params: RtpParameters = sender.parameters
@@ -796,6 +891,8 @@ class TellmeWebRtcEngine(
                 params.encodings.forEach { enc ->
                     enc.scaleResolutionDownBy = scaleDown
                     enc.maxFramerate = maxFps
+                    enc.maxBitrateBps = maxBitrateBps
+                    enc.minBitrateBps = minBitrateBps
                 }
                 sender.parameters = params
             }
@@ -860,11 +957,13 @@ class TellmeWebRtcEngine(
         iceObserverJob?.cancel()
         statsJob?.cancel()
         iceRestartJob?.cancel()
+        checkingWatchdogJob?.cancel()
         offerObserverJob = null
         answerObserverJob = null
         iceObserverJob = null
         statsJob = null
         iceRestartJob = null
+        checkingWatchdogJob = null
 
         networkCallback?.let { cb ->
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

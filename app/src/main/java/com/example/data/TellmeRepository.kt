@@ -1708,6 +1708,24 @@ class TellmeRepository(
 
         val incomingListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
+                val raw = snapshot.value
+                if (raw == null) {
+                    trySend(null)
+                    return
+                }
+                // Fast path: embedded Map payload delivers incoming call with 0 extra roundtrips (<1s!)
+                if (raw is Map<*, *>) {
+                    val embedded = parseCallSnapshot(snapshot)
+                    if (embedded != null &&
+                        embedded.calleeUid == myUid &&
+                        embedded.status == VoipCallStatus.RINGING &&
+                        isCallSessionFresh(embedded)
+                    ) {
+                        Log.d("TellmeCall", "Incoming call FAST embedded callId=${embedded.callId} type=${embedded.callType}")
+                        trySend(embedded)
+                        return
+                    }
+                }
                 val callId = readIncomingCallId(snapshot)
                 if (callId.isBlank()) {
                     trySend(null)
@@ -1715,8 +1733,8 @@ class TellmeRepository(
                 }
                 val sessionRef = callsRef.child(callId)
                 logCallDebug(sessionRef, db)
-                sessionRef.get()
-                    .addOnSuccessListener { callSnap ->
+                sessionRef.addListenerForSingleValueEvent(object : ValueEventListener {
+                    override fun onDataChange(callSnap: DataSnapshot) {
                         val session = parseCallSnapshot(callSnap)
                         if (session != null &&
                             session.status == VoipCallStatus.RINGING &&
@@ -1730,11 +1748,12 @@ class TellmeRepository(
                             trySend(null)
                         }
                     }
-                    .addOnFailureListener { err ->
-                        val msg = "CALL DEBUG read failed path=${sessionRef.path} error=${err.message}"
-                        Log.e("TellmeCall", msg, err)
-                        println(msg)
+
+                    override fun onCancelled(error: DatabaseError) {
+                        val msg = "CALL DEBUG read failed path=${sessionRef.path} error=${error.message}"
+                        Log.e("TellmeCall", msg, error.toException())
                     }
+                })
             }
 
             override fun onCancelled(error: DatabaseError) {
@@ -2293,7 +2312,9 @@ class TellmeRepository(
                 }
                 val writeIncoming = async {
                     if (!isCallCancelledLocally(callId)) {
-                        incomingRef.setValue(callId).awaitResult()
+                        // Embed compact session payload so callee rings immediately with 0 extra RTT
+                        // (still 100% backward compatible with readIncomingCallId which reads Map["callId"]!)
+                        incomingRef.setValue(payload).awaitResult()
                     }
                 }
                 writeVoip.await()

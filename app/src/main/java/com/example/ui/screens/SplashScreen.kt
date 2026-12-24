@@ -87,8 +87,8 @@ fun SplashScreen(modifier: Modifier = Modifier) {
 
     val logoRequest = remember(context) {
         ImageRequest.Builder(context)
-            .data(R.drawable.tellme_dove_icon_1797451215531)
-            .size(Size(512, 512))
+            .data(R.drawable.tellme_logo_wordmark)
+            .size(Size(960, 480))
             .crossfade(false)
             .build()
     }
@@ -108,38 +108,36 @@ fun SplashScreen(modifier: Modifier = Modifier) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Surface(
-                modifier = Modifier
-                    .size(136.dp)
-                    .scale(logoScale.value)
-                    .border(2.dp, TellmeThemeColors.borderGreen, CircleShape),
-                shape = CircleShape,
-                color = if (isDark) TellmeDarkSoftMint else TellmeSoftMintBg,
-                shadowElevation = 8.dp
-            ) {
+            if (isDark) {
                 AsyncImage(
                     model = logoRequest,
-                    contentDescription = stringResource(id = R.string.chat_dove_cd),
-                    contentScale = ContentScale.Crop,
+                    contentDescription = stringResource(id = R.string.app_name),
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier
-                        .fillMaxSize()
-                        .clip(CircleShape)
+                        .width(260.dp)
+                        .height(126.dp)
+                        .scale(logoScale.value)
                 )
+            } else {
+                Surface(
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+                    color = TellmeTealGreen,
+                    shadowElevation = 10.dp,
+                    modifier = Modifier.scale(logoScale.value)
+                ) {
+                    AsyncImage(
+                        model = logoRequest,
+                        contentDescription = stringResource(id = R.string.app_name),
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .padding(horizontal = 24.dp, vertical = 18.dp)
+                            .width(232.dp)
+                            .height(110.dp)
+                    )
+                }
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
-
-            Text(
-                text = stringResource(id = R.string.app_name),
-                style = MaterialTheme.typography.headlineMedium.copy(
-                    fontSize = 36.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.5).sp
-                ),
-                color = TellmeThemeColors.accentDarkOrMint
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(18.dp))
 
             Text(
                 text = stringResource(id = R.string.splash_subtitle),
@@ -155,13 +153,6 @@ fun SplashScreen(modifier: Modifier = Modifier) {
                 .alpha(contentAlpha.value),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                painter = painterResource(id = R.drawable.ic_dove_logo),
-                contentDescription = null,
-                tint = TellmeTealGreen,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
             Text(
                 text = stringResource(id = R.string.splash_footer),
                 style = MaterialTheme.typography.labelMedium.copy(

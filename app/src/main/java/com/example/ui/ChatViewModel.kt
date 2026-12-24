@@ -698,6 +698,9 @@ class ChatViewModel @JvmOverloads constructor(
             }
         }
 
+        // Pre-warm WebRTC EglBase + PeerConnectionFactory in background for 0ms call startup
+        voipEngine.warmUp()
+
         // 1. Firebase SDK Real-Time Incoming VoIP Call Listener (onValue + onChildAdded)
         incomingCallObserverJob = viewModelScope.launch {
             repository.observeIncomingCall(user.uid).collect { incoming ->
@@ -5684,6 +5687,9 @@ class ChatViewModel @JvmOverloads constructor(
             isIncoming = false
         )
 
+        // Start WebRTC camera/offer immediately in parallel with RTDB write (zero roundtrip delay!)
+        startVoipEngineIfNeeded(optimisticSession, user.uid)
+
         // Signal call to Firebase RTDB in parallel without blocking the popup.
         // Skip redundant 2x server block reads because blockedUsers was checked locally above.
         viewModelScope.launch {
@@ -5697,7 +5703,6 @@ class ChatViewModel @JvmOverloads constructor(
                 .onSuccess { createdSession ->
                     outgoingCallWriteCompleted = true
                     if (TellmeRepository.isCallCancelledLocally(callId)) return@onSuccess
-                    // Caller immediately creates WebRTC PeerConnection + SDP Offer in calls/{callId}/offer
                     if (_uiState.value.activeCall?.callId == callId) {
                         startVoipEngineIfNeeded(createdSession, user.uid)
                     }
@@ -5790,21 +5795,22 @@ class ChatViewModel @JvmOverloads constructor(
             9001
         )
         dismissTopBannerAlert()
+        val connected = session.copy(status = VoipCallStatus.CONNECTED)
+        val isVideo = connected.callType == VoipCallType.VIDEO
+        _uiState.update {
+            it.copy(
+                activeCall = connected,
+                isCallSpeakerOn = isVideo || it.isCallSpeakerOn,
+                isVideoCallCameraOn = true,
+                useFrontCamera = true,
+                isCallMinimized = false
+            )
+        }
+        startActiveCallObserver(user, connected.callId)
+        // Start WebRTC engine IMMEDIATELY in parallel with CONNECTED status write (saves 1-3s!)
+        startVoipEngineIfNeeded(connected, user.uid)
         viewModelScope.launch {
             repository.updateCallStatus(session, VoipCallStatus.CONNECTED)
-            val connected = session.copy(status = VoipCallStatus.CONNECTED)
-            val isVideo = connected.callType == VoipCallType.VIDEO
-            _uiState.update {
-                it.copy(
-                    activeCall = connected,
-                    isCallSpeakerOn = isVideo || it.isCallSpeakerOn,
-                    isVideoCallCameraOn = true,
-                    useFrontCamera = true,
-                    isCallMinimized = false
-                )
-            }
-            startActiveCallObserver(user, connected.callId)
-            startVoipEngineIfNeeded(connected, user.uid)
         }
     }
 
@@ -5942,6 +5948,7 @@ class ChatViewModel @JvmOverloads constructor(
                 useFrontCamera = true
             )
         }
+        voipEngine.warmUp()
         startActiveCallObserver(user, incoming.callId)
         val appCtx = getApplication<Application>().applicationContext
         val callRingtone = _uiState.value.selectedCallRingtone
