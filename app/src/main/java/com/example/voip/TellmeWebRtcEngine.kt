@@ -269,9 +269,19 @@ class TellmeWebRtcEngine(
     private var offerObserverJob: Job? = null
     private var answerObserverJob: Job? = null
     private var rtdbIceObserverJob: Job? = null
+    private var firestoreIceRetryJob: Job? = null
     private var backupTurnJob: Job? = null
     private var firestoreIceListener: ListenerRegistration? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+
+    private data class PendingLocalIce(
+        val gen: Long,
+        val callId: String,
+        val isCaller: Boolean,
+        val sdpMid: String?,
+        val sdpMLineIndex: Int,
+        val candidate: String
+    )
 
     // Per-call signaling tracking
     private val callGeneration = AtomicLong(0L)
@@ -282,10 +292,14 @@ class TellmeWebRtcEngine(
     private val offerProcessedByCallee = AtomicBoolean(false)
     private val answerProcessedByCaller = AtomicBoolean(false)
     private val usingBackupOpenRelay = AtomicBoolean(false)
+    private val firestoreCallDocReady = AtomicBoolean(false)
+    private val firestoreIceListenerActive = AtomicBoolean(false)
+    @Volatile private var firestoreReadyCallId: String? = null
     private val offerVersion = AtomicLong(0L)
     private val lastHandledOfferVersion = AtomicLong(0L)
     private val lastHandledAnswerVersion = AtomicLong(0L)
     private val pendingRemoteCandidates = mutableListOf<IceCandidate>()
+    private val pendingLocalFirestoreCandidates = mutableListOf<PendingLocalIce>()
     private val seenCandidateKeys = mutableSetOf<String>()
     private val seenRemoteTrackIds = mutableSetOf<String>()
 
@@ -474,10 +488,14 @@ class TellmeWebRtcEngine(
             offerProcessedByCallee.set(false)
             answerProcessedByCaller.set(false)
             usingBackupOpenRelay.set(false)
+            // Callee already received calls/{callId} from Firestore; caller waits for onCallDocumentReady or first snapshot/retry
+            firestoreCallDocReady.set(!isCaller || firestoreReadyCallId == callId)
+            firestoreIceListenerActive.set(false)
             offerVersion.set(0L)
             lastHandledOfferVersion.set(0L)
             lastHandledAnswerVersion.set(0L)
             synchronized(pendingRemoteCandidates) { pendingRemoteCandidates.clear() }
+            synchronized(pendingLocalFirestoreCandidates) { pendingLocalFirestoreCandidates.clear() }
             synchronized(seenCandidateKeys) { seenCandidateKeys.clear() }
             synchronized(seenRemoteTrackIds) { seenRemoteTrackIds.clear() }
             _iceConnected.value = false
@@ -492,7 +510,7 @@ class TellmeWebRtcEngine(
             configureAudioRouting(currentSpeakerOn)
 
             // Create the SINGLE PeerConnection for this call
-            val pc = createSinglePeerConnection(activeFactory, gen, callId) ?: return@execute
+            val pc = createSinglePeerConnection(activeFactory, gen, callId, isCaller) ?: return@execute
             peerConnection = pc
             val pcNum = pcCountForCall.incrementAndGet()
             Log.d(TAG, "PC_CREATED #$pcNum callId=$callId isCaller=$isCaller isVideo=$isVideoCall")
@@ -504,23 +522,46 @@ class TellmeWebRtcEngine(
                 createAndAttachLocalTracks(activeFactory, activeEgl, pc, callId, isCaller = true, forCalleeAfterOffer = false)
                 forceMediaTransceiversSendRecv(pc)
                 startSignalingObservers(scope, gen, callId)
-                startFirestoreIceObserver(gen, callId)
+                startFirestoreIceObserver(gen, callId, isCaller)
                 createAndSendOffer(gen, callId, iceRestart = false)
             } else {
                 // CALLEE STRICT ORDER:
                 // create PC -> receive offer -> setRemoteDescription(offer) -> create local tracks -> attach/addTrack -> createAnswer -> setLocalDescription -> send answer
                 startSignalingObservers(scope, gen, callId)
-                startFirestoreIceObserver(gen, callId)
+                startFirestoreIceObserver(gen, callId, isCaller)
             }
 
             scheduleBackupOpenRelayFallback(scope, gen, callId)
         }
     }
 
+    /**
+     * Called by ChatViewModel as soon as Firestore confirms calls/{callId} exists.
+     * Flushes any early caller host/LAN ICE candidates buffered while the call doc was being created
+     * and guarantees the Firestore remote candidate listener is actively attached.
+     */
+    fun onCallDocumentReady(callId: String) {
+        if (activeCallId != callId) return
+        firestoreReadyCallId = callId
+        val gen = callGeneration.get()
+        val isCaller = isCallerRole
+        if (firestoreCallDocReady.compareAndSet(false, true)) {
+            Log.d(TAG, "CALL_DOC_READY callId=$callId isCaller=$isCaller -> flushing local ICE candidates")
+        }
+        flushPendingLocalFirestoreCandidates(gen)
+        if (!firestoreIceListenerActive.get()) {
+            Log.d(TAG, "CALL_DOC_READY callId=$callId -> re-attaching Firestore ICE listener")
+            firestoreIceRetryJob?.cancel()
+            firestoreIceRetryJob = null
+            startFirestoreIceObserver(gen, callId, isCaller, attempt = 0)
+        }
+    }
+
     private fun createSinglePeerConnection(
         activeFactory: PeerConnectionFactory,
         gen: Long,
-        callId: String
+        callId: String,
+        isCaller: Boolean
     ): PeerConnection? {
         return activeFactory.createPeerConnection(
             buildRtcConfig(includeBackupOpenRelay = false),
@@ -578,21 +619,27 @@ class TellmeWebRtcEngine(
 
                 override fun onIceCandidate(candidate: IceCandidate?) {
                     if (candidate == null || callGeneration.get() != gen) return
+                    val candSdp = candidate.sdp.orEmpty()
+                    if (candSdp.isBlank()) return
                     // Trickle ICE: never filter host/srflx/relay
+                    Log.d(
+                        TAG,
+                        "ICE_LOCAL_GENERATED callId=$callId isCaller=$isCaller mid=${candidate.sdpMid} idx=${candidate.sdpMLineIndex} len=${candSdp.length}"
+                    )
                     repository.pushIceCandidate(
                         callId = callId,
-                        isCaller = isCallerRole,
+                        isCaller = isCaller,
                         sdpMid = candidate.sdpMid,
                         sdpMLineIndex = candidate.sdpMLineIndex,
-                        candidate = candidate.sdp
+                        candidate = candSdp
                     )
-                    pushIceCandidateToFirestore(
+                    enqueueOrPushIceCandidateToFirestore(
                         gen = gen,
                         callId = callId,
-                        isCaller = isCallerRole,
+                        isCaller = isCaller,
                         sdpMid = candidate.sdpMid,
                         sdpMLineIndex = candidate.sdpMLineIndex,
-                        candidate = candidate.sdp
+                        candidate = candSdp
                     )
                 }
 
@@ -961,34 +1008,52 @@ class TellmeWebRtcEngine(
 
     private fun handleIncomingRemoteCandidate(gen: Long, sdpMid: String, sdpMLineIndex: Int, candidateSdp: String) {
         if (candidateSdp.isBlank() || callGeneration.get() != gen) return
-        val fingerprint = "$sdpMid|$sdpMLineIndex|$candidateSdp"
+        val normalizedMid = sdpMid.trim().takeIf { it.isNotBlank() }
+        val fingerprint = "${normalizedMid.orEmpty()}|$sdpMLineIndex|$candidateSdp"
         synchronized(seenCandidateKeys) {
             if (!seenCandidateKeys.add(fingerprint)) return
         }
-        val candidate = IceCandidate(sdpMid, sdpMLineIndex, candidateSdp)
+        val candidate = IceCandidate(normalizedMid, sdpMLineIndex, candidateSdp)
         signalingExecutor.execute {
             if (callGeneration.get() != gen) return@execute
-            if (remoteDescApplied.get()) {
-                runCatching { peerConnection?.addIceCandidate(candidate) }
-                    .onFailure { err -> Log.w(TAG, "addIceCandidate failed: ${err.message}") }
+            val pc = peerConnection
+            val hasRemoteDesc = remoteDescApplied.get() && pc?.remoteDescription != null
+            if (hasRemoteDesc && pc != null) {
+                val ok = runCatching { pc.addIceCandidate(candidate) }
+                    .onFailure { err -> Log.w(TAG, "ICE_ADD_ERROR mid=$normalizedMid idx=$sdpMLineIndex err=${err.message}") }
+                    .getOrDefault(false)
+                if (ok) {
+                    Log.d(TAG, "ICE_ADD_OK mid=$normalizedMid idx=$sdpMLineIndex iceState=${pc.iceConnectionState()}")
+                } else {
+                    Log.w(TAG, "ICE_ADD_FALSE mid=$normalizedMid idx=$sdpMLineIndex cand=${candidateSdp.take(64)}")
+                }
             } else {
                 synchronized(pendingRemoteCandidates) {
                     pendingRemoteCandidates.add(candidate)
+                    Log.d(TAG, "ICE_BUFFERED count=${pendingRemoteCandidates.size} mid=$normalizedMid idx=$sdpMLineIndex")
                 }
             }
         }
     }
 
     private fun drainPendingCandidates() {
+        val pc = peerConnection ?: return
+        if (pc.remoteDescription == null) return
         val copy: List<IceCandidate>
         synchronized(pendingRemoteCandidates) {
+            if (pendingRemoteCandidates.isEmpty()) return
             copy = pendingRemoteCandidates.toList()
             pendingRemoteCandidates.clear()
         }
+        var okCount = 0
         copy.forEach { cand ->
-            runCatching { peerConnection?.addIceCandidate(cand) }
-                .onFailure { err -> Log.w(TAG, "drain addIceCandidate failed: ${err.message}") }
+            val ok = runCatching { pc.addIceCandidate(cand) }
+                .onFailure { err -> Log.w(TAG, "ICE_DRAIN_ERROR mid=${cand.sdpMid} idx=${cand.sdpMLineIndex} err=${err.message}") }
+                .getOrDefault(false)
+            if (ok) okCount++
+            else Log.w(TAG, "ICE_DRAIN_FALSE mid=${cand.sdpMid} idx=${cand.sdpMLineIndex} cand=${cand.sdp.take(64)}")
         }
+        Log.d(TAG, "ICE_DRAIN_DONE flushed=$okCount/${copy.size} iceState=${pc.iceConnectionState()}")
     }
 
     private fun startSignalingObservers(scope: CoroutineScope, gen: Long, callId: String) {
@@ -1027,6 +1092,51 @@ class TellmeWebRtcEngine(
         }
     }
 
+    private fun enqueueOrPushIceCandidateToFirestore(
+        gen: Long,
+        callId: String,
+        isCaller: Boolean,
+        sdpMid: String?,
+        sdpMLineIndex: Int,
+        candidate: String
+    ) {
+        if (candidate.isBlank() || callGeneration.get() != gen) return
+        if (!firestoreCallDocReady.get()) {
+            synchronized(pendingLocalFirestoreCandidates) {
+                pendingLocalFirestoreCandidates.add(
+                    PendingLocalIce(gen, callId, isCaller, sdpMid, sdpMLineIndex, candidate)
+                )
+            }
+            Log.d(TAG, "ICE_LOCAL_QUEUED_FOR_FIRESTORE callId=$callId isCaller=$isCaller idx=$sdpMLineIndex")
+            return
+        }
+        pushIceCandidateToFirestore(gen, callId, isCaller, sdpMid, sdpMLineIndex, candidate, attempt = 0, removeFromQueueOnSuccess = false)
+    }
+
+    private fun flushPendingLocalFirestoreCandidates(gen: Long) {
+        val copy: List<PendingLocalIce>
+        synchronized(pendingLocalFirestoreCandidates) {
+            if (pendingLocalFirestoreCandidates.isEmpty()) return
+            copy = pendingLocalFirestoreCandidates.toList()
+            pendingLocalFirestoreCandidates.clear()
+        }
+        Log.d(TAG, "ICE_LOCAL_FLUSH count=${copy.size}")
+        copy.forEach { item ->
+            if (item.gen == gen) {
+                pushIceCandidateToFirestore(
+                    gen = item.gen,
+                    callId = item.callId,
+                    isCaller = item.isCaller,
+                    sdpMid = item.sdpMid,
+                    sdpMLineIndex = item.sdpMLineIndex,
+                    candidate = item.candidate,
+                    attempt = 0,
+                    removeFromQueueOnSuccess = false
+                )
+            }
+        }
+    }
+
     private fun pushIceCandidateToFirestore(
         gen: Long,
         callId: String,
@@ -1034,67 +1144,129 @@ class TellmeWebRtcEngine(
         sdpMid: String?,
         sdpMLineIndex: Int,
         candidate: String,
-        attempt: Int = 0
+        attempt: Int = 0,
+        removeFromQueueOnSuccess: Boolean = false
     ) {
-        val fs = firestoreOrNull() ?: return
+        if (candidate.isBlank() || callGeneration.get() != gen) return
+        val fs = firestoreOrNull() ?: run {
+            Log.w(TAG, "pushIceCandidateToFirestore skipped: Firestore null callId=$callId")
+            return
+        }
         val bucket = if (isCaller) "callerCandidates" else "calleeCandidates"
         val doc = hashMapOf<String, Any>(
             "sdpMid" to (sdpMid ?: ""),
             "sdpMLineIndex" to sdpMLineIndex,
             "candidate" to candidate,
+            "sdp" to candidate,
             "createdAt" to System.currentTimeMillis()
         )
         runCatching {
             fs.collection("calls").document(callId).collection(bucket).add(doc)
+                .addOnSuccessListener {
+                    if (callGeneration.get() != gen) return@addOnSuccessListener
+                    if (firestoreCallDocReady.compareAndSet(false, true)) {
+                        flushPendingLocalFirestoreCandidates(gen)
+                    }
+                    if (removeFromQueueOnSuccess) {
+                        synchronized(pendingLocalFirestoreCandidates) {
+                            pendingLocalFirestoreCandidates.removeAll {
+                                it.gen == gen && it.candidate == candidate && it.sdpMLineIndex == sdpMLineIndex
+                            }
+                        }
+                    }
+                    Log.d(TAG, "ICE_SENT_FIRESTORE_OK calls/$callId/$bucket idx=$sdpMLineIndex mid=${sdpMid.orEmpty()}")
+                }
                 .addOnFailureListener { err ->
-                    val isPerm = err.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true
-                    if (isPerm && attempt < 3 && callGeneration.get() == gen) {
+                    val code = (err as? FirebaseFirestoreException)?.code
+                    val retryable = code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                        code == FirebaseFirestoreException.Code.NOT_FOUND ||
+                        code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                        code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
+                        code == FirebaseFirestoreException.Code.ABORTED ||
+                        err.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true
+                    Log.w(TAG, "ICE_SENT_FIRESTORE_FAIL calls/$callId/$bucket attempt=$attempt code=$code msg=${err.message}")
+                    if (retryable && attempt < 12 && callGeneration.get() == gen) {
+                        val backoffMs = ((attempt + 1) * 350L).coerceAtMost(2000L)
                         activeScope?.launch(Dispatchers.IO) {
-                            delay((attempt + 1) * 450L)
+                            delay(backoffMs)
                             if (callGeneration.get() == gen) {
-                                pushIceCandidateToFirestore(gen, callId, isCaller, sdpMid, sdpMLineIndex, candidate, attempt + 1)
+                                pushIceCandidateToFirestore(gen, callId, isCaller, sdpMid, sdpMLineIndex, candidate, attempt + 1, removeFromQueueOnSuccess)
                             }
                         }
                     }
                 }
+        }.onFailure { err ->
+            Log.e(TAG, "ICE_SENT_FIRESTORE_EXC calls/$callId/$bucket: ${err.message}", err)
         }
     }
 
-    private fun startFirestoreIceObserver(gen: Long, callId: String, attempt: Int = 0) {
+    private fun startFirestoreIceObserver(gen: Long, callId: String, isCaller: Boolean, attempt: Int = 0) {
+        if (callGeneration.get() != gen) return
         firestoreIceListener?.remove()
         firestoreIceListener = null
-        val fs = firestoreOrNull() ?: return
-        val bucket = if (!isCallerRole) "callerCandidates" else "calleeCandidates"
+        firestoreIceListenerActive.set(false)
+        val fs = firestoreOrNull() ?: run {
+            Log.w(TAG, "startFirestoreIceObserver skipped: Firestore null callId=$callId")
+            return
+        }
+        // Opposite bucket: Caller listens calleeCandidates, Callee listens callerCandidates
+        val bucket = if (isCaller) "calleeCandidates" else "callerCandidates"
+        Log.d(TAG, "ICE_LISTEN_ATTACH calls/$callId/$bucket isCaller=$isCaller attempt=$attempt")
         runCatching {
-            firestoreIceListener = fs.collection("calls").document(callId).collection(bucket)
+            val reg = fs.collection("calls").document(callId).collection(bucket)
                 .addSnapshotListener { snapshot, error ->
+                    if (callGeneration.get() != gen) return@addSnapshotListener
                     if (error != null) {
-                        val isPerm = error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
-                        if (isPerm && attempt < 4 && callGeneration.get() == gen) {
+                        firestoreIceListenerActive.set(false)
+                        val code = error.code
+                        val retryable = code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                            code == FirebaseFirestoreException.Code.NOT_FOUND ||
+                            code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                            code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
+                            code == FirebaseFirestoreException.Code.ABORTED
+                        Log.w(TAG, "ICE_LISTEN_ERROR calls/$callId/$bucket attempt=$attempt code=$code msg=${error.message}")
+                        if (retryable && attempt < 20 && callGeneration.get() == gen) {
                             firestoreIceListener?.remove()
                             firestoreIceListener = null
-                            activeScope?.launch(Dispatchers.IO) {
-                                delay((attempt + 1) * 450L)
+                            val backoffMs = ((attempt + 1) * 400L).coerceAtMost(2000L)
+                            firestoreIceRetryJob?.cancel()
+                            firestoreIceRetryJob = activeScope?.launch(Dispatchers.IO) {
+                                delay(backoffMs)
                                 if (callGeneration.get() == gen) {
-                                    startFirestoreIceObserver(gen, callId, attempt + 1)
+                                    startFirestoreIceObserver(gen, callId, isCaller, attempt + 1)
                                 }
                             }
                         }
                         return@addSnapshotListener
                     }
-                    if (callGeneration.get() != gen || snapshot == null) return@addSnapshotListener
+                    if (snapshot == null) return@addSnapshotListener
+                    firestoreIceListenerActive.set(true)
+                    if (firestoreCallDocReady.compareAndSet(false, true)) {
+                        flushPendingLocalFirestoreCandidates(gen)
+                    }
                     for (change in snapshot.documentChanges) {
                         if (change.type == DocumentChange.Type.ADDED) {
                             val d = change.document
+                            val candSdp = d.getString("candidate").orEmpty().ifBlank {
+                                d.getString("sdp").orEmpty()
+                            }
+                            val sdpMid = d.getString("sdpMid").orEmpty()
+                            val sdpMLineIndex = (d.get("sdpMLineIndex") as? Number)?.toInt() ?: 0
+                            Log.d(TAG, "ICE_RECV_FIRESTORE calls/$callId/$bucket mid=$sdpMid idx=$sdpMLineIndex len=${candSdp.length}")
                             handleIncomingRemoteCandidate(
                                 gen = gen,
-                                sdpMid = d.getString("sdpMid").orEmpty(),
-                                sdpMLineIndex = (d.getLong("sdpMLineIndex") ?: 0L).toInt(),
-                                candidateSdp = d.getString("candidate").orEmpty()
+                                sdpMid = sdpMid,
+                                sdpMLineIndex = sdpMLineIndex,
+                                candidateSdp = candSdp
                             )
                         }
                     }
                 }
+            firestoreIceListener = reg
+            firestoreIceListenerActive.set(true)
+        }.onFailure { err ->
+            firestoreIceListenerActive.set(false)
+            Log.e(TAG, "ICE_LISTEN_EXC calls/$callId/$bucket: ${err.message}", err)
         }
     }
 
@@ -1229,7 +1401,12 @@ class TellmeWebRtcEngine(
         offerObserverJob?.cancel(); offerObserverJob = null
         answerObserverJob?.cancel(); answerObserverJob = null
         rtdbIceObserverJob?.cancel(); rtdbIceObserverJob = null
+        firestoreIceRetryJob?.cancel(); firestoreIceRetryJob = null
         backupTurnJob?.cancel(); backupTurnJob = null
+        firestoreIceListenerActive.set(false)
+        firestoreCallDocReady.set(false)
+        firestoreReadyCallId = null
+        synchronized(pendingLocalFirestoreCandidates) { pendingLocalFirestoreCandidates.clear() }
         runCatching { firestoreIceListener?.remove() }
         firestoreIceListener = null
 

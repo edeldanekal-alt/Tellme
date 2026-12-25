@@ -5832,6 +5832,7 @@ class ChatViewModel @JvmOverloads constructor(
                     if (TellmeRepository.isCallCancelledLocally(callId)) return@onSuccess
                     if (_uiState.value.activeCall?.callId == callId) {
                         startVoipEngineIfNeeded(createdSession, user.uid)
+                        voipEngine.onCallDocumentReady(createdSession.callId)
                     }
                     if (_uiState.value.activeCall?.callId == callId &&
                         _uiState.value.activeCall?.status == VoipCallStatus.RINGING

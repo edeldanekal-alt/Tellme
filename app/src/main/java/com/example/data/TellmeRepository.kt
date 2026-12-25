@@ -26,6 +26,7 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -2913,7 +2914,7 @@ class TellmeRepository(
                 val fsJob = async {
                     if (fs != null) {
                         var lastErr: Throwable? = null
-                        for (attempt in 0..3) {
+                        for (attempt in 0..8) {
                             val res = runCatching {
                                 fs.collection(CALLS_COLLECTION).document(callId).update("offer", fsOfferMap).awaitResult()
                             }
@@ -2924,9 +2925,11 @@ class TellmeRepository(
                             lastErr = res.exceptionOrNull()
                             val msg = lastErr?.message.orEmpty()
                             val retryable = msg.contains("NOT_FOUND", ignoreCase = true) ||
-                                msg.contains("PERMISSION_DENIED", ignoreCase = true)
-                            if (!retryable || attempt == 3) break
-                            kotlinx.coroutines.delay((attempt + 1) * 400L)
+                                msg.contains("PERMISSION_DENIED", ignoreCase = true) ||
+                                msg.contains("UNAVAILABLE", ignoreCase = true) ||
+                                msg.contains("ABORTED", ignoreCase = true)
+                            if (!retryable || attempt == 8) break
+                            kotlinx.coroutines.delay(((attempt + 1) * 350L).coerceAtMost(1500L))
                         }
                         if (lastErr != null) {
                             Log.w("TellmeWebRTC", "saveCallOffer Firestore failed callId=$callId: ${lastErr.message}")
@@ -2969,10 +2972,31 @@ class TellmeRepository(
         ref?.addValueEventListener(listener)
 
         var fsReg: ListenerRegistration? = null
-        if (fs != null) {
+        var fsClosed = false
+        fun attachOfferFs(attempt: Int) {
+            if (fs == null || fsClosed) return
+            fsReg?.remove()
             fsReg = fs.collection(CALLS_COLLECTION).document(callId)
                 .addSnapshotListener { doc, error ->
-                    if (error != null || doc == null || !doc.exists()) return@addSnapshotListener
+                    if (fsClosed) return@addSnapshotListener
+                    if (error != null) {
+                        val code = error.code
+                        val retryable = code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                            code == com.google.firebase.firestore.FirebaseFirestoreException.Code.NOT_FOUND ||
+                            code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAVAILABLE ||
+                            code == com.google.firebase.firestore.FirebaseFirestoreException.Code.ABORTED
+                        Log.w("TellmeWebRTC", "observeCallOffer Firestore error callId=$callId attempt=$attempt code=$code msg=${error.message}")
+                        if (retryable && attempt < 15) {
+                            fsReg?.remove()
+                            fsReg = null
+                            launch {
+                                kotlinx.coroutines.delay(((attempt + 1) * 400L).coerceAtMost(2000L))
+                                if (!fsClosed) attachOfferFs(attempt + 1)
+                            }
+                        }
+                        return@addSnapshotListener
+                    }
+                    if (doc == null || !doc.exists()) return@addSnapshotListener
                     val offer = doc.get("offer") as? Map<*, *> ?: return@addSnapshotListener
                     val type = offer["type"]?.toString().orEmpty()
                     val sdp = offer["sdp"]?.toString().orEmpty()
@@ -2982,7 +3006,9 @@ class TellmeRepository(
                     }
                 }
         }
+        attachOfferFs(0)
         awaitClose {
+            fsClosed = true
             runCatching { ref?.removeEventListener(listener) }
             runCatching { fsReg?.remove() }
         }
@@ -3022,7 +3048,7 @@ class TellmeRepository(
                 val fsJob = async {
                     if (fs != null) {
                         var lastErr: Throwable? = null
-                        for (attempt in 0..3) {
+                        for (attempt in 0..8) {
                             val res = runCatching {
                                 fs.collection(CALLS_COLLECTION).document(callId).update("answer", fsAnswerMap).awaitResult()
                             }
@@ -3033,9 +3059,11 @@ class TellmeRepository(
                             lastErr = res.exceptionOrNull()
                             val msg = lastErr?.message.orEmpty()
                             val retryable = msg.contains("NOT_FOUND", ignoreCase = true) ||
-                                msg.contains("PERMISSION_DENIED", ignoreCase = true)
-                            if (!retryable || attempt == 3) break
-                            kotlinx.coroutines.delay((attempt + 1) * 400L)
+                                msg.contains("PERMISSION_DENIED", ignoreCase = true) ||
+                                msg.contains("UNAVAILABLE", ignoreCase = true) ||
+                                msg.contains("ABORTED", ignoreCase = true)
+                            if (!retryable || attempt == 8) break
+                            kotlinx.coroutines.delay(((attempt + 1) * 350L).coerceAtMost(1500L))
                         }
                         if (lastErr != null) {
                             Log.w("TellmeWebRTC", "saveCallAnswer Firestore failed callId=$callId: ${lastErr.message}")
@@ -3078,10 +3106,31 @@ class TellmeRepository(
         ref?.addValueEventListener(listener)
 
         var fsReg: ListenerRegistration? = null
-        if (fs != null) {
+        var fsClosed = false
+        fun attachAnswerFs(attempt: Int) {
+            if (fs == null || fsClosed) return
+            fsReg?.remove()
             fsReg = fs.collection(CALLS_COLLECTION).document(callId)
                 .addSnapshotListener { doc, error ->
-                    if (error != null || doc == null || !doc.exists()) return@addSnapshotListener
+                    if (fsClosed) return@addSnapshotListener
+                    if (error != null) {
+                        val code = error.code
+                        val retryable = code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                            code == com.google.firebase.firestore.FirebaseFirestoreException.Code.NOT_FOUND ||
+                            code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAVAILABLE ||
+                            code == com.google.firebase.firestore.FirebaseFirestoreException.Code.ABORTED
+                        Log.w("TellmeWebRTC", "observeCallAnswer Firestore error callId=$callId attempt=$attempt code=$code msg=${error.message}")
+                        if (retryable && attempt < 15) {
+                            fsReg?.remove()
+                            fsReg = null
+                            launch {
+                                kotlinx.coroutines.delay(((attempt + 1) * 400L).coerceAtMost(2000L))
+                                if (!fsClosed) attachAnswerFs(attempt + 1)
+                            }
+                        }
+                        return@addSnapshotListener
+                    }
+                    if (doc == null || !doc.exists()) return@addSnapshotListener
                     val answer = doc.get("answer") as? Map<*, *> ?: return@addSnapshotListener
                     val type = answer["type"]?.toString().orEmpty()
                     val sdp = answer["sdp"]?.toString().orEmpty()
@@ -3091,7 +3140,9 @@ class TellmeRepository(
                     }
                 }
         }
+        attachAnswerFs(0)
         awaitClose {
+            fsClosed = true
             runCatching { ref?.removeEventListener(listener) }
             runCatching { fsReg?.remove() }
         }
