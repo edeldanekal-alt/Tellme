@@ -26,8 +26,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -198,6 +200,16 @@ class TellmeBackgroundSyncService : Service() {
             // Keep FCM token fresh while background service starts
             launch {
                 repository.refreshAndSaveUserFcmToken(uid)
+            }
+
+            // Update lastSeen every 1 minute while app runs in background
+            launch {
+                while (isActive) {
+                    delay(60_000L)
+                    runCatching {
+                        repository.touchPresenceLastSeen(uid, isOnline = false)
+                    }
+                }
             }
 
             // 1. Incoming calls while idle / screen off

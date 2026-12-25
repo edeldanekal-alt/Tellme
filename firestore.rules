@@ -17,6 +17,7 @@ service cloud.firestore {
         && data.callerId == request.auth.uid
         && data.calleeId != request.auth.uid
         && data.status == 'ringing'
+        && (!('isRinging' in data) || data.isRinging is bool)
         && (!('callId' in data) || isNonEmptyString(data.callId))
         && (!('roomId' in data) || data.roomId is string)
         && (!('callerName' in data) || data.callerName is string)
@@ -40,7 +41,10 @@ service cloud.firestore {
         && nextData.callerId == existingData.callerId
         && nextData.calleeId == existingData.calleeId
         && nextData.status in ['ringing', 'connected', 'ended', 'declined']
-        && (!('endReason' in nextData) || nextData.endReason is string);
+        && (!('isRinging' in nextData) || nextData.isRinging is bool)
+        && (!('endReason' in nextData) || nextData.endReason is string)
+        && (!('offer' in nextData) || nextData.offer is map)
+        && (!('answer' in nextData) || nextData.answer is map);
     }
 
     function isValidIceCandidate(data) {
@@ -51,6 +55,23 @@ service cloud.firestore {
         && (!('createdAt' in data) || data.createdAt is int || data.createdAt is float);
     }
 
+    function isValidPresenceWrite(data) {
+      return isSignedIn()
+        && (!('isOnline' in data) || data.isOnline is bool)
+        && (!('stealthMode' in data) || data.stealthMode is bool)
+        && (!('lastSeen' in data) || (data.lastSeen is timestamp && data.lastSeen <= request.time));
+    }
+
+    match /users/{uid} {
+      // Any signed-in user can read other users' online/lastSeen presence
+      allow read: if isSignedIn();
+      // Only the owner can update their own presence document
+      allow create, update: if isSignedIn()
+        && request.auth.uid == uid
+        && isValidPresenceWrite(request.resource.data);
+      allow delete: if false;
+    }
+
     match /calls/{callId} {
       // Allow any signed-in participant (caller or callee) to read and listen for incoming calls
       allow read: if isCallParticipant(resource.data);
@@ -58,7 +79,7 @@ service cloud.firestore {
       // Allow signed-in caller to create a ringing call targeting a real callee UID
       allow create: if isValidCallCreate(request.resource.data);
 
-      // Allow caller or callee to update call status (connected / ended / declined) without hijacking callerId/calleeId
+      // Allow caller or callee to update call status, isRinging, SDP offer/answer without hijacking callerId/calleeId
       allow update: if isValidCallUpdate(resource.data, request.resource.data);
 
       allow delete: if false;

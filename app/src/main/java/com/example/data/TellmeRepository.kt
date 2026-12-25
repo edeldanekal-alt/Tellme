@@ -61,9 +61,14 @@ class TellmeRepository(
         const val CHAT_ENDPOINT = "$BASE_URL/chat-umum.json"
         const val NO_CONNECTION_TEXT = "No connection"
         const val CALLS_COLLECTION = "calls"
+        const val USERS_COLLECTION = "users"
         const val FIELD_CALLER_ID = "callerId"
         const val FIELD_CALLEE_ID = "calleeId"
         const val FIELD_STATUS = "status"
+        const val FIELD_IS_RINGING = "isRinging"
+        const val FIELD_IS_ONLINE = "isOnline"
+        const val FIELD_LAST_SEEN = "lastSeen"
+        const val FIELD_STEALTH_MODE = "stealthMode"
         const val STATUS_RINGING = "ringing"
         const val STATUS_CONNECTED = "connected"
         const val STATUS_ENDED = "ended"
@@ -643,16 +648,146 @@ class TellmeRepository(
         stealthMode: Boolean
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            val updates = hashMapOf<String, Any?>(
-                "isOnline" to isOnline,
-                "stealthMode" to stealthMode,
-                "lastSeen" to System.currentTimeMillis()
+            val nowMs = System.currentTimeMillis()
+            val rtdbUpdates = hashMapOf<String, Any?>(
+                FIELD_IS_ONLINE to isOnline,
+                FIELD_STEALTH_MODE to stealthMode,
+                FIELD_LAST_SEEN to nowMs
             )
-            requireDatabase().getReference("users").child(uid).updateChildren(updates).awaitResult()
+            val userRef = requireDatabase().getReference("users").child(uid)
+            userRef.updateChildren(rtdbUpdates).awaitResult()
+            if (isOnline) {
+                runCatching {
+                    userRef.onDisconnect().updateChildren(
+                        mapOf(
+                            FIELD_IS_ONLINE to false,
+                            FIELD_LAST_SEEN to ServerValue.TIMESTAMP
+                        )
+                    )
+                }
+            }
+            val fs = firestoreOrNull()
+            if (fs != null && uid.isNotBlank()) {
+                val fsUpdates = hashMapOf<String, Any>(
+                    FIELD_IS_ONLINE to isOnline,
+                    FIELD_STEALTH_MODE to stealthMode,
+                    FIELD_LAST_SEEN to FieldValue.serverTimestamp()
+                )
+                runCatching {
+                    fs.collection(USERS_COLLECTION).document(uid)
+                        .set(fsUpdates, SetOptions.merge())
+                        .awaitResult()
+                }.onFailure { err ->
+                    Log.w("TellmePresence", "Firestore presence update failed uid=$uid: ${err.message}")
+                }
+            }
             invalidateProfileCache(uid)
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    suspend fun touchPresenceLastSeen(uid: String, isOnline: Boolean) = withContext(Dispatchers.IO) {
+        if (uid.isBlank()) return@withContext
+        val nowMs = System.currentTimeMillis()
+        runCatching {
+            databaseOrNull()?.getReference("users")?.child(uid)?.updateChildren(
+                mapOf(
+                    FIELD_IS_ONLINE to isOnline,
+                    FIELD_LAST_SEEN to nowMs
+                )
+            )
+        }
+        val fs = firestoreOrNull()
+        if (fs != null) {
+            runCatching {
+                fs.collection(USERS_COLLECTION).document(uid).set(
+                    hashMapOf<String, Any>(
+                        FIELD_IS_ONLINE to isOnline,
+                        FIELD_LAST_SEEN to FieldValue.serverTimestamp()
+                    ),
+                    SetOptions.merge()
+                )
+            }.onFailure { err ->
+                Log.w("TellmePresence", "touchPresenceLastSeen failed uid=$uid: ${err.message}")
+            }
+        }
+    }
+
+    data class UserPresence(
+        val isOnline: Boolean = false,
+        val stealthMode: Boolean = false,
+        val lastSeen: Long = 0L
+    )
+
+    fun observeUsersPresence(uids: List<String>): Flow<Map<String, UserPresence>> = callbackFlow {
+        val cleanUids = uids.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (cleanUids.isEmpty()) {
+            trySend(emptyMap())
+            close()
+            return@callbackFlow
+        }
+        val stateMap = ConcurrentHashMap<String, UserPresence>()
+        val fsRegs = mutableListOf<ListenerRegistration>()
+        val rtdbRefs = mutableListOf<Pair<DatabaseReference, ValueEventListener>>()
+        val fs = firestoreOrNull()
+        val db = databaseOrNull()
+
+        cleanUids.forEach { targetUid ->
+            if (fs != null) {
+                val reg = fs.collection(USERS_COLLECTION).document(targetUid)
+                    .addSnapshotListener { doc, error ->
+                        if (error != null || doc == null || !doc.exists()) return@addSnapshotListener
+                        val data = doc.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) ?: return@addSnapshotListener
+                        val online = data[FIELD_IS_ONLINE] as? Boolean ?: false
+                        val stealth = data[FIELD_STEALTH_MODE] as? Boolean ?: false
+                        val rawLastSeen = data[FIELD_LAST_SEEN]
+                        val lastSeenMs = when (rawLastSeen) {
+                            is com.google.firebase.Timestamp -> rawLastSeen.toDate().time
+                            is Number -> rawLastSeen.toLong()
+                            else -> rawLastSeen?.toString()?.toLongOrNull() ?: 0L
+                        }
+                        val prev = stateMap[targetUid]
+                        val merged = UserPresence(
+                            isOnline = online,
+                            stealthMode = stealth,
+                            lastSeen = if (lastSeenMs > 0L) lastSeenMs else (prev?.lastSeen ?: 0L)
+                        )
+                        stateMap[targetUid] = merged
+                        trySend(HashMap(stateMap))
+                    }
+                fsRegs.add(reg)
+            }
+            if (db != null) {
+                val ref = db.getReference("users").child(targetUid)
+                val listener = object : ValueEventListener {
+                    override fun onDataChange(snapshot: DataSnapshot) {
+                        if (!snapshot.exists()) return
+                        val online = snapshot.readBool(FIELD_IS_ONLINE, false)
+                        val stealth = snapshot.readBool(FIELD_STEALTH_MODE, false)
+                        val lastSeenMs = snapshot.readLong(FIELD_LAST_SEEN, 0L)
+                        val prev = stateMap[targetUid]
+                        val useRtdb = prev == null || lastSeenMs >= prev.lastSeen
+                        val merged = UserPresence(
+                            isOnline = if (useRtdb) online else prev.isOnline,
+                            stealthMode = if (useRtdb) stealth else prev.stealthMode,
+                            lastSeen = maxOf(lastSeenMs, prev?.lastSeen ?: 0L)
+                        )
+                        stateMap[targetUid] = merged
+                        trySend(HashMap(stateMap))
+                    }
+
+                    override fun onCancelled(error: DatabaseError) = Unit
+                }
+                ref.addValueEventListener(listener)
+                rtdbRefs.add(ref to listener)
+            }
+        }
+
+        awaitClose {
+            fsRegs.forEach { runCatching { it.remove() } }
+            rtdbRefs.forEach { (ref, listener) -> runCatching { ref.removeEventListener(listener) } }
         }
     }
 
@@ -1740,6 +1875,7 @@ class TellmeRepository(
             ?: 0L
         val createdAtVal = serverTsMs.takeIf { it > 0L } ?: localCreatedAt
         val endReason = data["endReason"]?.toString().orEmpty()
+        val isRinging = data[FIELD_IS_RINGING] as? Boolean ?: false
 
         return VoipCallSession(
             callId = callId,
@@ -1754,7 +1890,8 @@ class TellmeRepository(
             callType = VoipCallType.fromWire(typeRaw),
             status = VoipCallStatus.fromWire(statusRaw),
             createdAt = createdAtVal,
-            endReason = endReason
+            endReason = endReason,
+            isRinging = isRinging
         )
     }
 
@@ -2367,6 +2504,7 @@ class TellmeRepository(
         val localCreatedAt = snapshot.readLong("createdAt", 0L)
         val createdAtVal = serverCreatedAt.takeIf { it > 0L } ?: localCreatedAt
         val endReason = snapshot.readStr("endReason")
+        val isRinging = snapshot.readBool(FIELD_IS_RINGING, false)
 
         return VoipCallSession(
             callId = callId,
@@ -2383,7 +2521,8 @@ class TellmeRepository(
             callType = VoipCallType.fromWire(typeRaw),
             status = VoipCallStatus.fromWire(statusRaw),
             createdAt = createdAtVal,
-            endReason = endReason
+            endReason = endReason,
+            isRinging = isRinging
         )
     }
 
@@ -2466,6 +2605,7 @@ class TellmeRepository(
                 "type" to session.callType.name,
                 "callType" to session.callType.name,
                 FIELD_STATUS to STATUS_RINGING,
+                FIELD_IS_RINGING to false,
                 "createdAt" to session.createdAt,
                 "serverCreatedAt" to ServerValue.TIMESTAMP,
                 "endReason" to ""
@@ -2483,6 +2623,7 @@ class TellmeRepository(
                 "type" to session.callType.name,
                 "callType" to session.callType.name,
                 FIELD_STATUS to STATUS_RINGING,
+                FIELD_IS_RINGING to false,
                 "createdAt" to session.createdAt,
                 "serverCreatedAt" to FieldValue.serverTimestamp(),
                 "endReason" to ""
@@ -2615,6 +2756,32 @@ class TellmeRepository(
             }
         }
 
+    suspend fun markCallRinging(callId: String) = withContext(Dispatchers.IO) {
+        val cleanId = callId.trim()
+        if (cleanId.isBlank()) return@withContext
+        val updates = hashMapOf<String, Any>(FIELD_IS_RINGING to true)
+        coroutineScope {
+            val fsJob = async {
+                runCatching {
+                    firestoreOrNull()?.collection(CALLS_COLLECTION)?.document(cleanId)
+                        ?.update(updates)?.awaitResult()
+                }.onFailure { err ->
+                    Log.w("TellmeCall", "markCallRinging Firestore failed callId=$cleanId: ${err.message}")
+                }
+            }
+            val rtdbJob = async {
+                runCatching {
+                    databaseOrNull()?.getReference("voip_calls")?.child(cleanId)
+                        ?.updateChildren(updates)?.awaitResult()
+                }.onFailure { err ->
+                    Log.w("TellmeCall", "markCallRinging RTDB failed callId=$cleanId: ${err.message}")
+                }
+            }
+            fsJob.await()
+            rtdbJob.await()
+        }
+    }
+
     suspend fun updateCallStatus(
         session: VoipCallSession,
         newStatus: VoipCallStatus,
@@ -2720,14 +2887,39 @@ class TellmeRepository(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             val activeDb = databaseOrNull()
-                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val fs = firestoreOrNull()
+            if (activeDb == null && fs == null) {
+                return@withContext Result.failure(IllegalStateException("Firebase belum siap"))
+            }
             val offerMap = mapOf(
                 "type" to type,
                 "sdp" to sdp,
                 "version" to version,
                 "updatedAt" to ServerValue.TIMESTAMP
             )
-            activeDb.getReference("calls").child(callId).child("offer").setValue(offerMap).awaitResult()
+            val fsOfferMap = mapOf(
+                "type" to type,
+                "sdp" to sdp,
+                "version" to version
+            )
+            coroutineScope {
+                val rtdbJob = async {
+                    runCatching {
+                        activeDb?.getReference("calls")?.child(callId)?.child("offer")?.setValue(offerMap)?.awaitResult()
+                    }.onFailure { err ->
+                        Log.w("TellmeWebRTC", "saveCallOffer RTDB failed callId=$callId: ${err.message}")
+                    }
+                }
+                val fsJob = async {
+                    runCatching {
+                        fs?.collection(CALLS_COLLECTION)?.document(callId)?.update("offer", fsOfferMap)?.awaitResult()
+                    }.onFailure { err ->
+                        Log.w("TellmeWebRTC", "saveCallOffer Firestore failed callId=$callId: ${err.message}")
+                    }
+                }
+                rtdbJob.await()
+                fsJob.await()
+            }
             Log.d("TellmeWebRTC", "saveCallOffer OK callId=$callId v=$version sdpLen=${sdp.length}")
             Result.success(Unit)
         } catch (e: Exception) {
@@ -2738,11 +2930,12 @@ class TellmeRepository(
 
     fun observeCallOffer(callId: String): Flow<WebRtcSdpSignal> = callbackFlow {
         val db = databaseOrNull()
-        if (db == null || callId.isBlank()) {
+        val fs = firestoreOrNull()
+        if ((db == null && fs == null) || callId.isBlank()) {
             close()
             return@callbackFlow
         }
-        val ref = db.getReference("calls").child(callId).child("offer")
+        val ref = db?.getReference("calls")?.child(callId)?.child("offer")
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val type = snapshot.child("type").getValue(String::class.java).orEmpty()
@@ -2757,8 +2950,26 @@ class TellmeRepository(
                 Log.w("TellmeWebRTC", "observeCallOffer cancelled callId=$callId: ${error.message}")
             }
         }
-        ref.addValueEventListener(listener)
-        awaitClose { runCatching { ref.removeEventListener(listener) } }
+        ref?.addValueEventListener(listener)
+
+        var fsReg: ListenerRegistration? = null
+        if (fs != null) {
+            fsReg = fs.collection(CALLS_COLLECTION).document(callId)
+                .addSnapshotListener { doc, error ->
+                    if (error != null || doc == null || !doc.exists()) return@addSnapshotListener
+                    val offer = doc.get("offer") as? Map<*, *> ?: return@addSnapshotListener
+                    val type = offer["type"]?.toString().orEmpty()
+                    val sdp = offer["sdp"]?.toString().orEmpty()
+                    val version = (offer["version"] as? Number)?.toLong() ?: 1L
+                    if (type.isNotBlank() && sdp.isNotBlank()) {
+                        trySend(WebRtcSdpSignal(type = type, sdp = sdp, version = version))
+                    }
+                }
+        }
+        awaitClose {
+            runCatching { ref?.removeEventListener(listener) }
+            runCatching { fsReg?.remove() }
+        }
     }
 
     suspend fun saveCallAnswer(
@@ -2769,14 +2980,39 @@ class TellmeRepository(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             val activeDb = databaseOrNull()
-                ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
+            val fs = firestoreOrNull()
+            if (activeDb == null && fs == null) {
+                return@withContext Result.failure(IllegalStateException("Firebase belum siap"))
+            }
             val answerMap = mapOf(
                 "type" to type,
                 "sdp" to sdp,
                 "version" to version,
                 "updatedAt" to ServerValue.TIMESTAMP
             )
-            activeDb.getReference("calls").child(callId).child("answer").setValue(answerMap).awaitResult()
+            val fsAnswerMap = mapOf(
+                "type" to type,
+                "sdp" to sdp,
+                "version" to version
+            )
+            coroutineScope {
+                val rtdbJob = async {
+                    runCatching {
+                        activeDb?.getReference("calls")?.child(callId)?.child("answer")?.setValue(answerMap)?.awaitResult()
+                    }.onFailure { err ->
+                        Log.w("TellmeWebRTC", "saveCallAnswer RTDB failed callId=$callId: ${err.message}")
+                    }
+                }
+                val fsJob = async {
+                    runCatching {
+                        fs?.collection(CALLS_COLLECTION)?.document(callId)?.update("answer", fsAnswerMap)?.awaitResult()
+                    }.onFailure { err ->
+                        Log.w("TellmeWebRTC", "saveCallAnswer Firestore failed callId=$callId: ${err.message}")
+                    }
+                }
+                rtdbJob.await()
+                fsJob.await()
+            }
             Log.d("TellmeWebRTC", "saveCallAnswer OK callId=$callId v=$version sdpLen=${sdp.length}")
             Result.success(Unit)
         } catch (e: Exception) {
@@ -2787,11 +3023,12 @@ class TellmeRepository(
 
     fun observeCallAnswer(callId: String): Flow<WebRtcSdpSignal> = callbackFlow {
         val db = databaseOrNull()
-        if (db == null || callId.isBlank()) {
+        val fs = firestoreOrNull()
+        if ((db == null && fs == null) || callId.isBlank()) {
             close()
             return@callbackFlow
         }
-        val ref = db.getReference("calls").child(callId).child("answer")
+        val ref = db?.getReference("calls")?.child(callId)?.child("answer")
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val type = snapshot.child("type").getValue(String::class.java).orEmpty()
@@ -2806,8 +3043,26 @@ class TellmeRepository(
                 Log.w("TellmeWebRTC", "observeCallAnswer cancelled callId=$callId: ${error.message}")
             }
         }
-        ref.addValueEventListener(listener)
-        awaitClose { runCatching { ref.removeEventListener(listener) } }
+        ref?.addValueEventListener(listener)
+
+        var fsReg: ListenerRegistration? = null
+        if (fs != null) {
+            fsReg = fs.collection(CALLS_COLLECTION).document(callId)
+                .addSnapshotListener { doc, error ->
+                    if (error != null || doc == null || !doc.exists()) return@addSnapshotListener
+                    val answer = doc.get("answer") as? Map<*, *> ?: return@addSnapshotListener
+                    val type = answer["type"]?.toString().orEmpty()
+                    val sdp = answer["sdp"]?.toString().orEmpty()
+                    val version = (answer["version"] as? Number)?.toLong() ?: 1L
+                    if (type.isNotBlank() && sdp.isNotBlank()) {
+                        trySend(WebRtcSdpSignal(type = type, sdp = sdp, version = version))
+                    }
+                }
+        }
+        awaitClose {
+            runCatching { ref?.removeEventListener(listener) }
+            runCatching { fsReg?.remove() }
+        }
     }
 
     fun pushIceCandidate(

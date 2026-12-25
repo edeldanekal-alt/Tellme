@@ -87,6 +87,7 @@ import com.example.ui.components.CustomStickerCreatorDialog
 import com.example.data.ForwardPayload
 import com.example.data.PrivateMessage
 import com.example.data.TellmeUser
+import com.example.data.formatLastSeenWhatsApp
 import com.example.ui.components.AttachmentPickerSheet
 import com.example.ui.components.CartoonSticker
 import com.example.ui.components.EmojiPickerPanel
@@ -516,11 +517,17 @@ fun PrivateChatScreen(
                                     Text(
                                         text = when {
                                             !isOnline -> "${stringResource(id = R.string.no_connection_label)} • Mode Baca"
-                                            friendOnline -> "${friend.nama.ifBlank { "Teman" }} • Online"
-                                            else -> "${friend.nama.ifBlank { "Teman" }} • Offline"
+                                            else -> formatLastSeenWhatsApp(
+                                                isOnline = friend.isOnline,
+                                                lastSeenMillis = friend.lastSeen,
+                                                stealthMode = friend.stealthMode
+                                            )
                                         },
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
-                                        color = Color.White.copy(alpha = 0.9f),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 12.sp,
+                                            fontWeight = if (friendOnline) FontWeight.SemiBold else FontWeight.Normal
+                                        ),
+                                        color = if (friendOnline) TellmeMintOnline else Color.White.copy(alpha = 0.9f),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )

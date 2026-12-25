@@ -294,6 +294,9 @@ class ChatViewModel @JvmOverloads constructor(
     private var serverTimeOffsetObserverJob: Job? = null
     private var privateCacheSaveJob: Job? = null
     private var groupCallObserverJob: Job? = null
+    private var usersPresenceObserverJob: Job? = null
+    private var observedPresenceKey: String = ""
+    private var outgoingRingbackStartedCallId: String? = null
     private val pausedUploadMsgIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val cancelledUploadMsgIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val pausedVideoUploads = java.util.concurrent.ConcurrentHashMap<String, PausedVideoUploadState>()
@@ -489,10 +492,32 @@ class ChatViewModel @JvmOverloads constructor(
         val user = _uiState.value.currentUser
         val friend = _uiState.value.activePrivateFriend
         if (inForeground) {
+            if (user != null) {
+                viewModelScope.launch {
+                    runCatching {
+                        repository.updateStealthAndPresence(
+                            uid = user.uid,
+                            isOnline = true,
+                            stealthMode = user.stealthMode
+                        )
+                    }
+                }
+            }
             if (user != null && friend != null && activePrivateChatJob == null) {
                 attachActivePrivateChatListeners(user, friend)
             }
         } else {
+            if (user != null) {
+                TellmeTransferService.ioScope.launch {
+                    runCatching {
+                        repository.updateStealthAndPresence(
+                            uid = user.uid,
+                            isOnline = false,
+                            stealthMode = user.stealthMode
+                        )
+                    }
+                }
+            }
             detachActivePrivateChatListeners()
         }
     }
@@ -587,6 +612,71 @@ class ChatViewModel @JvmOverloads constructor(
         serverTimeOffsetObserverJob = null
         outgoingCallTimeoutJob?.cancel()
         outgoingCallTimeoutJob = null
+        usersPresenceObserverJob?.cancel()
+        usersPresenceObserverJob = null
+        observedPresenceKey = ""
+    }
+
+    private fun refreshPresenceSubscription() {
+        val state = _uiState.value
+        val myUid = state.currentUser?.uid
+        val uids = buildSet {
+            state.friends.forEach { add(it.uid) }
+            state.activePrivateFriend?.uid?.let { add(it) }
+            state.inspectedFriendProfile?.uid?.let { add(it) }
+        }.filter { it.isNotBlank() && it != myUid }.sorted()
+        val key = uids.joinToString(",")
+        if (key == observedPresenceKey && (key.isEmpty() || usersPresenceObserverJob?.isActive == true)) {
+            return
+        }
+        usersPresenceObserverJob?.cancel()
+        usersPresenceObserverJob = null
+        observedPresenceKey = key
+        if (uids.isEmpty()) return
+        usersPresenceObserverJob = viewModelScope.launch {
+            repository.observeUsersPresence(uids).collect { presenceMap ->
+                if (presenceMap.isEmpty()) return@collect
+                _uiState.update { cur ->
+                    val updatedFriends = cur.friends.map { f ->
+                        val p = presenceMap[f.uid] ?: return@map f
+                        f.copy(
+                            isOnline = p.isOnline,
+                            stealthMode = p.stealthMode,
+                            lastSeen = maxOf(f.lastSeen, p.lastSeen)
+                        )
+                    }
+                    val updatedActive = cur.activePrivateFriend?.let { f ->
+                        val p = presenceMap[f.uid]
+                        if (p != null) {
+                            f.copy(
+                                isOnline = p.isOnline,
+                                stealthMode = p.stealthMode,
+                                lastSeen = maxOf(f.lastSeen, p.lastSeen)
+                            )
+                        } else {
+                            f
+                        }
+                    }
+                    val updatedInspected = cur.inspectedFriendProfile?.let { f ->
+                        val p = presenceMap[f.uid]
+                        if (p != null) {
+                            f.copy(
+                                isOnline = p.isOnline,
+                                stealthMode = p.stealthMode,
+                                lastSeen = maxOf(f.lastSeen, p.lastSeen)
+                            )
+                        } else {
+                            f
+                        }
+                    }
+                    cur.copy(
+                        friends = updatedFriends,
+                        activePrivateFriend = updatedActive,
+                        inspectedFriendProfile = updatedInspected
+                    )
+                }
+            }
+        }
     }
 
     /**
@@ -965,6 +1055,7 @@ class ChatViewModel @JvmOverloads constructor(
                         profileLoadError = null
                     )
                 }
+                refreshPresenceSubscription()
             } else {
                 _uiState.update {
                     it.copy(
@@ -1768,6 +1859,7 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun inspectFriendProfile(friend: TellmeUser) {
         _uiState.update { it.copy(inspectedFriendProfile = friend) }
+        refreshPresenceSubscription()
     }
 
     fun dismissInspectedFriendProfile() {
@@ -2150,6 +2242,7 @@ class ChatViewModel @JvmOverloads constructor(
                     _uiState.value.currentUser?.let { activeUser ->
                         syncPrivateRoomObservers(activeUser, list)
                     }
+                    refreshPresenceSubscription()
 
                     if (!pendingNotificationChatId.isNullOrBlank() || !pendingNotificationSenderUid.isNullOrBlank()) {
                         handleNotificationChatIntent(pendingNotificationChatId, pendingNotificationSenderUid)
@@ -4318,6 +4411,7 @@ class ChatViewModel @JvmOverloads constructor(
         }
         // Attach ChildEventListener immediately (1x per open) so messages stream instantly!
         attachActivePrivateChatListeners(user, friend)
+        refreshPresenceSubscription()
         viewModelScope.launch {
             preferences.unhideRecentChatForUser(user.uid, friend.uid)
             offlineCache.savePrivateChatUnreadCounts(user.uid, _uiState.value.privateChatUnreadCounts)
@@ -5701,6 +5795,7 @@ class ChatViewModel @JvmOverloads constructor(
         // Guard against remote==null race condition until initiateVoipCall finishes writing to RTDB.
         outgoingCallTimeoutJob?.cancel()
         outgoingCallWriteCompleted = false
+        outgoingRingbackStartedCallId = null
         voipStartedCallId = null
         callConnectedAtMillis = 0L
         val isVideo = callType == VoipCallType.VIDEO
@@ -5715,11 +5810,7 @@ class ChatViewModel @JvmOverloads constructor(
             )
         }
         startActiveCallObserver(user, callId)
-        TellmeSoundPlayer.startCallRingTone(
-            getApplication<Application>().applicationContext,
-            _uiState.value.selectedCallRingtone,
-            isIncoming = false
-        )
+        // Ringback tone is started only once the callee confirms receipt (isRinging == true)
 
         // Start WebRTC camera/offer immediately in parallel with RTDB write (zero roundtrip delay!)
         startVoipEngineIfNeeded(optimisticSession, user.uid)
@@ -5745,7 +5836,7 @@ class ChatViewModel @JvmOverloads constructor(
                     ) {
                         outgoingCallTimeoutJob?.cancel()
                         outgoingCallTimeoutJob = viewModelScope.launch {
-                            delay(40_000L)
+                            delay(30_000L)
                             val active = _uiState.value.activeCall
                             if (active != null && active.callId == callId && active.status == VoipCallStatus.RINGING) {
                                 activeCallObserverJob?.cancel()
@@ -5758,6 +5849,7 @@ class ChatViewModel @JvmOverloads constructor(
                                 recordCallLogIfNeeded(active, user.uid, VoipCallStatus.ENDED)
                                 voipEngine.stop()
                                 voipStartedCallId = null
+                                outgoingRingbackStartedCallId = null
                                 callConnectedAtMillis = 0L
                                 _uiState.update {
                                     it.copy(
@@ -5766,7 +5858,7 @@ class ChatViewModel @JvmOverloads constructor(
                                         isCallSpeakerOn = false,
                                         isVideoCallCameraOn = true,
                                         isCallMinimized = false,
-                                        toastFeedback = if (it.isOnline) "Tidak Dijawab" else "Tidak Terhubung"
+                                        toastFeedback = if (it.isOnline) "Tidak dijawab" else "Tidak terhubung"
                                     )
                                 }
                                 repository.updateCallStatus(active, VoipCallStatus.ENDED, endReason = "TIMEOUT")
@@ -5864,6 +5956,7 @@ class ChatViewModel @JvmOverloads constructor(
         }
         voipEngine.stop()
         voipStartedCallId = null
+        outgoingRingbackStartedCallId = null
         callConnectedAtMillis = 0L
         TellmeRepository.markCallCancelledLocally(session.callId)
         _uiState.update {
@@ -5901,6 +5994,7 @@ class ChatViewModel @JvmOverloads constructor(
         }
         voipEngine.stop()
         voipStartedCallId = null
+        outgoingRingbackStartedCallId = null
         callConnectedAtMillis = 0L
         _uiState.update {
             it.copy(
@@ -5987,6 +6081,10 @@ class ChatViewModel @JvmOverloads constructor(
         }
         voipEngine.warmUp()
         startActiveCallObserver(user, incoming.callId)
+        // Acknowledge receipt immediately so caller transitions from "Menghubungi..." to "Berdering..."
+        viewModelScope.launch {
+            runCatching { repository.markCallRinging(incoming.callId) }
+        }
         val appCtx = getApplication<Application>().applicationContext
         val callRingtone = _uiState.value.selectedCallRingtone
         val vibrateEnabled = _uiState.value.vibrateEnabled
@@ -6045,6 +6143,7 @@ class ChatViewModel @JvmOverloads constructor(
             recordCallLogIfNeeded(currentCall, user.uid, remote?.status)
             voipEngine.stop()
             voipStartedCallId = null
+            outgoingRingbackStartedCallId = null
             callConnectedAtMillis = 0L
             val reason = when {
                 remote?.status == VoipCallStatus.DECLINED || remote?.endReason.equals("DECLINED", ignoreCase = true) ->
@@ -6069,6 +6168,7 @@ class ChatViewModel @JvmOverloads constructor(
         } else if (remote.status == VoipCallStatus.CONNECTED) {
             outgoingCallTimeoutJob?.cancel()
             outgoingCallTimeoutJob = null
+            outgoingRingbackStartedCallId = null
             TellmeSoundPlayer.stopCallRingTone()
             TellmeNotificationHelper.cancelNotification(
                 getApplication<Application>().applicationContext,
@@ -6077,6 +6177,19 @@ class ChatViewModel @JvmOverloads constructor(
             dismissTopBannerAlert()
             _uiState.update { it.copy(activeCall = remote) }
             startVoipEngineIfNeeded(remote, user.uid)
+        } else if (remote.status == VoipCallStatus.RINGING) {
+            _uiState.update { it.copy(activeCall = remote) }
+            if (currentCall.callerUid == user.uid &&
+                remote.isRinging &&
+                outgoingRingbackStartedCallId != remote.callId
+            ) {
+                outgoingRingbackStartedCallId = remote.callId
+                TellmeSoundPlayer.startCallRingTone(
+                    getApplication<Application>().applicationContext,
+                    _uiState.value.selectedCallRingtone,
+                    isIncoming = false
+                )
+            }
         }
     }
 

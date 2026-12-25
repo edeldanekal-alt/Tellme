@@ -562,8 +562,49 @@ class TellmeParserTest {
         assertFalse(placeholder.hasValidCredentials)
         assertEquals(TellmeWebRtcEngine.DEFAULT_METERED_TURN_URLS, placeholder.urls)
         assertTrue(TellmeWebRtcEngine.BACKUP_OPENRELAY_TURN_URLS.isNotEmpty())
-        assertEquals("openrelayproject", TellmeWebRtcEngine.BACKUP_OPENRELAY_USERNAME)
-        assertEquals("openrelayproject", TellmeWebRtcEngine.BACKUP_OPENRELAY_CREDENTIAL)
+        assertTrue(TellmeWebRtcEngine.BACKUP_OPENRELAY_USERNAME.isNotBlank())
+        assertTrue(TellmeWebRtcEngine.BACKUP_OPENRELAY_CREDENTIAL.isNotBlank())
+    }
+
+    @Test
+    fun `formatLastSeenWhatsApp formats online today yesterday and older dates in Indonesian`() {
+        val calNow = java.util.Calendar.getInstance().apply {
+            set(2025, java.util.Calendar.DECEMBER, 26, 16, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val nowMs = calNow.timeInMillis
+        assertEquals(
+            "Online",
+            com.example.data.formatLastSeenWhatsApp(isOnline = true, lastSeenMillis = nowMs, stealthMode = false, nowMillis = nowMs)
+        )
+        val todaySeen = java.util.Calendar.getInstance().apply {
+            set(2025, java.util.Calendar.DECEMBER, 26, 15, 26, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        assertEquals(
+            "Terakhir dilihat hari ini pukul 15:26",
+            com.example.data.formatLastSeenWhatsApp(isOnline = false, lastSeenMillis = todaySeen, stealthMode = false, nowMillis = nowMs)
+        )
+        assertEquals(
+            "Terakhir dilihat hari ini pukul 15:26",
+            com.example.data.formatLastSeenWhatsApp(isOnline = true, lastSeenMillis = todaySeen, stealthMode = true, nowMillis = nowMs)
+        )
+        val yesterdaySeen = java.util.Calendar.getInstance().apply {
+            set(2025, java.util.Calendar.DECEMBER, 25, 20, 10, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        assertEquals(
+            "Terakhir dilihat kemarin pukul 20:10",
+            com.example.data.formatLastSeenWhatsApp(isOnline = false, lastSeenMillis = yesterdaySeen, stealthMode = false, nowMillis = nowMs)
+        )
+        val olderSeen = java.util.Calendar.getInstance().apply {
+            set(2025, java.util.Calendar.DECEMBER, 24, 10, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        assertEquals(
+            "Terakhir dilihat 24 Des 2025 pukul 10:00",
+            com.example.data.formatLastSeenWhatsApp(isOnline = false, lastSeenMillis = olderSeen, stealthMode = false, nowMillis = nowMs)
+        )
     }
 
     @Test

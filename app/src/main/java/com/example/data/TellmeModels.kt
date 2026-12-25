@@ -24,6 +24,50 @@ data class TellmeUser(
         get() = isOnline && !stealthMode
 }
 
+private val INDONESIAN_MONTHS_SHORT = arrayOf(
+    "Jan", "Feb", "Mar", "Apr", "Mei", "Jun",
+    "Jul", "Agu", "Sep", "Okt", "Nov", "Des"
+)
+
+fun formatLastSeenWhatsApp(
+    isOnline: Boolean,
+    lastSeenMillis: Long,
+    stealthMode: Boolean = false,
+    nowMillis: Long = System.currentTimeMillis()
+): String {
+    if (isOnline && !stealthMode) return "Online"
+    if (lastSeenMillis <= 0L) return "Offline"
+
+    val seenCal = java.util.Calendar.getInstance().apply { timeInMillis = lastSeenMillis }
+    val nowCal = java.util.Calendar.getInstance().apply { timeInMillis = nowMillis }
+
+    val hour = seenCal.get(java.util.Calendar.HOUR_OF_DAY)
+    val minute = seenCal.get(java.util.Calendar.MINUTE)
+    val timeStr = String.format(java.util.Locale.US, "%02d:%02d", hour, minute)
+
+    val sameYear = seenCal.get(java.util.Calendar.YEAR) == nowCal.get(java.util.Calendar.YEAR)
+    val seenDay = seenCal.get(java.util.Calendar.DAY_OF_YEAR)
+    val nowDay = nowCal.get(java.util.Calendar.DAY_OF_YEAR)
+
+    val yesterdayCal = java.util.Calendar.getInstance().apply {
+        timeInMillis = nowMillis
+        add(java.util.Calendar.DAY_OF_YEAR, -1)
+    }
+    val isYesterday = seenCal.get(java.util.Calendar.YEAR) == yesterdayCal.get(java.util.Calendar.YEAR) &&
+        seenDay == yesterdayCal.get(java.util.Calendar.DAY_OF_YEAR)
+
+    return when {
+        sameYear && seenDay == nowDay -> "Terakhir dilihat hari ini pukul $timeStr"
+        isYesterday -> "Terakhir dilihat kemarin pukul $timeStr"
+        else -> {
+            val day = seenCal.get(java.util.Calendar.DAY_OF_MONTH)
+            val month = INDONESIAN_MONTHS_SHORT[seenCal.get(java.util.Calendar.MONTH).coerceIn(0, 11)]
+            val year = seenCal.get(java.util.Calendar.YEAR)
+            "Terakhir dilihat $day $month $year pukul $timeStr"
+        }
+    }
+}
+
 data class FriendRequest(
     val fromUid: String,
     val fromUsername: String,
@@ -105,11 +149,21 @@ data class VoipCallSession(
     val callType: VoipCallType = VoipCallType.AUDIO,
     val status: VoipCallStatus = VoipCallStatus.NONE,
     val createdAt: Long = 0L,
-    val endReason: String = ""
+    val endReason: String = "",
+    val isRinging: Boolean = false
 ) {
-    fun peerUid(myUid: String): String = if (myUid == callerUid) calleeUid else callerUid
-    fun peerName(myUid: String): String = if (myUid == callerUid) calleeName else callerName
-    fun peerFoto(myUid: String): String = if (myUid == callerUid) calleeFoto else callerFoto
+    fun peerUid(myUid: String): String =
+        if (myUid.isNotBlank() && myUid == callerUid) calleeUid else callerUid
+
+    fun peerName(myUid: String): String =
+        if (myUid.isNotBlank() && myUid == callerUid) {
+            calleeName.ifBlank { calleeUid }
+        } else {
+            callerName.ifBlank { callerUid }
+        }
+
+    fun peerFoto(myUid: String): String =
+        if (myUid.isNotBlank() && myUid == callerUid) calleeFoto else callerFoto
 }
 
 enum class CallLogDirection {

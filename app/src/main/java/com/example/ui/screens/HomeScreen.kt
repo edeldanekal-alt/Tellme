@@ -128,6 +128,7 @@ import com.example.data.OutgoingFriendRequest
 import com.example.data.TellmeGroup
 import com.example.data.TellmeUser
 import com.example.data.VoipCallType
+import com.example.data.formatLastSeenWhatsApp
 import com.example.data.resolveEnglishGreeting
 import com.example.ui.MainTab
 import com.example.ui.TellmeUiState
@@ -1404,7 +1405,7 @@ private fun ChatsTabContent(
     }
     }
 
-    val popupPeer = callLogPopupPeer
+    val popupPeer = callLogPopupPeer?.let { p -> friends.firstOrNull { it.uid == p.uid } ?: p }
     if (popupPeer != null) {
         AlertDialog(
             onDismissRequest = { callLogPopupPeer = null },
@@ -1424,10 +1425,17 @@ private fun ChatsTabContent(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        val popupOnline = popupPeer.isVisibleOnline
                         Text(
-                            text = "@${popupPeer.username.ifBlank { popupPeer.nama }}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TellmeThemeColors.textSecondary,
+                            text = formatLastSeenWhatsApp(
+                                isOnline = popupPeer.isOnline,
+                                lastSeenMillis = popupPeer.lastSeen,
+                                stealthMode = popupPeer.stealthMode
+                            ),
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = if (popupOnline) FontWeight.SemiBold else FontWeight.Normal
+                            ),
+                            color = if (popupOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -3075,30 +3083,29 @@ private fun FriendsTabContent(
                             }
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = friend.username.ifBlank { friend.nama },
-                                        style = MaterialTheme.typography.titleMedium.copy(
-                                            fontWeight = FontWeight.Bold
-                                        ),
-                                        color = TellmeThemeColors.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = if (friendOnline) "Online" else "Offline",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontWeight = FontWeight.SemiBold
-                                        ),
-                                        color = if (friendOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
-                                        maxLines = 1
-                                    )
-                                }
+                                Text(
+                                    text = friend.username.ifBlank { friend.nama },
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = TellmeThemeColors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = formatLastSeenWhatsApp(
+                                        isOnline = friend.isOnline,
+                                        lastSeenMillis = friend.lastSeen,
+                                        stealthMode = friend.stealthMode
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = if (friendOnline) FontWeight.SemiBold else FontWeight.Normal
+                                    ),
+                                    color = if (friendOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
                                     text = buildString {

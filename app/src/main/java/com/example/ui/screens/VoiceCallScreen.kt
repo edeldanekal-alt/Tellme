@@ -125,8 +125,13 @@ fun VoiceCallScreen(
 ) {
     val isVideoCall = session.callType == VoipCallType.VIDEO
     val isIncoming = session.calleeUid == myUid && session.status == VoipCallStatus.RINGING
-    val peerName = session.peerName(myUid)
-    val peerFoto = session.peerFoto(myUid)
+    val isCallerSide = myUid.isNotBlank() && session.callerUid == myUid
+    val peerName = if (isCallerSide) {
+        session.calleeName.ifBlank { session.calleeUid }
+    } else {
+        session.callerName.ifBlank { session.callerUid }
+    }
+    val peerFoto = if (isCallerSide) session.calleeFoto else session.callerFoto
     var showCallControls by remember(session.callId) { mutableStateOf(true) }
     var isLocalFullscreen by remember(session.callId) { mutableStateOf(false) }
     var pipCorner by remember(session.callId) { mutableStateOf(PipCorner.TOP_END) }
@@ -162,7 +167,8 @@ fun VoiceCallScreen(
         }
         isIncoming && isVideoCall -> stringResource(id = R.string.voip_incoming_video_title)
         isIncoming -> stringResource(id = R.string.voip_incoming_title)
-        else -> stringResource(id = R.string.voip_outgoing_status)
+        session.isRinging -> "Berdering..."
+        else -> "Menghubungi..."
     }
 
     val hasRemoteVideo = isVideoCall && remoteVideoTrack != null && eglContext != null
@@ -263,13 +269,30 @@ fun VoiceCallScreen(
                     modifier = Modifier.align(Alignment.Center),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    TellmeUserAvatar(
-                        photoUrl = peerFoto,
-                        displayName = peerName,
-                        size = 56.dp,
-                        containerColor = TellmeTealGreen,
-                        textColor = Color.White
-                    )
+                    if (isVideoCall && session.status == VoipCallStatus.CONNECTED) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(CircleShape)
+                                .background(TellmeSendGreen.copy(alpha = 0.28f))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Videocam,
+                                contentDescription = "Menunggu video penelepon",
+                                tint = Color.White,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    } else {
+                        TellmeUserAvatar(
+                            photoUrl = peerFoto,
+                            displayName = peerName,
+                            size = 56.dp,
+                            containerColor = TellmeTealGreen,
+                            textColor = Color.White
+                        )
+                    }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = peerName,
@@ -396,7 +419,9 @@ fun VoiceCallScreen(
             }
         }
 
-        // Center Peer Avatar (for Audio Calls, Ringing Video Calls, or while waiting remote video when not swapped)
+        // Center content:
+        // - Accepted video call waiting for remote track -> clean video placeholder (NO avatar!)
+        // - Audio call or ringing call -> peer avatar + name + status
         if (!isVideoCall || (!isLocalFullscreen && !hasRemoteVideo)) {
             Column(
                 modifier = Modifier
@@ -404,49 +429,92 @@ fun VoiceCallScreen(
                     .padding(horizontal = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Box(
-                        modifier = Modifier
-                            .size(154.dp)
-                            .scale(if (session.status == VoipCallStatus.RINGING) ringScale else 1f)
-                            .clip(CircleShape)
-                            .background(TellmeSendGreen.copy(alpha = 0.22f))
-                    )
-                    TellmeUserAvatar(
-                        photoUrl = peerFoto,
-                        displayName = peerName,
-                        size = 124.dp,
-                        containerColor = TellmeTealGreen,
-                        textColor = Color.White
-                    )
-                }
-                Spacer(modifier = Modifier.height(22.dp))
-                Text(
-                    text = peerName,
-                    style = MaterialTheme.typography.headlineSmall.copy(
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 26.sp
-                    ),
-                    color = Color.White,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color(0xFFA7F3D0)
-                )
                 if (isVideoCall && session.status == VoipCallStatus.CONNECTED) {
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier
+                                .size(132.dp)
+                                .scale(ringScale)
+                                .clip(CircleShape)
+                                .background(TellmeSendGreen.copy(alpha = 0.20f))
+                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(92.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.34f))
+                                .border(1.5.dp, TellmeGlassHighlight, CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Videocam,
+                                contentDescription = "Menunggu video penelepon",
+                                tint = Color(0xFF6EE7B7),
+                                modifier = Modifier.size(44.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(22.dp))
                     Text(
-                        text = when {
-                            networkQuality == VoipNetworkQuality.AUDIO_ONLY -> "Jaringan melambat, mempertahankan audio…"
-                            !iceConnected -> "Membangun koneksi P2P…"
-                            else -> "Menghubungkan video…"
+                        text = peerName,
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 26.sp
+                        ),
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(0xFFA7F3D0)
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = if (networkQuality == VoipNetworkQuality.AUDIO_ONLY) {
+                            "Menunggu video penelepon... (Audio saja)"
+                        } else {
+                            "Menunggu video penelepon..."
                         },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.78f)
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White.copy(alpha = 0.88f),
+                        modifier = Modifier.testTag("voip_waiting_remote_video_text")
+                    )
+                } else {
+                    Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier
+                                .size(154.dp)
+                                .scale(if (session.status == VoipCallStatus.RINGING) ringScale else 1f)
+                                .clip(CircleShape)
+                                .background(TellmeSendGreen.copy(alpha = 0.22f))
+                        )
+                        TellmeUserAvatar(
+                            photoUrl = peerFoto,
+                            displayName = peerName,
+                            size = 124.dp,
+                            containerColor = TellmeTealGreen,
+                            textColor = Color.White
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(22.dp))
+                    Text(
+                        text = peerName,
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 26.sp
+                        ),
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(0xFFA7F3D0)
                     )
                 }
             }
@@ -578,12 +646,11 @@ fun VoiceCallScreen(
                                         .background(TellmeDarkGreen),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    TellmeUserAvatar(
-                                        photoUrl = peerFoto,
-                                        displayName = peerName,
-                                        size = 48.dp,
-                                        containerColor = TellmeTealGreen,
-                                        textColor = Color.White
+                                    Icon(
+                                        imageVector = Icons.Rounded.Videocam,
+                                        contentDescription = "Menunggu video penelepon",
+                                        tint = Color(0xFF6EE7B7),
+                                        modifier = Modifier.size(30.dp)
                                     )
                                 }
                             }

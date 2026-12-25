@@ -171,8 +171,10 @@ import com.example.data.MediaAttachmentHelper
 import com.example.data.MessageDeliveryState
 import com.example.data.TellmeGroup
 import com.example.data.TellmeUser
+import com.example.data.formatLastSeenWhatsApp
 import com.example.ui.theme.SenderNamePalette
 import com.example.ui.theme.TellmeDarkGreen
+import com.example.ui.theme.TellmeMintOnline
 import com.example.ui.theme.TellmeErrorRed
 import com.example.ui.theme.TellmeGlassBorderLight
 import com.example.ui.theme.TellmeGlassHighlight
@@ -1699,10 +1701,17 @@ fun FriendProfilePhotoDialog(
                                 ),
                                 color = TellmeThemeColors.textPrimary
                             )
+                            val friendOnline = friend.isVisibleOnline
                             Text(
-                                text = "@${friend.username}",
+                                text = formatLastSeenWhatsApp(
+                                    isOnline = friend.isOnline,
+                                    lastSeenMillis = friend.lastSeen,
+                                    stealthMode = friend.stealthMode
+                                ),
                                 style = MaterialTheme.typography.labelMedium,
-                                color = TellmeTealGreen
+                                color = if (friendOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         IconButton(onClick = onDismiss) {

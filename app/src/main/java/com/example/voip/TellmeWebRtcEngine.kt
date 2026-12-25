@@ -668,9 +668,11 @@ class TellmeWebRtcEngine(
         isCaller: Boolean,
         sdpMid: String?,
         sdpMLineIndex: Int,
-        candidate: String
+        candidate: String,
+        attempt: Int = 0
     ) {
         val fs = firestoreOrNull() ?: return
+        // Caller ALWAYS sends to callerCandidates; Callee ALWAYS sends to calleeCandidates
         val bucket = if (isCaller) "callerCandidates" else "calleeCandidates"
         val doc = hashMapOf<String, Any>(
             "sdpMid" to (sdpMid ?: ""),
@@ -684,17 +686,29 @@ class TellmeWebRtcEngine(
                 .collection(bucket)
                 .add(doc)
                 .addOnFailureListener { err ->
-                    logCrashlytics("Firestore pushIceCandidate failed ($bucket): ${err.message}", err)
+                    val isPerm = err.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true
+                    if (isPerm && attempt < 3 && isRunning && activeCallId == callId) {
+                        val backoffMs = (attempt + 1) * 450L
+                        activeScope?.launch(Dispatchers.IO) {
+                            delay(backoffMs)
+                            if (isRunning && activeCallId == callId) {
+                                pushIceCandidateToFirestore(callId, isCaller, sdpMid, sdpMLineIndex, candidate, attempt + 1)
+                            }
+                        }
+                    } else {
+                        logCrashlytics("Firestore pushIceCandidate failed ($bucket): ${err.message}", err)
+                    }
                 }
         }.onFailure { err ->
             logCrashlytics("Firestore pushIceCandidate exception: ${err.message}", err)
         }
     }
 
-    private fun startFirestoreIceObserver(callId: String) {
+    private fun startFirestoreIceObserver(callId: String, attempt: Int = 0) {
         firestoreIceListener?.remove()
         firestoreIceListener = null
         val fs = firestoreOrNull() ?: return
+        // Callee ALWAYS listens to callerCandidates; Caller ALWAYS listens to calleeCandidates
         val bucket = if (!isCallerRole) "callerCandidates" else "calleeCandidates"
         runCatching {
             firestoreIceListener = fs.collection("calls")
@@ -702,7 +716,20 @@ class TellmeWebRtcEngine(
                 .collection(bucket)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
-                        logCrashlytics("Firestore ICE observer error ($bucket): ${error.message}", error)
+                        val isPerm = error.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED
+                        if (isPerm && attempt < 4 && isRunning && activeCallId == callId) {
+                            val backoffMs = (attempt + 1) * 450L
+                            firestoreIceListener?.remove()
+                            firestoreIceListener = null
+                            activeScope?.launch(Dispatchers.IO) {
+                                delay(backoffMs)
+                                if (isRunning && activeCallId == callId) {
+                                    startFirestoreIceObserver(callId, attempt + 1)
+                                }
+                            }
+                        } else {
+                            logCrashlytics("Firestore ICE observer error ($bucket): ${error.message}", error)
+                        }
                         return@addSnapshotListener
                     }
                     if (!isRunning || activeCallId != callId || snapshot == null) return@addSnapshotListener
