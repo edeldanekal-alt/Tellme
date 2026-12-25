@@ -279,7 +279,7 @@ fun VoiceCallScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Videocam,
-                                contentDescription = "Menunggu video penelepon",
+                                contentDescription = "On Progress...",
                                 tint = Color.White,
                                 modifier = Modifier.size(28.dp)
                             )
@@ -448,7 +448,7 @@ fun VoiceCallScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Videocam,
-                                contentDescription = "Menunggu video penelepon",
+                                contentDescription = "On Progress...",
                                 tint = Color(0xFF6EE7B7),
                                 modifier = Modifier.size(44.dp)
                             )
@@ -473,11 +473,7 @@ fun VoiceCallScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = if (networkQuality == VoipNetworkQuality.AUDIO_ONLY) {
-                            "Menunggu video penelepon... (Audio saja)"
-                        } else {
-                            "Menunggu video penelepon..."
-                        },
+                        text = "On Progress...",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color.White.copy(alpha = 0.88f),
                         modifier = Modifier.testTag("voip_waiting_remote_video_text")
@@ -648,7 +644,7 @@ fun VoiceCallScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Videocam,
-                                        contentDescription = "Menunggu video penelepon",
+                                        contentDescription = "On Progress...",
                                         tint = Color(0xFF6EE7B7),
                                         modifier = Modifier.size(30.dp)
                                     )

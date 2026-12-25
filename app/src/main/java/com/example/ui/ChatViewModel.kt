@@ -5926,6 +5926,7 @@ class ChatViewModel @JvmOverloads constructor(
         _uiState.update {
             it.copy(
                 activeCall = connected,
+                isCallMuted = false,
                 isCallSpeakerOn = isVideo || it.isCallSpeakerOn,
                 isVideoCallCameraOn = true,
                 useFrontCamera = true,

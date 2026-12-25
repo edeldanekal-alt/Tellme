@@ -1,11 +1,19 @@
 package com.example.voip
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
+import android.util.Log
+import androidx.core.content.ContextCompat
 import com.aistudio.tellme.kqmtxz.BuildConfig
 import com.aistudio.tellme.kqmtxz.R
 import com.example.data.TellmeRepository
@@ -67,6 +75,7 @@ class TellmeWebRtcEngine(
     private val repository: TellmeRepository
 ) {
     companion object {
+        private const val TAG = "TellmeWebRTC"
         private const val AUDIO_TRACK_ID = "tellme_audio_0"
         private const val VIDEO_TRACK_ID = "tellme_video_0"
         private const val STREAM_ID = "tellme_stream_0"
@@ -255,6 +264,11 @@ class TellmeWebRtcEngine(
     @Volatile
     private var activeCallId: String? = null
 
+    @Volatile
+    private var currentSpeakerOn = false
+
+    private var audioFocusRequest: AudioFocusRequest? = null
+
     private var activeScope: CoroutineScope? = null
     private var offerObserverJob: Job? = null
     private var answerObserverJob: Job? = null
@@ -327,9 +341,47 @@ class TellmeWebRtcEngine(
                 true   // enableH264HighProfile
             )
             val decoderFactory = DefaultVideoDecoderFactory(createdEgl.eglBaseContext)
+            val useHwAec = runCatching { JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported() }
+                .getOrDefault(false)
+            val useHwNs = runCatching { JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported() }
+                .getOrDefault(false)
             val audioDeviceModule = JavaAudioDeviceModule.builder(context.applicationContext)
-                .setUseHardwareAcousticEchoCanceler(true)
-                .setUseHardwareNoiseSuppressor(true)
+                .setUseHardwareAcousticEchoCanceler(useHwAec)
+                .setUseHardwareNoiseSuppressor(useHwNs)
+                .setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
+                    override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
+                        Log.e(TAG, "AudioRecord init error: $errorMessage")
+                        logCrashlytics("AudioRecord init error: $errorMessage")
+                    }
+                    override fun onWebRtcAudioRecordStartError(
+                        errorCode: JavaAudioDeviceModule.AudioRecordStartErrorCode?,
+                        errorMessage: String?
+                    ) {
+                        Log.e(TAG, "AudioRecord start error ($errorCode): $errorMessage")
+                        logCrashlytics("AudioRecord start error ($errorCode): $errorMessage")
+                    }
+                    override fun onWebRtcAudioRecordError(errorMessage: String?) {
+                        Log.e(TAG, "AudioRecord error: $errorMessage")
+                        logCrashlytics("AudioRecord error: $errorMessage")
+                    }
+                })
+                .setAudioTrackErrorCallback(object : JavaAudioDeviceModule.AudioTrackErrorCallback {
+                    override fun onWebRtcAudioTrackInitError(errorMessage: String?) {
+                        Log.e(TAG, "AudioTrack init error: $errorMessage")
+                        logCrashlytics("AudioTrack init error: $errorMessage")
+                    }
+                    override fun onWebRtcAudioTrackStartError(
+                        errorCode: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
+                        errorMessage: String?
+                    ) {
+                        Log.e(TAG, "AudioTrack start error ($errorCode): $errorMessage")
+                        logCrashlytics("AudioTrack start error ($errorCode): $errorMessage")
+                    }
+                    override fun onWebRtcAudioTrackError(errorMessage: String?) {
+                        Log.e(TAG, "AudioTrack error: $errorMessage")
+                        logCrashlytics("AudioTrack error: $errorMessage")
+                    }
+                })
                 .createAudioDeviceModule()
             val createdFactory = PeerConnectionFactory.builder()
                 .setAudioDeviceModule(audioDeviceModule)
@@ -459,7 +511,8 @@ class TellmeWebRtcEngine(
         _iceConnected.value = false
         isRunning = true
 
-        configureAudioRouting(speakerOn || isVideoCall)
+        currentSpeakerOn = speakerOn || isVideoCall
+        configureAudioRouting(currentSpeakerOn)
 
         val rtcConfig = buildRtcConfig(includeBackupOpenRelay = false)
 
@@ -469,6 +522,7 @@ class TellmeWebRtcEngine(
             }
 
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                Log.d(TAG, "iceConnectionState=$state callId=$callId isCaller=$isCallerRole")
                 logCrashlytics("iceConnectionState=$state callId=$callId backupOpenRelay=${usingBackupOpenRelay.get()}")
                 when (state) {
                     PeerConnection.IceConnectionState.CHECKING -> {
@@ -485,7 +539,18 @@ class TellmeWebRtcEngine(
                         _iceConnected.value = true
                         isRestartingIce.set(false)
                         if (poorStreak == 0) _networkQuality.value = VoipNetworkQuality.GOOD
-                        syncRemoteVideoTracks(peerConnection)
+                        // Re-apply audio routing & ensure all local/remote tracks are enabled
+                        configureAudioRouting(currentSpeakerOn)
+                        if (!userMuted) {
+                            runCatching { audioTrack?.setEnabled(true) }
+                        }
+                        if (isVideoCallActive && userCameraEnabled && !autoPausedVideoForNetwork) {
+                            runCatching { localVideoTrackInternal?.setEnabled(true) }
+                        }
+                        syncRemoteTracks(peerConnection)
+                        if (isVideoCallActive) {
+                            applyVideoQualityParams(scaleDown = 1.0, maxFps = 24, maxBitrateBps = 900_000, minBitrateBps = 150_000)
+                        }
                     }
                     PeerConnection.IceConnectionState.DISCONNECTED -> {
                         _networkQuality.value = VoipNetworkQuality.WEAK
@@ -551,25 +616,13 @@ class TellmeWebRtcEngine(
             override fun onRenegotiationNeeded() = Unit
 
             override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
-                // Immediately publish remote video track without waiting for ICE CONNECTED
-                val track = receiver?.track()
-                if (track is VideoTrack || track?.kind() == MediaStreamTrack.VIDEO_TRACK_KIND) {
-                    val vTrack = track as? VideoTrack ?: return
-                    runCatching { vTrack.setEnabled(true) }
-                    _remoteVideoTrack.value = vTrack
-                    logCrashlytics("Remote VideoTrack attached via onAddTrack callId=$callId")
-                }
+                val track = receiver?.track() ?: return
+                handleRemoteTrackReceived(callId, track, source = "onAddTrack")
             }
 
             override fun onTrack(transceiver: RtpTransceiver?) {
-                // Immediately show remote video as soon as the first track is received (do not wait for connected)
-                val track = transceiver?.receiver?.track()
-                if (track is VideoTrack || track?.kind() == MediaStreamTrack.VIDEO_TRACK_KIND) {
-                    val vTrack = track as? VideoTrack ?: return
-                    runCatching { vTrack.setEnabled(true) }
-                    _remoteVideoTrack.value = vTrack
-                    logCrashlytics("Remote VideoTrack attached via onTrack callId=$callId")
-                }
+                val track = transceiver?.receiver?.track() ?: return
+                handleRemoteTrackReceived(callId, track, source = "onTrack")
             }
         })
 
@@ -580,41 +633,77 @@ class TellmeWebRtcEngine(
         }
         peerConnection = pc
 
-        val audioConstraints = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+        // 1. ALWAYS add local AUDIO track BEFORE createOffer / createAnswer (when RECORD_AUDIO is granted)
+        val hasAudioPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasAudioPermission) {
+            val audioConstraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+            }
+            val aSource = activeFactory.createAudioSource(audioConstraints)
+            val aTrack = activeFactory.createAudioTrack(AUDIO_TRACK_ID, aSource).apply {
+                setEnabled(!userMuted)
+            }
+            audioSource = aSource
+            audioTrack = aTrack
+            pc.addTrack(aTrack, listOf(STREAM_ID))
+            Log.d(TAG, "LOCAL_TRACK_ADDED_AUDIO callId=$callId isCaller=$isCaller enabled=${aTrack.enabled()}")
+            logCrashlytics("LOCAL_TRACK_ADDED_AUDIO callId=$callId isCaller=$isCaller enabled=${aTrack.enabled()}")
+        } else {
+            Log.e(TAG, "RECORD_AUDIO permission NOT granted before addTrack callId=$callId")
+            logCrashlytics("RECORD_AUDIO permission missing callId=$callId")
         }
-        val aSource = activeFactory.createAudioSource(audioConstraints)
-        val aTrack = activeFactory.createAudioTrack(AUDIO_TRACK_ID, aSource).apply {
-            setEnabled(!userMuted)
-        }
-        audioSource = aSource
-        audioTrack = aTrack
-        pc.addTrack(aTrack, listOf(STREAM_ID))
 
+        // 2. For VIDEO CALL ONLY: ALWAYS add local VIDEO track BEFORE createOffer / createAnswer
         if (isVideoCall) {
-            val capturer = createCameraCapturer(useFrontCamera)
+            val hasCameraPermission = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            val capturer = if (hasCameraPermission) {
+                runCatching { createCameraCapturer(useFrontCamera) }.getOrNull()
+            } else {
+                Log.e(TAG, "CAMERA permission NOT granted before addTrack callId=$callId")
+                null
+            }
             if (capturer != null) {
-                val vSource = activeFactory.createVideoSource(capturer.isScreencast)
-                val helper = SurfaceTextureHelper.create("TellmeCaptureThread", activeEgl.eglBaseContext)
-                capturer.initialize(helper, context.applicationContext, vSource.capturerObserver)
-                runCatching { capturer.startCapture(640, 480, 24) }
-                    .onFailure {
-                        logCrashlytics("480p capture failed, fallback 480x360@20: ${it.message}", it)
-                        runCatching { capturer.startCapture(480, 360, 20) }
+                val attached = runCatching {
+                    val vSource = activeFactory.createVideoSource(capturer.isScreencast)
+                    val helper = SurfaceTextureHelper.create("TellmeCaptureThread", activeEgl.eglBaseContext)
+                    capturer.initialize(helper, context.applicationContext, vSource.capturerObserver)
+                    runCatching { capturer.startCapture(640, 480, 24) }
+                        .onFailure {
+                            logCrashlytics("480p capture failed, fallback 480x360@20: ${it.message}", it)
+                            runCatching { capturer.startCapture(480, 360, 20) }
+                        }
+                    val vTrack = activeFactory.createVideoTrack(VIDEO_TRACK_ID, vSource).apply {
+                        setEnabled(userCameraEnabled)
                     }
-                val vTrack = activeFactory.createVideoTrack(VIDEO_TRACK_ID, vSource).apply {
-                    setEnabled(userCameraEnabled)
+                    videoCapturer = capturer
+                    surfaceTextureHelper = helper
+                    videoSource = vSource
+                    localVideoTrackInternal = vTrack
+                    _localVideoTrack.value = vTrack
+                    videoSender = pc.addTrack(vTrack, listOf(STREAM_ID))
+                    Log.d(TAG, "LOCAL_TRACK_ADDED_VIDEO callId=$callId isCaller=$isCaller enabled=${vTrack.enabled()}")
+                    logCrashlytics("LOCAL_TRACK_ADDED_VIDEO callId=$callId isCaller=$isCaller enabled=${vTrack.enabled()}")
+                }.onFailure { err ->
+                    Log.e(TAG, "Local video setup failed callId=$callId: ${err.message}", err)
+                    logCrashlytics("Local video setup failed: ${err.message}", err)
+                }.isSuccess
+                if (!attached) {
+                    runCatching {
+                        pc.addTransceiver(
+                            MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
+                            RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
+                        )
+                    }
                 }
-                videoCapturer = capturer
-                surfaceTextureHelper = helper
-                videoSource = vSource
-                localVideoTrackInternal = vTrack
-                _localVideoTrack.value = vTrack
-                videoSender = pc.addTrack(vTrack, listOf(STREAM_ID))
-                applyVideoQualityParams(scaleDown = 1.0, maxFps = 24, maxBitrateBps = 900_000, minBitrateBps = 150_000)
             } else {
                 logCrashlytics("No camera capturer available — adding recvonly video transceiver")
                 runCatching {
@@ -625,6 +714,9 @@ class TellmeWebRtcEngine(
                 }
             }
         }
+
+        // Enforce SEND_RECV direction on all active media transceivers before SDP creation
+        ensureTransceiversSendRecv(pc)
 
         startSignalingObservers(scope, callId)
         startFirestoreIceObserver(callId)
@@ -637,6 +729,41 @@ class TellmeWebRtcEngine(
             signalingExecutor.execute {
                 if (isRunning && activeCallId == callId) {
                     createAndSendOffer(iceRestart = false)
+                }
+            }
+        }
+    }
+
+    private fun handleRemoteTrackReceived(callId: String, track: MediaStreamTrack, source: String) {
+        when {
+            track is VideoTrack || track.kind() == MediaStreamTrack.VIDEO_TRACK_KIND -> {
+                val vTrack = track as? VideoTrack ?: return
+                runCatching { vTrack.setEnabled(true) }
+                _remoteVideoTrack.value = vTrack
+                Log.d(TAG, "ON_TRACK_RECEIVED_VIDEO callId=$callId source=$source trackId=${vTrack.id()} isCaller=$isCallerRole")
+                logCrashlytics("ON_TRACK_RECEIVED_VIDEO callId=$callId source=$source")
+            }
+            track is AudioTrack || track.kind() == MediaStreamTrack.AUDIO_TRACK_KIND -> {
+                val aTrack = track as? AudioTrack ?: return
+                runCatching { aTrack.setEnabled(true) }
+                configureAudioRouting(currentSpeakerOn)
+                Log.d(TAG, "ON_TRACK_RECEIVED_AUDIO callId=$callId source=$source trackId=${aTrack.id()} isCaller=$isCallerRole")
+                logCrashlytics("ON_TRACK_RECEIVED_AUDIO callId=$callId source=$source")
+            }
+        }
+    }
+
+    private fun ensureTransceiversSendRecv(pc: PeerConnection) {
+        runCatching {
+            pc.transceivers.forEach { tr ->
+                val mediaType = tr.mediaType
+                val hasLocalSenderTrack = tr.sender?.track() != null
+                if ((mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO && hasLocalSenderTrack) ||
+                    (isVideoCallActive && mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO && hasLocalSenderTrack)
+                ) {
+                    if (tr.direction != RtpTransceiver.RtpTransceiverDirection.SEND_RECV) {
+                        tr.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+                    }
                 }
             }
         }
@@ -788,6 +915,7 @@ class TellmeWebRtcEngine(
     private fun createAndSendOffer(iceRestart: Boolean) {
         val pc = peerConnection ?: return
         val callId = activeCallId ?: return
+        ensureTransceiversSendRecv(pc)
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (isVideoCallActive) "true" else "false"))
@@ -802,6 +930,9 @@ class TellmeWebRtcEngine(
                 if (isVideoCallActive) {
                     tuned = prioritizeSdpCodecs(tuned, "video", VIDEO_CODEC_PRIORITY)
                 }
+                val hasAudio = tuned.contains("\nm=audio ") || tuned.startsWith("m=audio ")
+                val hasVideo = tuned.contains("\nm=video ") || tuned.startsWith("m=video ")
+                Log.d(TAG, "Offer created callId=$callId hasAudio=$hasAudio hasVideo=$hasVideo iceRestart=$iceRestart")
                 val finalDesc = SessionDescription(desc.type, tuned)
                 pc.setLocalDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
@@ -817,12 +948,14 @@ class TellmeWebRtcEngine(
                     }
 
                     override fun onSetFailure(error: String?) {
+                        Log.e(TAG, "setLocalDescription(offer) failed: $error")
                         logCrashlytics("setLocalDescription(offer) failed: $error")
                     }
                 }, finalDesc)
             }
 
             override fun onCreateFailure(error: String?) {
+                Log.e(TAG, "createOffer failed (iceRestart=$iceRestart): $error")
                 logCrashlytics("createOffer failed (iceRestart=$iceRestart): $error")
                 isRestartingIce.set(false)
             }
@@ -837,7 +970,9 @@ class TellmeWebRtcEngine(
             override fun onSetSuccess() {
                 remoteDescSet.set(true)
                 drainPendingCandidates()
-                syncRemoteVideoTracks(pc)
+                // Guarantee our pre-added local tracks are matched as SEND_RECV BEFORE createAnswer
+                ensureTransceiversSendRecv(pc)
+                syncRemoteTracks(pc)
                 val constraints = MediaConstraints().apply {
                     mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (isVideoCallActive) "true" else "false"))
@@ -849,6 +984,9 @@ class TellmeWebRtcEngine(
                         if (isVideoCallActive) {
                             tuned = prioritizeSdpCodecs(tuned, "video", VIDEO_CODEC_PRIORITY)
                         }
+                        val hasAudio = tuned.contains("\nm=audio ") || tuned.startsWith("m=audio ")
+                        val hasVideo = tuned.contains("\nm=video ") || tuned.startsWith("m=video ")
+                        Log.d(TAG, "Answer created callId=$callId hasAudio=$hasAudio hasVideo=$hasVideo")
                         val finalAnswer = SessionDescription(desc.type, tuned)
                         pc.setLocalDescription(object : SimpleSdpObserver() {
                             override fun onSetSuccess() {
@@ -863,18 +1001,21 @@ class TellmeWebRtcEngine(
                             }
 
                             override fun onSetFailure(error: String?) {
+                                Log.e(TAG, "setLocalDescription(answer) failed: $error")
                                 logCrashlytics("setLocalDescription(answer) failed: $error")
                             }
                         }, finalAnswer)
                     }
 
                     override fun onCreateFailure(error: String?) {
+                        Log.e(TAG, "createAnswer failed: $error")
                         logCrashlytics("createAnswer failed: $error")
                     }
                 }, constraints)
             }
 
             override fun onSetFailure(error: String?) {
+                Log.e(TAG, "setRemoteDescription(offer) failed: $error")
                 logCrashlytics("setRemoteDescription(offer) failed: $error")
             }
         }, remoteOffer)
@@ -887,12 +1028,13 @@ class TellmeWebRtcEngine(
             override fun onSetSuccess() {
                 remoteDescSet.set(true)
                 drainPendingCandidates()
-                syncRemoteVideoTracks(pc)
+                syncRemoteTracks(pc)
                 isRestartingIce.set(false)
                 logCrashlytics("Remote Answer applied")
             }
 
             override fun onSetFailure(error: String?) {
+                Log.e(TAG, "setRemoteDescription(answer) failed: $error")
                 logCrashlytics("setRemoteDescription(answer) failed: $error")
             }
         }, remoteAnswer)
@@ -910,19 +1052,26 @@ class TellmeWebRtcEngine(
         }
     }
 
-    private fun syncRemoteVideoTracks(pc: PeerConnection?) {
-        if (!isVideoCallActive || pc == null) return
+    private fun syncRemoteTracks(pc: PeerConnection?) {
+        if (pc == null) return
+        val callId = activeCallId.orEmpty()
         runCatching {
-            val fromTransceiver = pc.transceivers
-                .mapNotNull { it.receiver?.track() }
-                .firstOrNull { it is VideoTrack || it.kind() == MediaStreamTrack.VIDEO_TRACK_KIND } as? VideoTrack
-            val fromReceiver = fromTransceiver ?: pc.receivers
-                .mapNotNull { it.track() }
-                .firstOrNull { it is VideoTrack || it.kind() == MediaStreamTrack.VIDEO_TRACK_KIND } as? VideoTrack
-            if (fromReceiver != null) {
-                runCatching { fromReceiver.setEnabled(true) }
-                if (_remoteVideoTrack.value !== fromReceiver) {
-                    _remoteVideoTrack.value = fromReceiver
+            val allTracks = (pc.transceivers.mapNotNull { it.receiver?.track() } +
+                pc.receivers.mapNotNull { it.track() }).distinct()
+            allTracks.forEach { track ->
+                when {
+                    track is AudioTrack || track.kind() == MediaStreamTrack.AUDIO_TRACK_KIND -> {
+                        val aTrack = track as? AudioTrack ?: return@forEach
+                        runCatching { aTrack.setEnabled(true) }
+                    }
+                    isVideoCallActive && (track is VideoTrack || track.kind() == MediaStreamTrack.VIDEO_TRACK_KIND) -> {
+                        val vTrack = track as? VideoTrack ?: return@forEach
+                        runCatching { vTrack.setEnabled(true) }
+                        if (_remoteVideoTrack.value !== vTrack) {
+                            _remoteVideoTrack.value = vTrack
+                            Log.d(TAG, "ON_TRACK_RECEIVED_VIDEO callId=$callId source=sync trackId=${vTrack.id()}")
+                        }
+                    }
                 }
             }
         }
@@ -1063,7 +1212,7 @@ class TellmeWebRtcEngine(
                         goodStreak = (goodStreak + 1).coerceAtMost(6)
                     }
 
-                    if (isVideoCallActive) {
+                    if (isVideoCallActive && _iceConnected.value && total > 30) {
                         when {
                             poorStreak >= 4 -> {
                                 _networkQuality.value = VoipNetworkQuality.AUDIO_ONLY
@@ -1140,10 +1289,49 @@ class TellmeWebRtcEngine(
     private fun configureAudioRouting(speakerOn: Boolean) {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (audioFocusRequest == null) {
+                    val attrs = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                    val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                        .setAudioAttributes(attrs)
+                        .setOnAudioFocusChangeListener { }
+                        .build()
+                    audioFocusRequest = req
+                    audioManager.requestAudioFocus(req)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                )
+            }
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = speakerOn
+            audioManager.isMicrophoneMute = false
+            applySpeakerDevice(audioManager, speakerOn)
         }
+    }
+
+    private fun applySpeakerDevice(audioManager: AudioManager, speakerOn: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val targetType = if (speakerOn) {
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            } else {
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            }
+            val devices = audioManager.availableCommunicationDevices
+            val target = devices.firstOrNull { it.type == targetType }
+                ?: if (!speakerOn) devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } else null
+            if (target != null) {
+                audioManager.setCommunicationDevice(target)
+            }
+        }
+        @Suppress("DEPRECATION")
+        audioManager.isSpeakerphoneOn = speakerOn
     }
 
     fun setMuted(muted: Boolean) {
@@ -1162,10 +1350,11 @@ class TellmeWebRtcEngine(
     }
 
     fun setSpeakerphone(speakerOn: Boolean) {
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        currentSpeakerOn = speakerOn
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         runCatching {
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = speakerOn
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            applySpeakerDevice(audioManager, speakerOn)
         }
     }
 
@@ -1228,10 +1417,24 @@ class TellmeWebRtcEngine(
 
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager?.clearCommunicationDevice()
+            }
             @Suppress("DEPRECATION")
             audioManager?.isSpeakerphoneOn = false
+            audioManager?.isMicrophoneMute = false
             audioManager?.mode = AudioManager.MODE_NORMAL
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { req ->
+                    audioManager?.abandonAudioFocusRequest(req)
+                }
+                audioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager?.abandonAudioFocus(null)
+            }
         }
+        currentSpeakerOn = false
     }
 
     private open class SimpleSdpObserver : SdpObserver {

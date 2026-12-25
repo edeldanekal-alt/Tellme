@@ -524,12 +524,13 @@ fun PrivateChatScreen(
                                             )
                                         },
                                         style = MaterialTheme.typography.labelSmall.copy(
-                                            fontSize = 12.sp,
+                                            fontSize = 11.sp,
+                                            lineHeight = 13.sp,
                                             fontWeight = if (friendOnline) FontWeight.SemiBold else FontWeight.Normal
                                         ),
                                         color = if (friendOnline) TellmeMintOnline else Color.White.copy(alpha = 0.9f),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        maxLines = 2,
+                                        softWrap = true
                                     )
                                 }
                             }

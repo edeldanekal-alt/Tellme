@@ -1410,36 +1410,46 @@ private fun ChatsTabContent(
         AlertDialog(
             onDismissRequest = { callLogPopupPeer = null },
             title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
                     TellmeUserAvatar(
                         photoUrl = popupPeer.foto,
                         displayName = popupPeer.username.ifBlank { popupPeer.nama },
-                        size = 56.dp
+                        size = 64.dp
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = popupPeer.nama.ifBlank { popupPeer.username },
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            color = TellmeThemeColors.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        val popupOnline = popupPeer.isVisibleOnline
-                        Text(
-                            text = formatLastSeenWhatsApp(
-                                isOnline = popupPeer.isOnline,
-                                lastSeenMillis = popupPeer.lastSeen,
-                                stealthMode = popupPeer.stealthMode
-                            ),
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontWeight = if (popupOnline) FontWeight.SemiBold else FontWeight.Normal
-                            ),
-                            color = if (popupOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = popupPeer.nama.ifBlank { popupPeer.username },
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = TellmeThemeColors.textPrimary,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp)
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val popupOnline = popupPeer.isVisibleOnline
+                    Text(
+                        text = formatLastSeenWhatsApp(
+                            isOnline = popupPeer.isOnline,
+                            lastSeenMillis = popupPeer.lastSeen,
+                            stealthMode = popupPeer.stealthMode
+                        ),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = 12.sp,
+                            fontWeight = if (popupOnline) FontWeight.SemiBold else FontWeight.Normal
+                        ),
+                        color = if (popupOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        softWrap = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp)
+                    )
                 }
             },
             text = {
@@ -3056,9 +3066,9 @@ private fun FriendsTabContent(
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 12.dp)
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Box(
                                 contentAlignment = Alignment.BottomEnd,
@@ -3069,11 +3079,11 @@ private fun FriendsTabContent(
                                 TellmeUserAvatar(
                                     photoUrl = friend.foto,
                                     displayName = friend.username.ifBlank { friend.nama },
-                                    size = 48.dp
+                                    size = 56.dp
                                 )
                                 Box(
                                     modifier = Modifier
-                                        .size(13.dp)
+                                        .size(14.dp)
                                         .clip(CircleShape)
                                         .background(
                                             if (friendOnline) TellmeMintOnline else TellmeOfflineGray
@@ -3081,61 +3091,76 @@ private fun FriendsTabContent(
                                         .border(2.dp, Color.White, CircleShape)
                                 )
                             }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = friend.username.ifBlank { friend.nama },
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = TellmeThemeColors.textPrimary,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp)
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = formatLastSeenWhatsApp(
+                                    isOnline = friend.isOnline,
+                                    lastSeenMillis = friend.lastSeen,
+                                    stealthMode = friend.stealthMode
+                                ),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 12.sp,
+                                    fontWeight = if (friendOnline) FontWeight.SemiBold else FontWeight.Normal
+                                ),
+                                color = if (friendOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                softWrap = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp)
+                            )
+                            val subInfo = buildString {
+                                if (friend.nama.isNotBlank()) append(friend.nama)
+                                if (friend.pin.isNotBlank()) {
+                                    if (isNotEmpty()) append(" • ")
+                                    append("PIN: ${friend.pin}")
+                                }
+                            }
+                            if (subInfo.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = friend.username.ifBlank { friend.nama },
-                                    style = MaterialTheme.typography.titleMedium.copy(
-                                        fontWeight = FontWeight.Bold
-                                    ),
-                                    color = TellmeThemeColors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = formatLastSeenWhatsApp(
-                                        isOnline = friend.isOnline,
-                                        lastSeenMillis = friend.lastSeen,
-                                        stealthMode = friend.stealthMode
-                                    ),
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontWeight = if (friendOnline) FontWeight.SemiBold else FontWeight.Normal
-                                    ),
-                                    color = if (friendOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = buildString {
-                                        if (friend.nama.isNotBlank()) append(friend.nama)
-                                        if (friend.pin.isNotBlank()) {
-                                            if (isNotEmpty()) append(" • ")
-                                            append("PIN: ${friend.pin}")
-                                        }
-                                    },
+                                    text = subInfo,
                                     style = MaterialTheme.typography.labelMedium,
                                     color = TellmeThemeColors.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp)
                                 )
-                                if (friend.statusText.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = friend.statusText,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontStyle = FontStyle.Italic),
-                                        color = TellmeThemeColors.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                            }
+                            if (friend.statusText.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = friend.statusText,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontStyle = FontStyle.Italic),
+                                    color = TellmeThemeColors.textSecondary,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp)
+                                )
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
                         HorizontalDivider(color = TellmeThemeColors.divider)
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),

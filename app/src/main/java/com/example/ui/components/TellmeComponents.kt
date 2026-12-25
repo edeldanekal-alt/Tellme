@@ -1688,33 +1688,11 @@ fun FriendProfilePhotoDialog(
                     modifier = Modifier.padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(
-                                text = friend.nama.ifBlank { friend.username },
-                                style = MaterialTheme.typography.titleLarge.copy(
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                color = TellmeThemeColors.textPrimary
-                            )
-                            val friendOnline = friend.isVisibleOnline
-                            Text(
-                                text = formatLastSeenWhatsApp(
-                                    isOnline = friend.isOnline,
-                                    lastSeenMillis = friend.lastSeen,
-                                    stealthMode = friend.stealthMode
-                                ),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (friendOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        IconButton(onClick = onDismiss) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.align(Alignment.CenterEnd)
+                        ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Tutup",
@@ -1723,7 +1701,7 @@ fun FriendProfilePhotoDialog(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
 
                     // Full Display Photo Container (supports static & animated GIF)
                     Surface(
@@ -1781,7 +1759,44 @@ fun FriendProfilePhotoDialog(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Text(
+                        text = friend.nama.ifBlank { friend.username },
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = TellmeThemeColors.textPrimary,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                    )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    val friendOnline = friend.isVisibleOnline
+                    Text(
+                        text = formatLastSeenWhatsApp(
+                            isOnline = friend.isOnline,
+                            lastSeenMillis = friend.lastSeen,
+                            stealthMode = friend.stealthMode
+                        ),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = 12.sp,
+                            fontWeight = if (friendOnline) FontWeight.SemiBold else FontWeight.Normal
+                        ),
+                        color = if (friendOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        softWrap = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
 
                     // Mutual Screenshot Restriction Notice
                     Surface(

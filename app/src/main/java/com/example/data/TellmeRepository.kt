@@ -2911,10 +2911,26 @@ class TellmeRepository(
                     }
                 }
                 val fsJob = async {
-                    runCatching {
-                        fs?.collection(CALLS_COLLECTION)?.document(callId)?.update("offer", fsOfferMap)?.awaitResult()
-                    }.onFailure { err ->
-                        Log.w("TellmeWebRTC", "saveCallOffer Firestore failed callId=$callId: ${err.message}")
+                    if (fs != null) {
+                        var lastErr: Throwable? = null
+                        for (attempt in 0..3) {
+                            val res = runCatching {
+                                fs.collection(CALLS_COLLECTION).document(callId).update("offer", fsOfferMap).awaitResult()
+                            }
+                            if (res.isSuccess) {
+                                lastErr = null
+                                break
+                            }
+                            lastErr = res.exceptionOrNull()
+                            val msg = lastErr?.message.orEmpty()
+                            val retryable = msg.contains("NOT_FOUND", ignoreCase = true) ||
+                                msg.contains("PERMISSION_DENIED", ignoreCase = true)
+                            if (!retryable || attempt == 3) break
+                            kotlinx.coroutines.delay((attempt + 1) * 400L)
+                        }
+                        if (lastErr != null) {
+                            Log.w("TellmeWebRTC", "saveCallOffer Firestore failed callId=$callId: ${lastErr.message}")
+                        }
                     }
                 }
                 rtdbJob.await()
@@ -3004,10 +3020,26 @@ class TellmeRepository(
                     }
                 }
                 val fsJob = async {
-                    runCatching {
-                        fs?.collection(CALLS_COLLECTION)?.document(callId)?.update("answer", fsAnswerMap)?.awaitResult()
-                    }.onFailure { err ->
-                        Log.w("TellmeWebRTC", "saveCallAnswer Firestore failed callId=$callId: ${err.message}")
+                    if (fs != null) {
+                        var lastErr: Throwable? = null
+                        for (attempt in 0..3) {
+                            val res = runCatching {
+                                fs.collection(CALLS_COLLECTION).document(callId).update("answer", fsAnswerMap).awaitResult()
+                            }
+                            if (res.isSuccess) {
+                                lastErr = null
+                                break
+                            }
+                            lastErr = res.exceptionOrNull()
+                            val msg = lastErr?.message.orEmpty()
+                            val retryable = msg.contains("NOT_FOUND", ignoreCase = true) ||
+                                msg.contains("PERMISSION_DENIED", ignoreCase = true)
+                            if (!retryable || attempt == 3) break
+                            kotlinx.coroutines.delay((attempt + 1) * 400L)
+                        }
+                        if (lastErr != null) {
+                            Log.w("TellmeWebRTC", "saveCallAnswer Firestore failed callId=$callId: ${lastErr.message}")
+                        }
                     }
                 }
                 rtdbJob.await()
