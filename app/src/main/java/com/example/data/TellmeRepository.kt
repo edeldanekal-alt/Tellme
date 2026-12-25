@@ -1,7 +1,9 @@
 package com.example.data
 
 import android.util.Log
+import com.aistudio.tellme.kqmtxz.R
 import com.google.android.gms.tasks.Tasks
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.ChildEventListener
 import com.google.firebase.database.DataSnapshot
@@ -10,6 +12,12 @@ import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
+import com.google.firebase.firestore.DocumentChange
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -52,10 +60,26 @@ class TellmeRepository(
         const val BASE_URL = TellmeDatabase.DATABASE_URL
         const val CHAT_ENDPOINT = "$BASE_URL/chat-umum.json"
         const val NO_CONNECTION_TEXT = "No connection"
+        const val CALLS_COLLECTION = "calls"
+        const val FIELD_CALLER_ID = "callerId"
+        const val FIELD_CALLEE_ID = "calleeId"
+        const val FIELD_STATUS = "status"
+        const val STATUS_RINGING = "ringing"
+        const val STATUS_CONNECTED = "connected"
+        const val STATUS_ENDED = "ended"
+        const val STATUS_DECLINED = "declined"
         private const val PROFILE_CACHE_TTL_MS = 20_000L
 
         private val cancelledCallIds: MutableSet<String> =
             java.util.Collections.synchronizedSet(linkedSetOf())
+
+        fun callStatusToFirestoreWire(status: VoipCallStatus): String = when (status) {
+            VoipCallStatus.RINGING -> STATUS_RINGING
+            VoipCallStatus.CONNECTED -> STATUS_CONNECTED
+            VoipCallStatus.DECLINED -> STATUS_DECLINED
+            VoipCallStatus.ENDED -> STATUS_ENDED
+            VoipCallStatus.NONE -> STATUS_ENDED
+        }
 
         fun markCallCancelledLocally(callId: String) {
             val clean = callId.trim()
@@ -1680,125 +1704,256 @@ class TellmeRepository(
         }
     }
 
+    private fun firestoreOrNull(): FirebaseFirestore? {
+        return runCatching {
+            val app = FirebaseApp.getInstance()
+            val dbId = app.applicationContext.getString(R.string.firestore_database_id).trim()
+            if (dbId.isBlank()) {
+                Log.e("TellmeCall", "firestore_database_id is blank; cannot attach Firestore calls listener")
+                return null
+            }
+            FirebaseFirestore.getInstance(app, dbId)
+        }.onFailure { err ->
+            Log.e("TellmeCall", "Firestore init failed: ${err.message}", err)
+        }.getOrNull()
+    }
+
+    private fun parseFirestoreCallDocument(doc: DocumentSnapshot): VoipCallSession? {
+        if (!doc.exists()) return null
+        val data = doc.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) ?: return null
+        val callId = data["callId"]?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: doc.id
+        val callerId = data[FIELD_CALLER_ID]?.toString()?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: data["callerUid"]?.toString()?.trim().orEmpty()
+        val calleeId = data[FIELD_CALLEE_ID]?.toString()?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: data["calleeUid"]?.toString()?.trim().orEmpty()
+        if (callerId.isBlank() || calleeId.isBlank()) return null
+
+        val typeRaw = data["callType"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+            ?: data["type"]?.toString()?.trim()
+            ?: "AUDIO"
+        val statusRaw = data[FIELD_STATUS]?.toString()?.trim().orEmpty()
+        val serverTsMs = (data["serverCreatedAt"] as? com.google.firebase.Timestamp)?.toDate()?.time ?: 0L
+        val localCreatedAt = (data["createdAt"] as? Number)?.toLong()
+            ?: data["createdAt"]?.toString()?.toLongOrNull()
+            ?: 0L
+        val createdAtVal = serverTsMs.takeIf { it > 0L } ?: localCreatedAt
+        val endReason = data["endReason"]?.toString().orEmpty()
+
+        return VoipCallSession(
+            callId = callId,
+            roomId = data["roomId"]?.toString().orEmpty()
+                .ifBlank { PinGenerator.buildPrivateRoomId(callerId, calleeId) },
+            callerUid = callerId,
+            callerName = data["callerName"]?.toString()?.takeIf { it.isNotBlank() } ?: "Teman",
+            callerFoto = data["callerFoto"]?.toString().orEmpty(),
+            calleeUid = calleeId,
+            calleeName = data["calleeName"]?.toString()?.takeIf { it.isNotBlank() } ?: "Teman",
+            calleeFoto = data["calleeFoto"]?.toString().orEmpty(),
+            callType = VoipCallType.fromWire(typeRaw),
+            status = VoipCallStatus.fromWire(statusRaw),
+            createdAt = createdAtVal,
+            endReason = endReason
+        )
+    }
+
     fun observeIncomingCall(myUid: String): Flow<VoipCallSession?> = callbackFlow {
+        val cleanUid = myUid.trim()
         val db = databaseOrNull()
-        if (db == null || myUid.isBlank()) {
+        val fs = firestoreOrNull()
+        if (cleanUid.isBlank() || (db == null && fs == null)) {
             val currentUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
-            val msg = "CALL DEBUG path=/voip_calls uid=${currentUser?.uid} email=${currentUser?.email} dbUrl=${TellmeDatabase.DATABASE_URL} (listener skipped: myUidBlank=${myUid.isBlank()} dbNull=${db == null})"
-            Log.w("TellmeCall", msg)
+            Log.w(
+                "TellmeCall",
+                "Incoming listener skipped: uid=${currentUser?.uid} myUidBlank=${cleanUid.isBlank()} fsNull=${fs == null} dbNull=${db == null}"
+            )
             close()
             return@callbackFlow
         }
 
-        val callsRef = db.getReference("voip_calls")
-        val incomingRef = db.getReference("users/$myUid/incoming_call")
-        val callsQuery = callsRef.orderByChild("calleeUid").equalTo(myUid)
-
-        fun handleSessionSnapshot(snapshot: DataSnapshot) {
-            val session = parseCallSnapshot(snapshot)
-            if (session != null &&
-                session.calleeUid == myUid &&
-                session.status == VoipCallStatus.RINGING &&
-                isCallSessionFresh(session)
-            ) {
-                Log.d("TellmeCall", "Incoming call matched callId=${session.callId} from=${session.callerUid} type=${session.callType}")
-                trySend(session)
+        var firestoreRegistration: ListenerRegistration? = null
+        if (fs != null) {
+            val fsQuery = fs.collection(CALLS_COLLECTION)
+                .whereEqualTo(FIELD_CALLEE_ID, cleanUid)
+                .whereEqualTo(FIELD_STATUS, STATUS_RINGING)
+            firestoreRegistration = fsQuery.addSnapshotListener { snapshots, error ->
+                if (error != null) {
+                    Log.e(
+                        "TellmeCall",
+                        "Firestore incoming calls listener error uid=$cleanUid code=${error.code}: ${error.message}",
+                        error
+                    )
+                    return@addSnapshotListener
+                }
+                if (snapshots == null) return@addSnapshotListener
+                for (change in snapshots.documentChanges) {
+                    if (change.type == DocumentChange.Type.REMOVED) continue
+                    val session = parseFirestoreCallDocument(change.document) ?: continue
+                    if (session.calleeUid == cleanUid &&
+                        session.status == VoipCallStatus.RINGING &&
+                        !isCallCancelledLocally(session.callId) &&
+                        isCallSessionFresh(session)
+                    ) {
+                        Log.i(
+                            "TellmeCall",
+                            "INCOMING_CALL_RECEIVED callId=${session.callId} callerId=${session.callerUid} calleeId=${session.calleeUid} status=$STATUS_RINGING type=${session.callType}"
+                        )
+                        trySend(session)
+                    }
+                }
             }
+            Log.i("TellmeCall", "INCOMING_LISTENER_ATTACHED uid=$cleanUid collection=$CALLS_COLLECTION source=firestore")
         }
 
-        val incomingListener = object : ValueEventListener {
-            override fun onDataChange(snapshot: DataSnapshot) {
-                val raw = snapshot.value
-                if (raw == null) {
-                    trySend(null)
-                    return
+        var incomingRef: DatabaseReference? = null
+        var incomingListener: ValueEventListener? = null
+        var callsQueryRef: com.google.firebase.database.Query? = null
+        var callsChildListener: ChildEventListener? = null
+
+        if (db != null) {
+            val callsRef = db.getReference("voip_calls")
+            val rtdbIncomingRef = db.getReference("users/$cleanUid/incoming_call")
+            val rtdbCallsQuery = callsRef.orderByChild("calleeUid").equalTo(cleanUid)
+            incomingRef = rtdbIncomingRef
+            callsQueryRef = rtdbCallsQuery
+
+            fun handleSessionSnapshot(snapshot: DataSnapshot) {
+                val session = parseCallSnapshot(snapshot)
+                if (session != null &&
+                    session.calleeUid == cleanUid &&
+                    session.status == VoipCallStatus.RINGING &&
+                    !isCallCancelledLocally(session.callId) &&
+                    isCallSessionFresh(session)
+                ) {
+                    Log.i(
+                        "TellmeCall",
+                        "INCOMING_CALL_RECEIVED callId=${session.callId} callerId=${session.callerUid} calleeId=${session.calleeUid} status=$STATUS_RINGING type=${session.callType} source=rtdb"
+                    )
+                    trySend(session)
                 }
-                // Fast path: embedded Map payload delivers incoming call with 0 extra roundtrips (<1s!)
-                if (raw is Map<*, *>) {
-                    val embedded = parseCallSnapshot(snapshot)
-                    if (embedded != null &&
-                        embedded.calleeUid == myUid &&
-                        embedded.status == VoipCallStatus.RINGING &&
-                        isCallSessionFresh(embedded)
-                    ) {
-                        Log.d("TellmeCall", "Incoming call FAST embedded callId=${embedded.callId} type=${embedded.callType}")
-                        trySend(embedded)
+            }
+
+            incomingListener = object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    val raw = snapshot.value
+                    if (raw == null) {
+                        trySend(null)
                         return
                     }
-                }
-                val callId = readIncomingCallId(snapshot)
-                if (callId.isBlank()) {
-                    trySend(null)
-                    return
-                }
-                val sessionRef = callsRef.child(callId)
-                logCallDebug(sessionRef, db)
-                sessionRef.addListenerForSingleValueEvent(object : ValueEventListener {
-                    override fun onDataChange(callSnap: DataSnapshot) {
-                        val session = parseCallSnapshot(callSnap)
-                        if (session != null &&
-                            session.status == VoipCallStatus.RINGING &&
-                            isCallSessionFresh(session)
+                    if (raw is Map<*, *>) {
+                        val embedded = parseCallSnapshot(snapshot)
+                        if (embedded != null &&
+                            embedded.calleeUid == cleanUid &&
+                            embedded.status == VoipCallStatus.RINGING &&
+                            !isCallCancelledLocally(embedded.callId) &&
+                            isCallSessionFresh(embedded)
                         ) {
-                            trySend(session)
-                        } else if (session == null ||
-                            session.status == VoipCallStatus.ENDED ||
-                            session.status == VoipCallStatus.DECLINED
-                        ) {
-                            trySend(null)
+                            Log.i(
+                                "TellmeCall",
+                                "INCOMING_CALL_RECEIVED callId=${embedded.callId} callerId=${embedded.callerUid} calleeId=${embedded.calleeUid} status=$STATUS_RINGING type=${embedded.callType} source=rtdb_embedded"
+                            )
+                            trySend(embedded)
+                            return
                         }
                     }
-
-                    override fun onCancelled(error: DatabaseError) {
-                        val msg = "CALL DEBUG read failed path=${sessionRef.path} error=${error.message}"
-                        Log.e("TellmeCall", msg, error.toException())
+                    val callId = readIncomingCallId(snapshot)
+                    if (callId.isBlank()) {
+                        trySend(null)
+                        return
                     }
-                })
+                    val sessionRef = callsRef.child(callId)
+                    sessionRef.addListenerForSingleValueEvent(object : ValueEventListener {
+                        override fun onDataChange(callSnap: DataSnapshot) {
+                            val session = parseCallSnapshot(callSnap)
+                            if (session != null &&
+                                session.status == VoipCallStatus.RINGING &&
+                                !isCallCancelledLocally(session.callId) &&
+                                isCallSessionFresh(session)
+                            ) {
+                                Log.i(
+                                    "TellmeCall",
+                                    "INCOMING_CALL_RECEIVED callId=${session.callId} callerId=${session.callerUid} calleeId=${session.calleeUid} status=$STATUS_RINGING type=${session.callType} source=rtdb_lookup"
+                                )
+                                trySend(session)
+                            } else if (session == null ||
+                                session.status == VoipCallStatus.ENDED ||
+                                session.status == VoipCallStatus.DECLINED
+                            ) {
+                                trySend(null)
+                            }
+                        }
+
+                        override fun onCancelled(error: DatabaseError) {
+                            Log.e("TellmeCall", "CALL DEBUG read failed path=${sessionRef.path} error=${error.message}", error.toException())
+                        }
+                    })
+                }
+
+                override fun onCancelled(error: DatabaseError) {
+                    Log.e("TellmeCall", "CALL DEBUG listener cancelled path=${rtdbIncomingRef.path} code=${error.code} message=${error.message}", error.toException())
+                }
             }
 
-            override fun onCancelled(error: DatabaseError) {
-                val msg = "CALL DEBUG listener cancelled path=${incomingRef.path} code=${error.code} message=${error.message}"
-                Log.e("TellmeCall", msg, error.toException())
-                println(msg)
+            callsChildListener = object : ChildEventListener {
+                override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                    handleSessionSnapshot(snapshot)
+                }
+
+                override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
+                    handleSessionSnapshot(snapshot)
+                }
+
+                override fun onChildRemoved(snapshot: DataSnapshot) = Unit
+                override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
+                override fun onCancelled(error: DatabaseError) {
+                    Log.e("TellmeCall", "CALL DEBUG listener cancelled path=${callsRef.path} code=${error.code} message=${error.message}", error.toException())
+                }
             }
+
+            logCallDebug(callsRef, db)
+            logCallDebug(rtdbIncomingRef, db)
+            rtdbIncomingRef.addValueEventListener(incomingListener)
+            rtdbCallsQuery.addChildEventListener(callsChildListener)
         }
-
-        val callsChildListener = object : ChildEventListener {
-            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
-                handleSessionSnapshot(snapshot)
-            }
-
-            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
-                handleSessionSnapshot(snapshot)
-            }
-
-            override fun onChildRemoved(snapshot: DataSnapshot) = Unit
-            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
-            override fun onCancelled(error: DatabaseError) {
-                val msg = "CALL DEBUG listener cancelled path=${callsRef.path} code=${error.code} message=${error.message}"
-                Log.e("TellmeCall", msg, error.toException())
-                println(msg)
-            }
-        }
-
-        logCallDebug(callsRef, db)
-        logCallDebug(incomingRef, db)
-        incomingRef.addValueEventListener(incomingListener)
-        callsQuery.addChildEventListener(callsChildListener)
 
         awaitClose {
-            runCatching { incomingRef.removeEventListener(incomingListener) }
-            runCatching { callsQuery.removeEventListener(callsChildListener) }
+            runCatching { firestoreRegistration?.remove() }
+            if (incomingRef != null && incomingListener != null) {
+                runCatching { incomingRef.removeEventListener(incomingListener) }
+            }
+            if (callsQueryRef != null && callsChildListener != null) {
+                runCatching { callsQueryRef.removeEventListener(callsChildListener) }
+            }
         }
     }
 
     fun observeCallSession(callId: String): Flow<VoipCallSession?> = callbackFlow {
+        val cleanId = callId.trim()
         val db = databaseOrNull()
-        if (db == null || callId.isBlank()) {
+        val fs = firestoreOrNull()
+        if (cleanId.isBlank() || (db == null && fs == null)) {
             close()
             return@callbackFlow
         }
-        val ref = db.getReference("voip_calls/$callId")
+
+        var fsRegistration: ListenerRegistration? = null
+        if (fs != null) {
+            fsRegistration = fs.collection(CALLS_COLLECTION).document(cleanId)
+                .addSnapshotListener { doc, error ->
+                    if (error != null) {
+                        Log.w("TellmeCall", "Firestore observeCallSession error callId=$cleanId: ${error.message}")
+                        return@addSnapshotListener
+                    }
+                    if (doc == null || !doc.exists()) return@addSnapshotListener
+                    val session = parseFirestoreCallDocument(doc)
+                    if (session != null) {
+                        trySend(session)
+                    }
+                }
+        }
+
+        val ref = db?.getReference("voip_calls/$cleanId")
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 if (!snapshot.exists()) {
@@ -1809,14 +1964,21 @@ class TellmeRepository(
             }
 
             override fun onCancelled(error: DatabaseError) {
-                val msg = "CALL DEBUG session listener cancelled path=${ref.path} code=${error.code} message=${error.message}"
+                val msg = "CALL DEBUG session listener cancelled path=${ref?.path} code=${error.code} message=${error.message}"
                 Log.e("TellmeCall", msg, error.toException())
                 println(msg)
             }
         }
-        logCallDebug(ref, db)
-        ref.addValueEventListener(listener)
-        awaitClose { runCatching { ref.removeEventListener(listener) } }
+        if (ref != null && db != null) {
+            logCallDebug(ref, db)
+            ref.addValueEventListener(listener)
+        }
+        awaitClose {
+            runCatching { fsRegistration?.remove() }
+            if (ref != null) {
+                runCatching { ref.removeEventListener(listener) }
+            }
+        }
     }
 
     fun observeIncomingFriendRequestsSignal(myUid: String): Flow<Long> = callbackFlow {
@@ -2188,8 +2350,12 @@ class TellmeRepository(
         if (!snapshot.exists()) return null
         val callId = snapshot.child("callId").getValue(String::class.java)
             ?.takeIf { it.isNotBlank() } ?: snapshot.key.orEmpty()
-        val callerUid = snapshot.child("callerUid").getValue(String::class.java).orEmpty()
-        val calleeUid = snapshot.child("calleeUid").getValue(String::class.java).orEmpty()
+        val callerUid = snapshot.child(FIELD_CALLER_ID).getValue(String::class.java)
+            ?.takeIf { it.isNotBlank() }
+            ?: snapshot.child("callerUid").getValue(String::class.java).orEmpty()
+        val calleeUid = snapshot.child(FIELD_CALLEE_ID).getValue(String::class.java)
+            ?.takeIf { it.isNotBlank() }
+            ?: snapshot.child("calleeUid").getValue(String::class.java).orEmpty()
         if (callerUid.isBlank() || calleeUid.isBlank()) return null
 
         val typeRaw = snapshot.child("callType").getValue(String::class.java)
@@ -2249,12 +2415,19 @@ class TellmeRepository(
                     IllegalStateException("Sesi login belum aktif (uid=null). Silakan login terlebih dahulu.")
                 )
             }
+            val cleanCalleeUid = callee.uid.trim()
+            if (cleanCalleeUid.isBlank() || cleanCalleeUid == authUid || cleanCalleeUid.any { it.isWhitespace() }) {
+                Log.e("TellmeCall", "initiateVoipCall aborted: invalid calleeId='$cleanCalleeUid' authUid='$authUid'")
+                return@withContext Result.failure(
+                    IllegalArgumentException("UID tujuan panggilan tidak valid")
+                )
+            }
 
-            if (!skipServerBlockCheck && isBlockedEitherWay(caller.uid, callee.uid)) {
+            if (!skipServerBlockCheck && isBlockedEitherWay(authUid, cleanCalleeUid)) {
                 return@withContext Result.failure(IllegalStateException("Panggilan tidak dapat terhubung (diblokir)"))
             }
 
-            val roomId = PinGenerator.buildPrivateRoomId(caller.uid, callee.uid)
+            val roomId = PinGenerator.buildPrivateRoomId(authUid, cleanCalleeUid)
             val callId = presetCallId?.takeIf { it.isNotBlank() }
                 ?: "call_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
 
@@ -2268,10 +2441,10 @@ class TellmeRepository(
             val session = VoipCallSession(
                 callId = callId,
                 roomId = roomId,
-                callerUid = caller.uid,
+                callerUid = authUid,
                 callerName = caller.username.ifBlank { caller.nama },
                 callerFoto = caller.foto,
-                calleeUid = callee.uid,
+                calleeUid = cleanCalleeUid,
                 calleeName = callee.username.ifBlank { callee.nama },
                 calleeFoto = callee.foto,
                 callType = callType,
@@ -2282,6 +2455,8 @@ class TellmeRepository(
             val payload = hashMapOf<String, Any>(
                 "callId" to session.callId,
                 "roomId" to session.roomId,
+                FIELD_CALLER_ID to session.callerUid,
+                FIELD_CALLEE_ID to session.calleeUid,
                 "callerUid" to session.callerUid,
                 "callerName" to session.callerName,
                 "callerFoto" to session.callerFoto,
@@ -2290,47 +2465,104 @@ class TellmeRepository(
                 "calleeFoto" to session.calleeFoto,
                 "type" to session.callType.name,
                 "callType" to session.callType.name,
-                "status" to session.status.name,
+                FIELD_STATUS to STATUS_RINGING,
                 "createdAt" to session.createdAt,
                 "serverCreatedAt" to ServerValue.TIMESTAMP,
                 "endReason" to ""
             )
 
+            val firestorePayload = hashMapOf<String, Any>(
+                "callId" to session.callId,
+                "roomId" to session.roomId,
+                FIELD_CALLER_ID to session.callerUid,
+                FIELD_CALLEE_ID to session.calleeUid,
+                "callerName" to session.callerName,
+                "callerFoto" to session.callerFoto,
+                "calleeName" to session.calleeName,
+                "calleeFoto" to session.calleeFoto,
+                "type" to session.callType.name,
+                "callType" to session.callType.name,
+                FIELD_STATUS to STATUS_RINGING,
+                "createdAt" to session.createdAt,
+                "serverCreatedAt" to FieldValue.serverTimestamp(),
+                "endReason" to ""
+            )
+
             val callRef = activeDb.getReference("voip_calls").child(callId)
             val signalRef = activeDb.getReference("calls").child(callId)
-            val incomingRef = activeDb.getReference("users").child(callee.uid).child("incoming_call")
+            val incomingRef = activeDb.getReference("users").child(cleanCalleeUid).child("incoming_call")
+            val fs = firestoreOrNull()
             logCallDebug(callRef, activeDb)
             logCallDebug(incomingRef, activeDb)
 
-            // Write voip_calls, calls signaling mirror, and incoming_call in PARALLEL for <1s ring latency.
-            // Re-check cancellation guard before and immediately after so a quick hangup never causes ghost ringing.
+            // Write Firestore calls/{callId} (primary 2-way incoming call source)
+            // + RTDB voip_calls, calls mirror, and incoming_call in PARALLEL for <1s ring latency.
+            var firestoreOk = false
+            var rtdbOk = false
             coroutineScope {
-                val writeVoip = async { callRef.setValue(payload).awaitResult() }
+                val writeFirestore = async {
+                    if (fs != null) {
+                        runCatching {
+                            fs.collection(CALLS_COLLECTION)
+                                .document(callId)
+                                .set(firestorePayload, SetOptions.merge())
+                                .awaitResult()
+                            firestoreOk = true
+                            Log.i(
+                                "TellmeCall",
+                                "CALL_CREATE_FIRESTORE_OK callId=$callId callerId=$authUid calleeId=$cleanCalleeUid status=$STATUS_RINGING"
+                            )
+                        }.onFailure { err ->
+                            Log.e("TellmeCall", "CALL_CREATE_FIRESTORE_FAILED callId=$callId: ${err.message}", err)
+                        }
+                    }
+                }
+                val writeVoip = async {
+                    runCatching {
+                        callRef.setValue(payload).awaitResult()
+                        rtdbOk = true
+                    }.onFailure { err ->
+                        Log.e("TellmeCall", "voip_calls/$callId write failed: ${err.message}", err)
+                    }
+                }
                 val writeSignal = async {
                     runCatching { signalRef.updateChildren(payload).awaitResult() }
                         .onFailure { err -> Log.w("TellmeWebRTC", "calls/$callId metadata mirror failed: ${err.message}") }
                 }
                 val writeIncoming = async {
                     if (!isCallCancelledLocally(callId)) {
-                        // Embed compact session payload so callee rings immediately with 0 extra RTT
-                        // (still 100% backward compatible with readIncomingCallId which reads Map["callId"]!)
-                        incomingRef.setValue(payload).awaitResult()
+                        runCatching {
+                            incomingRef.setValue(payload).awaitResult()
+                            rtdbOk = true
+                        }.onFailure { err ->
+                            Log.e("TellmeCall", "incoming_call/$cleanCalleeUid write failed: ${err.message}", err)
+                        }
                     }
                 }
+                writeFirestore.await()
                 writeVoip.await()
                 writeSignal.await()
                 writeIncoming.await()
             }
 
+            if (!firestoreOk && !rtdbOk) {
+                return@withContext Result.failure(IllegalStateException("Gagal membuat panggilan di server"))
+            }
+
             if (isCallCancelledLocally(callId)) {
                 Log.d("TellmeCall", "initiateVoipCall cancelled MID-FLIGHT, cleaning up callId=$callId")
+                runCatching {
+                    fs?.collection(CALLS_COLLECTION)?.document(callId)?.update(
+                        mapOf(FIELD_STATUS to STATUS_ENDED, "endReason" to "HANGUP")
+                    )
+                }
                 runCatching { incomingRef.removeValue() }
-                runCatching { callRef.updateChildren(mapOf("status" to VoipCallStatus.ENDED.name, "endReason" to "HANGUP")) }
-                runCatching { signalRef.updateChildren(mapOf("status" to VoipCallStatus.ENDED.name, "endReason" to "HANGUP")) }
+                runCatching { callRef.updateChildren(mapOf(FIELD_STATUS to STATUS_ENDED, "endReason" to "HANGUP")) }
+                runCatching { signalRef.updateChildren(mapOf(FIELD_STATUS to STATUS_ENDED, "endReason" to "HANGUP")) }
                 return@withContext Result.failure(IllegalStateException("Panggilan dibatalkan"))
             }
 
-            Log.d("TellmeCall", "initiateVoipCall OK callId=$callId roomId=$roomId caller=${caller.uid} callee=${callee.uid} type=$callType")
+            Log.i("TellmeCall", "initiateVoipCall OK callId=$callId roomId=$roomId callerId=$authUid calleeId=$cleanCalleeUid status=$STATUS_RINGING type=$callType firestoreOk=$firestoreOk rtdbOk=$rtdbOk")
             Result.success(session)
         } catch (e: Exception) {
             val msg = "CALL DEBUG initiateVoipCall failed error=${e.message}"
@@ -2395,7 +2627,8 @@ class TellmeRepository(
             val activeDb = databaseOrNull()
                 ?: return@withContext Result.failure(IllegalStateException("Firebase Database belum siap"))
 
-            val updates = hashMapOf<String, Any>("status" to newStatus.name)
+            val wireStatus = callStatusToFirestoreWire(newStatus)
+            val updates = hashMapOf<String, Any>(FIELD_STATUS to wireStatus)
             if (endReason.isNotBlank()) {
                 updates["endReason"] = endReason
             } else if (newStatus == VoipCallStatus.DECLINED) {
@@ -2412,22 +2645,38 @@ class TellmeRepository(
                 }
             }
 
+            val fs = firestoreOrNull()
             coroutineScope {
+                val uFs = async {
+                    if (fs != null) {
+                        runCatching {
+                            fs.collection(CALLS_COLLECTION)
+                                .document(session.callId)
+                                .update(updates)
+                                .awaitResult()
+                        }.onFailure { err ->
+                            Log.w("TellmeCall", "Firestore updateCallStatus failed callId=${session.callId} status=$wireStatus: ${err.message}")
+                        }
+                    }
+                }
                 val u1 = async {
-                    activeDb.getReference("voip_calls")
-                        .child(session.callId)
-                        .updateChildren(updates)
-                        .awaitResult()
+                    runCatching {
+                        activeDb.getReference("voip_calls")
+                            .child(session.callId)
+                            .updateChildren(updates)
+                            .awaitResult()
+                    }
                 }
                 val u2 = async {
                     runCatching {
                         activeDb.getReference("calls").child(session.callId).updateChildren(updates).awaitResult()
                     }
                 }
+                uFs.await()
                 u1.await()
                 u2.await()
             }
-            Log.d("TellmeCall", "updateCallStatus OK callId=${session.callId} status=$newStatus reason=$endReason")
+            Log.d("TellmeCall", "updateCallStatus OK callId=${session.callId} status=$wireStatus reason=$endReason")
 
             if (newStatus == VoipCallStatus.ENDED || newStatus == VoipCallStatus.DECLINED) {
                 // Clean up ephemeral signaling candidates once call ends

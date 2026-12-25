@@ -143,25 +143,17 @@ fun LoginScreen(
                 modifier = Modifier.widthIn(max = 480.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Surface(
+                Image(
+                    painter = painterResource(
+                        id = R.drawable.tellme_logo_wordmark
+                    ),
+                    contentDescription = stringResource(id = R.string.app_name),
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier
-                        .size(114.dp)
-                        .border(2.dp, TellmeGlassHighlight, CircleShape),
-                    shape = CircleShape,
-                    color = TellmeSoftMintBg,
-                    shadowElevation = 10.dp
-                ) {
-                    Image(
-                        painter = painterResource(
-                            id = R.drawable.tellme_dove_icon_1797451215531
-                        ),
-                        contentDescription = stringResource(id = R.string.chat_dove_cd),
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(CircleShape)
-                    )
-                }
+                        .width(240.dp)
+                        .height(108.dp)
+                        .testTag("login_brand_logo")
+                )
 
                 Spacer(modifier = Modifier.height(26.dp))
 

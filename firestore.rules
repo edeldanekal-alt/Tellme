@@ -1,0 +1,89 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isNonEmptyString(value) {
+      return value is string && value.size() > 0;
+    }
+
+    function isValidCallCreate(data) {
+      return isSignedIn()
+        && isNonEmptyString(data.callerId)
+        && isNonEmptyString(data.calleeId)
+        && data.callerId == request.auth.uid
+        && data.calleeId != request.auth.uid
+        && data.status == 'ringing'
+        && (!('callId' in data) || isNonEmptyString(data.callId))
+        && (!('roomId' in data) || data.roomId is string)
+        && (!('callerName' in data) || data.callerName is string)
+        && (!('callerFoto' in data) || data.callerFoto is string)
+        && (!('calleeName' in data) || data.calleeName is string)
+        && (!('calleeFoto' in data) || data.calleeFoto is string)
+        && (!('callType' in data) || data.callType in ['AUDIO', 'VIDEO'])
+        && (!('type' in data) || data.type in ['AUDIO', 'VIDEO'])
+        && (!('createdAt' in data) || data.createdAt is int || data.createdAt is float)
+        && (!('serverCreatedAt' in data) || (data.serverCreatedAt is timestamp && data.serverCreatedAt <= request.time))
+        && (!('endReason' in data) || data.endReason is string);
+    }
+
+    function isCallParticipant(callData) {
+      return isSignedIn()
+        && (callData.callerId == request.auth.uid || callData.calleeId == request.auth.uid);
+    }
+
+    function isValidCallUpdate(existingData, nextData) {
+      return isCallParticipant(existingData)
+        && nextData.callerId == existingData.callerId
+        && nextData.calleeId == existingData.calleeId
+        && nextData.status in ['ringing', 'connected', 'ended', 'declined']
+        && (!('endReason' in nextData) || nextData.endReason is string);
+    }
+
+    function isValidIceCandidate(data) {
+      return isSignedIn()
+        && (!('sdpMid' in data) || data.sdpMid is string)
+        && (!('sdpMLineIndex' in data) || data.sdpMLineIndex is int)
+        && isNonEmptyString(data.candidate)
+        && (!('createdAt' in data) || data.createdAt is int || data.createdAt is float);
+    }
+
+    match /calls/{callId} {
+      // Allow any signed-in participant (caller or callee) to read and listen for incoming calls
+      allow read: if isCallParticipant(resource.data);
+
+      // Allow signed-in caller to create a ringing call targeting a real callee UID
+      allow create: if isValidCallCreate(request.resource.data);
+
+      // Allow caller or callee to update call status (connected / ended / declined) without hijacking callerId/calleeId
+      allow update: if isValidCallUpdate(resource.data, request.resource.data);
+
+      allow delete: if false;
+
+      match /callerCandidates/{candidateId} {
+        allow read: if isSignedIn()
+          && isCallParticipant(get(/databases/$(database)/documents/calls/$(callId)).data);
+        allow create: if isSignedIn()
+          && get(/databases/$(database)/documents/calls/$(callId)).data.callerId == request.auth.uid
+          && isValidIceCandidate(request.resource.data);
+        allow update, delete: if false;
+      }
+
+      match /calleeCandidates/{candidateId} {
+        allow read: if isSignedIn()
+          && isCallParticipant(get(/databases/$(database)/documents/calls/$(callId)).data);
+        allow create: if isSignedIn()
+          && get(/databases/$(database)/documents/calls/$(callId)).data.calleeId == request.auth.uid
+          && isValidIceCandidate(request.resource.data);
+        allow update, delete: if false;
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

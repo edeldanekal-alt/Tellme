@@ -227,7 +227,8 @@ class TellmeBackgroundSyncService : Service() {
                                 context = applicationContext,
                                 ringtone = callTone,
                                 isIncoming = true,
-                                customFilePath = customCallPath
+                                customFilePath = customCallPath,
+                                vibrateEnabled = vibrate
                             )
                         }
                     } else {

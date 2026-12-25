@@ -276,6 +276,8 @@ class ChatViewModel @JvmOverloads constructor(
     private var bannerDismissJob: Job? = null
     private var typingIdleJob: Job? = null
     private var incomingCallObserverJob: Job? = null
+    @Volatile
+    private var observedIncomingCallUid: String = ""
     private var activeCallObserverJob: Job? = null
     private var friendsSignalObserverJob: Job? = null
     private var requestsSignalObserverJob: Job? = null
@@ -498,6 +500,7 @@ class ChatViewModel @JvmOverloads constructor(
     override fun onCleared() {
         super.onCleared()
         detachActivePrivateChatListeners()
+        stopIncomingCallListener()
         stopRealtimeObservers()
         voipEngine.stop()
         TellmeSoundPlayer.stopCallRingTone()
@@ -527,9 +530,36 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
-    private fun stopRealtimeObservers() {
+    private fun stopIncomingCallListener() {
         incomingCallObserverJob?.cancel()
         incomingCallObserverJob = null
+        observedIncomingCallUid = ""
+    }
+
+    private fun ensureIncomingCallListener(uid: String) {
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) return
+        if (observedIncomingCallUid == cleanUid && incomingCallObserverJob?.isActive == true) {
+            return
+        }
+        stopIncomingCallListener()
+        observedIncomingCallUid = cleanUid
+        voipEngine.warmUp()
+        incomingCallObserverJob = viewModelScope.launch {
+            repository.observeIncomingCall(cleanUid).collect { incoming ->
+                if (incoming != null && incoming.status == VoipCallStatus.RINGING) {
+                    val activeUser = _uiState.value.currentUser ?: TellmeUser(
+                        uid = cleanUid,
+                        username = "",
+                        nama = ""
+                    )
+                    handleIncomingCallSession(activeUser, incoming)
+                }
+            }
+        }
+    }
+
+    private fun stopRealtimeObservers() {
         activeCallObserverJob?.cancel()
         activeCallObserverJob = null
         friendsSignalObserverJob?.cancel()
@@ -701,15 +731,8 @@ class ChatViewModel @JvmOverloads constructor(
         // Pre-warm WebRTC EglBase + PeerConnectionFactory in background for 0ms call startup
         voipEngine.warmUp()
 
-        // 1. Firebase SDK Real-Time Incoming VoIP Call Listener (onValue + onChildAdded)
-        incomingCallObserverJob = viewModelScope.launch {
-            repository.observeIncomingCall(user.uid).collect { incoming ->
-                val activeUser = _uiState.value.currentUser ?: return@collect
-                if (incoming != null && incoming.status == VoipCallStatus.RINGING) {
-                    handleIncomingCallSession(activeUser, incoming)
-                }
-            }
-        }
+        // 1. Keep Firestore + RTDB real-time incoming call listener attached continuously while logged in
+        ensureIncomingCallListener(user.uid)
 
         // 2. Firebase SDK Real-Time Friend Request Listener
         requestsSignalObserverJob = viewModelScope.launch {
@@ -832,6 +855,7 @@ class ChatViewModel @JvmOverloads constructor(
             pinnedChatsJob?.cancel()
             pinnedChatsJob = null
             bannerDismissJob?.cancel()
+            stopIncomingCallListener()
             viewModelScope.launch { preferences.setLastActiveUid("") }
             voipEngine.stop()
             voipStartedCallId = null
@@ -869,9 +893,12 @@ class ChatViewModel @JvmOverloads constructor(
         }
 
         if (newUid == activeAuthUid && _uiState.value.currentUser != null) {
+            ensureIncomingCallListener(newUid)
             return
         }
         activeAuthUid = newUid
+        // Attach real-time incoming call listener immediately on login (stays alive across screens & onStop)
+        ensureIncomingCallListener(newUid)
         viewModelScope.launch { preferences.setLastActiveUid(newUid) }
         hiddenMessagesJob?.cancel()
         hiddenMessagesJob = viewModelScope.launch {
@@ -5641,13 +5668,20 @@ class ChatViewModel @JvmOverloads constructor(
 
     private fun startCall(friend: TellmeUser, callType: VoipCallType) {
         val user = _uiState.value.currentUser ?: return
+        val cleanCalleeUid = friend.uid.trim()
+        if (cleanCalleeUid.isBlank() || cleanCalleeUid == user.uid || cleanCalleeUid.any { it.isWhitespace() }) {
+            Log.e("TellmeCall", "startCall aborted: invalid calleeId='$cleanCalleeUid' callerUid='${user.uid}'")
+            _uiState.update { it.copy(toastFeedback = "UID penerima panggilan tidak valid") }
+            return
+        }
         if (_uiState.value.activeCall != null) return
-        if (_uiState.value.blockedUsers.any { it.uid == friend.uid }) {
+        if (_uiState.value.blockedUsers.any { it.uid == cleanCalleeUid }) {
             _uiState.update { it.copy(blockedCallTarget = friend) }
             return
         }
 
-        val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
+        val targetFriend = if (friend.uid == cleanCalleeUid) friend else friend.copy(uid = cleanCalleeUid)
+        val roomId = PinGenerator.buildPrivateRoomId(user.uid, cleanCalleeUid)
         val callId = "call_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
         val optimisticSession = VoipCallSession(
             callId = callId,
@@ -5695,7 +5729,7 @@ class ChatViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             repository.initiateVoipCall(
                 caller = user,
-                callee = friend,
+                callee = targetFriend,
                 callType = callType,
                 presetCallId = callId,
                 skipServerBlockCheck = true
@@ -5932,6 +5966,8 @@ class ChatViewModel @JvmOverloads constructor(
 
     private suspend fun handleIncomingCallSession(user: TellmeUser, incoming: VoipCallSession) {
         if (_uiState.value.activeCall != null) return
+        if (TellmeRepository.isCallCancelledLocally(incoming.callId)) return
+        if (CallNotificationDismissReceiver.isDismissed(incoming.callId)) return
         val blocked = repository.isBlockedEitherWay(user.uid, incoming.callerUid)
         if (blocked) {
             repository.updateCallStatus(incoming, VoipCallStatus.DECLINED)
@@ -5945,14 +5981,15 @@ class ChatViewModel @JvmOverloads constructor(
                 isCallMuted = false,
                 isCallSpeakerOn = isVideo,
                 isVideoCallCameraOn = true,
-                useFrontCamera = true
+                useFrontCamera = true,
+                isCallMinimized = false
             )
         }
         voipEngine.warmUp()
         startActiveCallObserver(user, incoming.callId)
         val appCtx = getApplication<Application>().applicationContext
         val callRingtone = _uiState.value.selectedCallRingtone
-        if (CallNotificationDismissReceiver.isDismissed(incoming.callId)) return
+        val vibrateEnabled = _uiState.value.vibrateEnabled
         TellmeNotificationHelper.showIncomingCallNotification(
             context = appCtx,
             callerName = incoming.callerName,
@@ -5960,7 +5997,7 @@ class ChatViewModel @JvmOverloads constructor(
             isVideoCall = isVideo,
             silentInNotification = true,
             callId = incoming.callId,
-            vibrateEnabled = _uiState.value.vibrateEnabled
+            vibrateEnabled = vibrateEnabled
         )
         showTopBanner(
             InAppBannerAlert(
@@ -5975,7 +6012,8 @@ class ChatViewModel @JvmOverloads constructor(
             context = appCtx,
             ringtone = callRingtone,
             isIncoming = true,
-            customFilePath = activeCustomCallRingtonePath()
+            customFilePath = activeCustomCallRingtonePath(),
+            vibrateEnabled = vibrateEnabled
         )
     }
 

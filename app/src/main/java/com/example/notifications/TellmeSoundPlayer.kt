@@ -5,8 +5,13 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationAttributes
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import com.aistudio.tellme.kqmtxz.R
 import com.example.data.TellmeRingtone
 
@@ -16,6 +21,8 @@ object TellmeSoundPlayer {
     private var activePreviewPlayer: MediaPlayer? = null
     private var activeIncomingPlayer: MediaPlayer? = null
     private var activeLoopPlayer: MediaPlayer? = null
+    @Volatile
+    private var activeVibrator: Vibrator? = null
     private var activeWelcomePlayer: MediaPlayer? = null
     @Volatile
     private var welcomePlayedThisProcess: Boolean = false
@@ -278,11 +285,55 @@ object TellmeSoundPlayer {
         }
     }
 
+    private fun resolveVibrator(context: Context): Vibrator? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val manager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                manager?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+        }.getOrNull()
+    }
+
+    private fun startRingVibration(context: Context) {
+        val vibrator = resolveVibrator(context) ?: return
+        if (!vibrator.hasVibrator()) return
+        runCatching {
+            val pattern = longArrayOf(0L, 650L, 450L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val effect = VibrationEffect.createWaveform(pattern, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val attrs = VibrationAttributes.Builder()
+                        .setUsage(VibrationAttributes.USAGE_RINGTONE)
+                        .build()
+                    vibrator.vibrate(effect, attrs)
+                } else {
+                    vibrator.vibrate(effect)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(pattern, 0)
+            }
+            activeVibrator = vibrator
+        }
+    }
+
+    private fun stopRingVibration() {
+        val vibrator = activeVibrator
+        activeVibrator = null
+        if (vibrator != null) {
+            runCatching { vibrator.cancel() }
+        }
+    }
+
     fun startCallRingTone(
         context: Context,
         ringtone: TellmeRingtone,
         isIncoming: Boolean,
-        customFilePath: String? = null
+        customFilePath: String? = null,
+        vibrateEnabled: Boolean = true
     ) {
         stopCallRingTone()
         val validCustom = if (isIncoming) {
@@ -290,12 +341,17 @@ object TellmeSoundPlayer {
         } else {
             null
         }
+        val audioManager = if (isIncoming) {
+            context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        } else {
+            null
+        }
+        val ringerMode = audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+        if (isIncoming && vibrateEnabled && ringerMode != AudioManager.RINGER_MODE_SILENT) {
+            startRingVibration(context)
+        }
         val resId = if (isIncoming) {
-            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            if (audioManager != null && audioManager.ringerMode == AudioManager.RINGER_MODE_SILENT) {
-                return
-            }
-            if (audioManager != null && audioManager.ringerMode == AudioManager.RINGER_MODE_VIBRATE) {
+            if (ringerMode == AudioManager.RINGER_MODE_SILENT || ringerMode == AudioManager.RINGER_MODE_VIBRATE) {
                 return
             }
             if (validCustom == null) rawResForRingtone(ringtone) ?: return else 0
@@ -340,6 +396,7 @@ object TellmeSoundPlayer {
     }
 
     fun stopCallRingTone() {
+        stopRingVibration()
         mainHandler.post {
             val player = activeLoopPlayer
             activeLoopPlayer = null

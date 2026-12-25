@@ -297,13 +297,11 @@ class TellmeWebRtcEngine(
     private fun firestoreOrNull(): FirebaseFirestore? {
         return runCatching {
             val app = FirebaseApp.getInstance()
-            val dbId = runCatching { context.getString(R.string.firestore_database_id) }.getOrNull().orEmpty().trim()
-            if (dbId.isNotBlank()) {
-                runCatching { FirebaseFirestore.getInstance(app, dbId) }
-                    .getOrElse { FirebaseFirestore.getInstance(app) }
-            } else {
-                FirebaseFirestore.getInstance(app)
+            val dbId = context.getString(R.string.firestore_database_id).trim()
+            if (dbId.isBlank()) {
+                return null
             }
+            FirebaseFirestore.getInstance(app, dbId)
         }.onFailure { err ->
             logCrashlytics("Firestore init unavailable: ${err.message}", err)
         }.getOrNull()

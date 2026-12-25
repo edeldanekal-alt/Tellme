@@ -383,12 +383,12 @@ class MainActivity : ComponentActivity() {
                     uiState.showSplash -> "splash"
                     !isFirebaseReady -> "firebase_init_error"
                     firebaseUser == null -> "login"
+                    uiState.activeCall != null && (!uiState.isCallMinimized || isInPipMode) -> "voice_call"
                     uiState.isProfileLoading -> "loading_profile"
                     uiState.profileLoadError != null -> "profile_error"
                     uiState.currentUser == null -> "create_profile"
                     uiState.showProfileCreatedBanner -> "profile_created"
                     uiState.appLockConfig.enabled && uiState.isAppLocked -> "app_lock"
-                    uiState.activeCall != null && (!uiState.isCallMinimized || isInPipMode) -> "voice_call"
                     uiState.showSettings -> "settings"
                     uiState.showMyProfile -> "my_profile"
                     uiState.activePrivateFriend != null -> "private_chat"
@@ -578,11 +578,11 @@ class MainActivity : ComponentActivity() {
 
                             "voice_call" -> {
                                 val call = uiState.activeCall
-                                val me = uiState.currentUser
-                                if (call != null && me != null) {
+                                val activeUid = uiState.currentUser?.uid ?: firebaseUser?.uid.orEmpty()
+                                if (call != null && activeUid.isNotBlank()) {
                                     VoiceCallScreen(
                                         session = call,
-                                        myUid = me.uid,
+                                        myUid = activeUid,
                                         isMuted = uiState.isCallMuted,
                                         isSpeakerOn = uiState.isCallSpeakerOn,
                                         eglContext = eglContext,
