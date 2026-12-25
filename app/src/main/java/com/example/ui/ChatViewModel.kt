@@ -57,6 +57,7 @@ import com.example.notifications.TellmeSoundPlayer
 import com.example.notifications.TellmeTransferService
 import com.example.voip.TellmeWebRtcEngine
 import com.example.voip.VoipNetworkQuality
+import com.example.voip.WebRtcDebugInfo
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import org.webrtc.EglBase
@@ -246,6 +247,7 @@ class ChatViewModel @JvmOverloads constructor(
     val remoteVideoTrack: StateFlow<VideoTrack?> = voipEngine.remoteVideoTrack
     val voipNetworkQuality: StateFlow<VoipNetworkQuality> = voipEngine.networkQuality
     val iceConnected: StateFlow<Boolean> = voipEngine.iceConnected
+    val webrtcDebugInfo: StateFlow<WebRtcDebugInfo> = voipEngine.debugInfo
     private var voipStartedCallId: String? = null
     private var callConnectedAtMillis: Long = 0L
     private val loggedCallIds = mutableSetOf<String>()

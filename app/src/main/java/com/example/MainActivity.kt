@@ -259,6 +259,7 @@ class MainActivity : ComponentActivity() {
             val remoteVideoTrack by viewModel.remoteVideoTrack.collectAsStateWithLifecycle()
             val iceConnected by viewModel.iceConnected.collectAsStateWithLifecycle()
             val voipNetworkQuality by viewModel.voipNetworkQuality.collectAsStateWithLifecycle()
+            val webrtcDebugInfo by viewModel.webrtcDebugInfo.collectAsStateWithLifecycle()
             val isDarkMode = uiState.themeMode == AppThemeMode.DARK
 
             TellmeTheme(darkTheme = isDarkMode) {
@@ -593,6 +594,7 @@ class MainActivity : ComponentActivity() {
                                         useFrontCamera = uiState.useFrontCamera,
                                         isInPipMode = isInPipMode,
                                         networkQuality = voipNetworkQuality,
+                                        debugInfo = webrtcDebugInfo,
                                         onMinimizeToPip = viewModel::minimizeActiveCall,
                                         onAcceptCall = {
                                             val micGranted = ContextCompat.checkSelfPermission(

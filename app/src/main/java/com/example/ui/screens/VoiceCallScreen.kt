@@ -84,6 +84,7 @@ import com.example.ui.theme.TellmeGlassHighlight
 import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeTealGreen
 import com.example.voip.VoipNetworkQuality
+import com.example.voip.WebRtcDebugInfo
 import kotlinx.coroutines.delay
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
@@ -113,6 +114,7 @@ fun VoiceCallScreen(
     useFrontCamera: Boolean = true,
     isInPipMode: Boolean = false,
     networkQuality: VoipNetworkQuality = VoipNetworkQuality.GOOD,
+    debugInfo: WebRtcDebugInfo = WebRtcDebugInfo(),
     onMinimizeToPip: () -> Unit = {},
     onAcceptCall: () -> Unit,
     onDeclineCall: () -> Unit,
@@ -137,6 +139,22 @@ fun VoiceCallScreen(
     var pipCorner by remember(session.callId) { mutableStateOf(PipCorner.TOP_END) }
     var isDraggingPip by remember(session.callId) { mutableStateOf(false) }
     var dragPipOffset by remember(session.callId) { mutableStateOf(Offset.Zero) }
+    var showHiddenDebugDialog by remember(session.callId) { mutableStateOf(false) }
+    var secretTapCount by remember(session.callId) { mutableIntStateOf(0) }
+    var lastSecretTapMs by remember(session.callId) { mutableStateOf(0L) }
+    val onCenterSecretTap: () -> Unit = {
+        val now = System.currentTimeMillis()
+        if (now - lastSecretTapMs <= 1200L) {
+            secretTapCount += 1
+        } else {
+            secretTapCount = 1
+        }
+        lastSecretTapMs = now
+        if (secretTapCount >= 5) {
+            secretTapCount = 0
+            showHiddenDebugDialog = true
+        }
+    }
 
     var connectedSeconds by remember(session.callId, session.status) { mutableIntStateOf(0) }
     LaunchedEffect(session.callId, session.status) {
@@ -426,7 +444,12 @@ fun VoiceCallScreen(
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(horizontal = 24.dp),
+                    .padding(horizontal = 24.dp)
+                    .clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null,
+                        onClick = onCenterSecretTap
+                    ),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 if (isVideoCall && session.status == VoipCallStatus.CONNECTED) {
@@ -769,6 +792,39 @@ fun VoiceCallScreen(
                 }
             }
         }
+        }
+
+        if (showHiddenDebugDialog) {
+            val sdpAudioText = if (debugInfo.sdpHasAudio) "YA" else "TIDAK"
+            val sdpVideoText = if (debugInfo.sdpHasVideo) "YA" else "TIDAK"
+            val localAudioText = if (debugInfo.hasLocalAudio) "YA" else "TIDAK"
+            val localVideoText = if (debugInfo.hasLocalVideo) "YA" else "TIDAK"
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { showHiddenDebugDialog = false },
+                title = {
+                    Text(
+                        text = "Debug Panggilan",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("PC: ${debugInfo.peerConnectionCount}", style = MaterialTheme.typography.bodyMedium)
+                        Text("SDP: m=audio $sdpAudioText, m=video $sdpVideoText", style = MaterialTheme.typography.bodyMedium)
+                        Text("ONTRACK: ${debugInfo.onTrackCount}", style = MaterialTheme.typography.bodyMedium)
+                        Text("ICE: ${debugInfo.iceState}", style = MaterialTheme.typography.bodyMedium)
+                        Text("TRACK: local audio $localAudioText, local video $localVideoText", style = MaterialTheme.typography.bodyMedium)
+                    }
+                },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(
+                        onClick = { showHiddenDebugDialog = false },
+                        modifier = Modifier.testTag("voip_debug_close_button")
+                    ) {
+                        Text("TUTUP", fontWeight = FontWeight.Bold)
+                    }
+                }
+            )
         }
     }
 }

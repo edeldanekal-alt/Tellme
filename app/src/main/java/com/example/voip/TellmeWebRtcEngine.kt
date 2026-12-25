@@ -7,10 +7,6 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -21,6 +17,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.crashlytics.FirebaseCrashlytics
 import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +26,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
@@ -46,9 +42,7 @@ import org.webrtc.MediaStream
 import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
-import org.webrtc.RtpParameters
 import org.webrtc.RtpReceiver
-import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
@@ -61,14 +55,29 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+data class WebRtcDebugInfo(
+    val peerConnectionCount: Int = 0,
+    val sdpHasAudio: Boolean = false,
+    val sdpHasVideo: Boolean = false,
+    val onTrackCount: Int = 0,
+    val iceState: String = "new",
+    val hasLocalAudio: Boolean = false,
+    val hasLocalVideo: Boolean = false
+)
+
 /**
- * Modern P2P WebRTC calling engine (UDP + DTLS-SRTP).
- * - ICE order: HOST/LAN first -> STUN -> Metered TURN (primary from BuildConfig).
- * - OpenRelay TURN is backup-only (activated automatically if not connected after 10s).
- * - Auto ICE restart every 5s while CHECKING (max 2x).
- * - Trickle ICE candidates sent & observed in parallel over RTDB + Firestore, buffered until setRemoteDescription.
- * - Video codec priority: H.264 primary, VP8 fallback.
- * - Logging strictly to Firebase Crashlytics only (no UI logs).
+ * Clean, single-PeerConnection WebRTC calling engine for Tellme.
+ *
+ * Strict call lifecycle (all PeerConnection operations serialized on signalingExecutor):
+ * - PeerConnectionFactory and EglBase are created ONCE and reused across calls.
+ * - Exactly ONE PeerConnection is created per call.
+ * - Caller: create PC -> create local tracks -> addTrack -> createOffer -> setLocalDescription -> send offer
+ *           -> receive answer -> setRemoteDescription(answer) -> flush buffered ICE candidates.
+ * - Callee: create PC -> receive offer -> setRemoteDescription(offer) -> create local tracks -> attach to
+ *           matched SEND_RECV transceivers (addTrack fallback) -> createAnswer -> setLocalDescription -> send answer
+ *           -> flush buffered ICE candidates.
+ * - ICE order: HOST/LAN -> STUN -> Metered TURN (primary from BuildConfig), OpenRelay TURN as 10s fallback.
+ * - Trickle ICE sent/observed on opposite buckets: caller -> callerCandidates, callee -> calleeCandidates.
  */
 class TellmeWebRtcEngine(
     private val context: Context,
@@ -79,13 +88,10 @@ class TellmeWebRtcEngine(
         private const val AUDIO_TRACK_ID = "tellme_audio_0"
         private const val VIDEO_TRACK_ID = "tellme_video_0"
         private const val STREAM_ID = "tellme_stream_0"
-        private const val MAX_AUTO_ICE_RESTARTS = 2
-        private const val CHECKING_RESTART_DELAY_MS = 5_000L
         private const val BACKUP_TURN_FALLBACK_DELAY_MS = 10_000L
         private const val PLACEHOLDER_SECRET = "ISI_NANTI"
 
         val AUDIO_CODEC_PRIORITY = listOf("opus")
-        // H.264 primary (hardware accelerated), VP8 fallback
         val VIDEO_CODEC_PRIORITY = listOf("H264", "VP8")
 
         val FREE_STUN_URLS = listOf(
@@ -104,7 +110,7 @@ class TellmeWebRtcEngine(
             "turns:a.relay.metered.ca:443?transport=tcp"
         )
 
-        // Backup-only TURN fallback (NOT included in primary ICE server list)
+        // Backup-only TURN fallback (NOT included in initial ICE server list)
         val BACKUP_OPENRELAY_TURN_URLS = listOf(
             "turn:openrelay.metered.ca:80",
             "turn:openrelay.metered.ca:443",
@@ -122,10 +128,6 @@ class TellmeWebRtcEngine(
             val hasValidCredentials: Boolean
         )
 
-        /**
-         * Resolves primary Metered TURN config from BuildConfig.
-         * Leaves credentials unfilled when placeholder "ISI_NANTI" is still present.
-         */
         internal fun resolvePrimaryTurnConfig(
             configuredUrlsRaw: String,
             configuredUsername: String,
@@ -182,9 +184,7 @@ class TellmeWebRtcEngine(
             preferredCodecs.forEach { codec ->
                 val pts = codecToPayloads[codec.uppercase()].orEmpty()
                 pts.forEach { pt ->
-                    if (pt in existingPayloads && pt !in ordered) {
-                        ordered.add(pt)
-                    }
+                    if (pt in existingPayloads && pt !in ordered) ordered.add(pt)
                 }
             }
             existingPayloads.forEach { pt ->
@@ -215,19 +215,29 @@ class TellmeWebRtcEngine(
 
             return lines.joinToString(lineEnding)
         }
+
+        private fun sdpHasMedia(sdp: String, mediaType: String): Boolean {
+            val needle = "m=$mediaType "
+            return sdp.startsWith(needle) || sdp.contains("\n$needle") || sdp.contains("\r$needle")
+        }
     }
 
+    // Singleton factory + EGL shared for the entire process/engine lifetime
     private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
+
+    // Per-call objects (ONLY accessed/mutated on signalingExecutor)
     private var peerConnection: PeerConnection? = null
     private var audioSource: AudioSource? = null
+    private var localAudioTrack: AudioTrack? = null
     private var videoSource: VideoSource? = null
+    private var localVideoTrackInternal: VideoTrack? = null
     private var videoCapturer: CameraVideoCapturer? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
-    private var audioTrack: AudioTrack? = null
-    private var localVideoTrackInternal: VideoTrack? = null
-    private var videoSender: RtpSender? = null
 
+    private val signalingExecutor = Executors.newSingleThreadExecutor()
+
+    // Public UI/ViewModel state
     private val _eglContext = MutableStateFlow<EglBase.Context?>(null)
     val eglContext: StateFlow<EglBase.Context?> = _eglContext.asStateFlow()
 
@@ -243,68 +253,47 @@ class TellmeWebRtcEngine(
     private val _iceConnected = MutableStateFlow(false)
     val iceConnected: StateFlow<Boolean> = _iceConnected.asStateFlow()
 
-    @Volatile
-    private var isRunning = false
+    private val _debugInfo = MutableStateFlow(WebRtcDebugInfo())
+    val debugInfo: StateFlow<WebRtcDebugInfo> = _debugInfo.asStateFlow()
 
-    @Volatile
-    private var isCallerRole = false
+    // Call flags
+    @Volatile private var activeCallId: String? = null
+    @Volatile private var activeScope: CoroutineScope? = null
+    @Volatile private var isCallerRole = false
+    @Volatile private var isVideoCallActive = false
+    @Volatile private var userMuted = false
+    @Volatile private var userCameraEnabled = true
+    @Volatile private var useFrontCam = true
+    @Volatile private var currentSpeakerOn = false
 
-    @Volatile
-    private var isVideoCallActive = false
-
-    @Volatile
-    private var userMuted = false
-
-    @Volatile
-    private var userCameraEnabled = true
-
-    @Volatile
-    private var autoPausedVideoForNetwork = false
-
-    @Volatile
-    private var activeCallId: String? = null
-
-    @Volatile
-    private var currentSpeakerOn = false
-
-    private var audioFocusRequest: AudioFocusRequest? = null
-
-    private var activeScope: CoroutineScope? = null
     private var offerObserverJob: Job? = null
     private var answerObserverJob: Job? = null
-    private var iceObserverJob: Job? = null
+    private var rtdbIceObserverJob: Job? = null
+    private var backupTurnJob: Job? = null
     private var firestoreIceListener: ListenerRegistration? = null
-    private var statsJob: Job? = null
-    private var iceRestartJob: Job? = null
-    private var checkingWatchdogJob: Job? = null
-    private var backupTurnFallbackJob: Job? = null
-    private val signalingExecutor = Executors.newSingleThreadExecutor()
+    private var audioFocusRequest: AudioFocusRequest? = null
 
+    // Per-call signaling tracking
+    private val callGeneration = AtomicLong(0L)
+    private val pcCountForCall = AtomicInteger(0)
+    private val onTrackCount = AtomicInteger(0)
+    private val remoteDescApplied = AtomicBoolean(false)
+    private val localOfferCreated = AtomicBoolean(false)
+    private val offerProcessedByCallee = AtomicBoolean(false)
+    private val answerProcessedByCaller = AtomicBoolean(false)
+    private val usingBackupOpenRelay = AtomicBoolean(false)
     private val offerVersion = AtomicLong(0L)
     private val lastHandledOfferVersion = AtomicLong(0L)
     private val lastHandledAnswerVersion = AtomicLong(0L)
-    private val iceRestartCount = AtomicInteger(0)
-    private val usingBackupOpenRelay = AtomicBoolean(false)
     private val pendingRemoteCandidates = mutableListOf<IceCandidate>()
     private val seenCandidateKeys = mutableSetOf<String>()
-    private val remoteDescSet = AtomicBoolean(false)
-    private val isRestartingIce = AtomicBoolean(false)
+    private val seenRemoteTrackIds = mutableSetOf<String>()
 
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var lastNetworkId: String? = null
-
-    private var prevPacketsLost: Long = 0L
-    private var prevPacketsReceived: Long = 0L
-    private var poorStreak = 0
-    private var goodStreak = 0
-
-    private fun logCrashlytics(message: String, error: Throwable? = null) {
+    private fun logCrashlytics(msg: String, error: Throwable? = null) {
         runCatching {
-            val crashlytics = FirebaseCrashlytics.getInstance()
-            crashlytics.log("TellmeWebRTC: $message")
-            if (error != null) {
-                crashlytics.recordException(error)
-            }
+            val c = FirebaseCrashlytics.getInstance()
+            c.log("TellmeWebRTC: $msg")
+            if (error != null) c.recordException(error)
         }
     }
 
@@ -312,17 +301,15 @@ class TellmeWebRtcEngine(
         return runCatching {
             val app = FirebaseApp.getInstance()
             val dbId = context.getString(R.string.firestore_database_id).trim()
-            if (dbId.isBlank()) {
-                return null
-            }
+            if (dbId.isBlank()) return null
             FirebaseFirestore.getInstance(app, dbId)
         }.onFailure { err ->
-            logCrashlytics("Firestore init unavailable: ${err.message}", err)
+            Log.w(TAG, "Firestore unavailable: ${err.message}")
         }.getOrNull()
     }
 
     @Synchronized
-    private fun ensureFactoryInitialized(): Pair<EglBase, PeerConnectionFactory>? {
+    private fun ensureFactoryAndEgl(): Pair<EglBase, PeerConnectionFactory>? {
         val existingEgl = eglBase
         val existingFactory = factory
         if (existingEgl != null && existingFactory != null) {
@@ -337,15 +324,15 @@ class TellmeWebRtcEngine(
             val createdEgl = EglBase.create()
             val encoderFactory = DefaultVideoEncoderFactory(
                 createdEgl.eglBaseContext,
-                true,  // enableIntelVp8Encoder
-                true   // enableH264HighProfile
+                true,
+                true
             )
             val decoderFactory = DefaultVideoDecoderFactory(createdEgl.eglBaseContext)
             val useHwAec = runCatching { JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported() }
                 .getOrDefault(false)
             val useHwNs = runCatching { JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported() }
                 .getOrDefault(false)
-            val audioDeviceModule = JavaAudioDeviceModule.builder(context.applicationContext)
+            val adm = JavaAudioDeviceModule.builder(context.applicationContext)
                 .setUseHardwareAcousticEchoCanceler(useHwAec)
                 .setUseHardwareNoiseSuppressor(useHwNs)
                 .setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
@@ -384,75 +371,57 @@ class TellmeWebRtcEngine(
                 })
                 .createAudioDeviceModule()
             val createdFactory = PeerConnectionFactory.builder()
-                .setAudioDeviceModule(audioDeviceModule)
+                .setAudioDeviceModule(adm)
                 .setVideoEncoderFactory(encoderFactory)
                 .setVideoDecoderFactory(decoderFactory)
                 .createPeerConnectionFactory()
-            audioDeviceModule.release()
+            adm.release()
 
             eglBase = createdEgl
             factory = createdFactory
             _eglContext.value = createdEgl.eglBaseContext
+            Log.d(TAG, "PeerConnectionFactory & EglBase initialized once")
             createdEgl to createdFactory
         }.onFailure { err ->
-            logCrashlytics("PeerConnectionFactory init failed: ${err.message}", err)
+            Log.e(TAG, "Factory/EGL init failed: ${err.message}", err)
+            logCrashlytics("Factory/EGL init failed: ${err.message}", err)
         }.getOrNull()
     }
 
     fun warmUp() {
-        signalingExecutor.execute {
-            ensureFactoryInitialized()
-        }
+        signalingExecutor.execute { ensureFactoryAndEgl() }
     }
 
-    /**
-     * ICE server ordering:
-     * 1. HOST/LAN candidates (gathered first automatically with iceTransportsType = ALL).
-     * 2. STUN servers (server-reflexive direct P2P).
-     * 3. Primary TURN (Metered via BuildConfig — skipped if placeholder ISI_NANTI is not replaced).
-     * 4. Backup TURN (OpenRelay) ONLY when includeBackupOpenRelay == true (10s unconnected fallback).
-     */
     private fun buildIceServers(includeBackupOpenRelay: Boolean): List<PeerConnection.IceServer> {
         val servers = mutableListOf<PeerConnection.IceServer>()
-
-        // 1. STUN servers (after local HOST/LAN)
-        FREE_STUN_URLS.forEach { stunUrl ->
-            servers.add(PeerConnection.IceServer.builder(stunUrl).createIceServer())
+        FREE_STUN_URLS.forEach { url ->
+            servers.add(PeerConnection.IceServer.builder(url).createIceServer())
         }
-
-        // 2. Primary TURN: Metered from BuildConfig
         val primaryTurn = resolvePrimaryTurnConfig(
             configuredUrlsRaw = runCatching { BuildConfig.TURN_URLS }.getOrNull().orEmpty(),
             configuredUsername = runCatching { BuildConfig.TURN_USERNAME }.getOrNull().orEmpty(),
             configuredCredential = runCatching { BuildConfig.TURN_CREDENTIAL }.getOrNull().orEmpty()
         )
         if (primaryTurn.hasValidCredentials) {
-            primaryTurn.urls.forEach { turnUrl ->
+            primaryTurn.urls.forEach { url ->
                 servers.add(
-                    PeerConnection.IceServer.builder(turnUrl)
+                    PeerConnection.IceServer.builder(url)
                         .setUsername(primaryTurn.username)
                         .setPassword(primaryTurn.credential)
                         .createIceServer()
                 )
             }
-            logCrashlytics("Configured STUN(${FREE_STUN_URLS.size}) + Metered TURN(${primaryTurn.urls.size})")
-        } else {
-            logCrashlytics("Metered TURN credentials placeholder active — using HOST/LAN + STUN first")
         }
-
-        // 3. Backup-only OpenRelay TURN (activated only on 10s fallback)
         if (includeBackupOpenRelay) {
-            BACKUP_OPENRELAY_TURN_URLS.forEach { backupUrl ->
+            BACKUP_OPENRELAY_TURN_URLS.forEach { url ->
                 servers.add(
-                    PeerConnection.IceServer.builder(backupUrl)
+                    PeerConnection.IceServer.builder(url)
                         .setUsername(BACKUP_OPENRELAY_USERNAME)
                         .setPassword(BACKUP_OPENRELAY_CREDENTIAL)
                         .createIceServer()
                 )
             }
-            logCrashlytics("Backup OpenRelay TURN appended (${BACKUP_OPENRELAY_TURN_URLS.size})")
         }
-
         return servers
     }
 
@@ -480,12 +449,8 @@ class TellmeWebRtcEngine(
         isMuted: Boolean = false,
         isCameraEnabled: Boolean = true
     ) {
-        if (isRunning && activeCallId == callId) return
-        stop()
-
-        val initialized = ensureFactoryInitialized() ?: return
-        val activeEgl = initialized.first
-        val activeFactory = initialized.second
+        if (activeCallId == callId) return
+        val gen = callGeneration.incrementAndGet()
 
         activeCallId = callId
         activeScope = scope
@@ -493,192 +458,220 @@ class TellmeWebRtcEngine(
         isVideoCallActive = isVideoCall
         userMuted = isMuted
         userCameraEnabled = isCameraEnabled
-        autoPausedVideoForNetwork = false
-        offerVersion.set(0L)
-        lastHandledOfferVersion.set(0L)
-        lastHandledAnswerVersion.set(0L)
-        iceRestartCount.set(0)
-        usingBackupOpenRelay.set(false)
-        synchronized(pendingRemoteCandidates) { pendingRemoteCandidates.clear() }
-        synchronized(seenCandidateKeys) { seenCandidateKeys.clear() }
-        remoteDescSet.set(false)
-        isRestartingIce.set(false)
-        prevPacketsLost = 0L
-        prevPacketsReceived = 0L
-        poorStreak = 0
-        goodStreak = 0
-        _networkQuality.value = VoipNetworkQuality.GOOD
-        _iceConnected.value = false
-        isRunning = true
-
+        useFrontCam = useFrontCamera
         currentSpeakerOn = speakerOn || isVideoCall
-        configureAudioRouting(currentSpeakerOn)
 
-        val rtcConfig = buildRtcConfig(includeBackupOpenRelay = false)
+        signalingExecutor.execute {
+            if (callGeneration.get() != gen) return@execute
+            // Tear down any previous call resources cleanly before creating the ONE new PC
+            releaseCallResourcesOnExecutor()
 
-        val pc = activeFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
-            override fun onSignalingChange(state: PeerConnection.SignalingState?) {
-                logCrashlytics("signalingState=$state callId=$callId")
+            // Reset per-call state
+            pcCountForCall.set(0)
+            onTrackCount.set(0)
+            remoteDescApplied.set(false)
+            localOfferCreated.set(false)
+            offerProcessedByCallee.set(false)
+            answerProcessedByCaller.set(false)
+            usingBackupOpenRelay.set(false)
+            offerVersion.set(0L)
+            lastHandledOfferVersion.set(0L)
+            lastHandledAnswerVersion.set(0L)
+            synchronized(pendingRemoteCandidates) { pendingRemoteCandidates.clear() }
+            synchronized(seenCandidateKeys) { seenCandidateKeys.clear() }
+            synchronized(seenRemoteTrackIds) { seenRemoteTrackIds.clear() }
+            _iceConnected.value = false
+            _networkQuality.value = VoipNetworkQuality.GOOD
+            _debugInfo.value = WebRtcDebugInfo()
+
+            val initialized = ensureFactoryAndEgl() ?: return@execute
+            val activeEgl = initialized.first
+            val activeFactory = initialized.second
+
+            // Configure audio routing immediately (MODE_IN_COMMUNICATION, unmuted mic, AudioFocus)
+            configureAudioRouting(currentSpeakerOn)
+
+            // Create the SINGLE PeerConnection for this call
+            val pc = createSinglePeerConnection(activeFactory, gen, callId) ?: return@execute
+            peerConnection = pc
+            val pcNum = pcCountForCall.incrementAndGet()
+            Log.d(TAG, "PC_CREATED #$pcNum callId=$callId isCaller=$isCaller isVideo=$isVideoCall")
+            updateDebugInfo(pcCount = pcNum, iceState = pc.iceConnectionState()?.name?.lowercase() ?: "new")
+
+            if (isCaller) {
+                // CALLER STRICT ORDER:
+                // create PC -> create local tracks -> addTrack -> createOffer -> setLocalDescription -> send offer
+                createAndAttachLocalTracks(activeFactory, activeEgl, pc, callId, isCaller = true, forCalleeAfterOffer = false)
+                forceMediaTransceiversSendRecv(pc)
+                startSignalingObservers(scope, gen, callId)
+                startFirestoreIceObserver(gen, callId)
+                createAndSendOffer(gen, callId, iceRestart = false)
+            } else {
+                // CALLEE STRICT ORDER:
+                // create PC -> receive offer -> setRemoteDescription(offer) -> create local tracks -> attach/addTrack -> createAnswer -> setLocalDescription -> send answer
+                startSignalingObservers(scope, gen, callId)
+                startFirestoreIceObserver(gen, callId)
             }
 
-            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
-                Log.d(TAG, "iceConnectionState=$state callId=$callId isCaller=$isCallerRole")
-                logCrashlytics("iceConnectionState=$state callId=$callId backupOpenRelay=${usingBackupOpenRelay.get()}")
-                when (state) {
-                    PeerConnection.IceConnectionState.CHECKING -> {
-                        scheduleCheckingWatchdog(callId)
-                        scheduleBackupOpenRelayFallback(callId)
-                    }
-                    PeerConnection.IceConnectionState.CONNECTED,
-                    PeerConnection.IceConnectionState.COMPLETED -> {
-                        checkingWatchdogJob?.cancel()
-                        checkingWatchdogJob = null
-                        backupTurnFallbackJob?.cancel()
-                        backupTurnFallbackJob = null
-                        iceRestartCount.set(0)
-                        _iceConnected.value = true
-                        isRestartingIce.set(false)
-                        if (poorStreak == 0) _networkQuality.value = VoipNetworkQuality.GOOD
-                        // Re-apply audio routing & ensure all local/remote tracks are enabled
-                        configureAudioRouting(currentSpeakerOn)
-                        if (!userMuted) {
-                            runCatching { audioTrack?.setEnabled(true) }
+            scheduleBackupOpenRelayFallback(scope, gen, callId)
+        }
+    }
+
+    private fun createSinglePeerConnection(
+        activeFactory: PeerConnectionFactory,
+        gen: Long,
+        callId: String
+    ): PeerConnection? {
+        return activeFactory.createPeerConnection(
+            buildRtcConfig(includeBackupOpenRelay = false),
+            object : PeerConnection.Observer {
+                override fun onSignalingChange(state: PeerConnection.SignalingState?) {
+                    Log.d(TAG, "signalingState=$state callId=$callId")
+                }
+
+                override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                    if (callGeneration.get() != gen) return
+                    val stateLabel = state?.name?.lowercase() ?: "unknown"
+                    Log.d(TAG, "iceConnectionState=$stateLabel callId=$callId isCaller=$isCallerRole")
+                    logCrashlytics("iceConnectionState=$stateLabel callId=$callId")
+                    updateDebugInfo(iceState = stateLabel)
+
+                    when (state) {
+                        PeerConnection.IceConnectionState.CONNECTED,
+                        PeerConnection.IceConnectionState.COMPLETED -> {
+                            backupTurnJob?.cancel()
+                            backupTurnJob = null
+                            _iceConnected.value = true
+                            _networkQuality.value = VoipNetworkQuality.GOOD
+                            configureAudioRouting(currentSpeakerOn)
+                            signalingExecutor.execute {
+                                if (callGeneration.get() != gen) return@execute
+                                if (!userMuted) runCatching { localAudioTrack?.setEnabled(true) }
+                                if (isVideoCallActive && userCameraEnabled) {
+                                    runCatching { localVideoTrackInternal?.setEnabled(true) }
+                                }
+                                syncRemoteTracks(peerConnection, callId)
+                            }
                         }
-                        if (isVideoCallActive && userCameraEnabled && !autoPausedVideoForNetwork) {
-                            runCatching { localVideoTrackInternal?.setEnabled(true) }
+                        PeerConnection.IceConnectionState.DISCONNECTED -> {
+                            _networkQuality.value = VoipNetworkQuality.WEAK
                         }
-                        syncRemoteTracks(peerConnection)
-                        if (isVideoCallActive) {
-                            applyVideoQualityParams(scaleDown = 1.0, maxFps = 24, maxBitrateBps = 900_000, minBitrateBps = 150_000)
+                        PeerConnection.IceConnectionState.FAILED -> {
+                            _iceConnected.value = false
+                            _networkQuality.value = VoipNetworkQuality.WEAK
+                            activateBackupOpenRelayFallback(gen, callId)
                         }
-                    }
-                    PeerConnection.IceConnectionState.DISCONNECTED -> {
-                        _networkQuality.value = VoipNetworkQuality.WEAK
-                        if (isCallerRole && iceRestartCount.get() < MAX_AUTO_ICE_RESTARTS) {
-                            scheduleIceRestart(delayMs = 1_200L, countAsAutoRestart = true)
+                        PeerConnection.IceConnectionState.CLOSED -> {
+                            backupTurnJob?.cancel()
+                            backupTurnJob = null
+                            _iceConnected.value = false
                         }
+                        else -> Unit
                     }
-                    PeerConnection.IceConnectionState.FAILED -> {
-                        checkingWatchdogJob?.cancel()
-                        checkingWatchdogJob = null
-                        _iceConnected.value = false
-                        _networkQuality.value = VoipNetworkQuality.WEAK
-                        if (!usingBackupOpenRelay.get()) {
-                            activateBackupOpenRelayFallback(callId)
-                        } else if (isCallerRole && iceRestartCount.get() < MAX_AUTO_ICE_RESTARTS) {
-                            scheduleIceRestart(delayMs = 300L, countAsAutoRestart = true)
-                        }
-                    }
-                    PeerConnection.IceConnectionState.CLOSED -> {
-                        checkingWatchdogJob?.cancel()
-                        checkingWatchdogJob = null
-                        backupTurnFallbackJob?.cancel()
-                        backupTurnFallbackJob = null
-                        _iceConnected.value = false
-                    }
-                    else -> Unit
+                }
+
+                override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
+
+                override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+                    Log.d(TAG, "iceGatheringState=$state callId=$callId")
+                }
+
+                override fun onIceCandidate(candidate: IceCandidate?) {
+                    if (candidate == null || callGeneration.get() != gen) return
+                    // Trickle ICE: never filter host/srflx/relay
+                    repository.pushIceCandidate(
+                        callId = callId,
+                        isCaller = isCallerRole,
+                        sdpMid = candidate.sdpMid,
+                        sdpMLineIndex = candidate.sdpMLineIndex,
+                        candidate = candidate.sdp
+                    )
+                    pushIceCandidateToFirestore(
+                        gen = gen,
+                        callId = callId,
+                        isCaller = isCallerRole,
+                        sdpMid = candidate.sdpMid,
+                        sdpMLineIndex = candidate.sdpMLineIndex,
+                        candidate = candidate.sdp
+                    )
+                }
+
+                override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) = Unit
+                override fun onAddStream(stream: MediaStream?) = Unit
+                override fun onRemoveStream(stream: MediaStream?) = Unit
+                override fun onDataChannel(channel: DataChannel?) = Unit
+                override fun onRenegotiationNeeded() = Unit
+
+                override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+                    if (callGeneration.get() != gen) return
+                    val track = receiver?.track() ?: return
+                    handleRemoteTrack(callId, track, source = "onAddTrack")
+                }
+
+                override fun onTrack(transceiver: RtpTransceiver?) {
+                    if (callGeneration.get() != gen) return
+                    val track = transceiver?.receiver?.track() ?: return
+                    handleRemoteTrack(callId, track, source = "onTrack")
                 }
             }
+        )
+    }
 
-            override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
-
-            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
-                logCrashlytics("iceGatheringState=$state callId=$callId")
+    private fun createAndAttachLocalTracks(
+        activeFactory: PeerConnectionFactory,
+        activeEgl: EglBase,
+        pc: PeerConnection,
+        callId: String,
+        isCaller: Boolean,
+        forCalleeAfterOffer: Boolean
+    ) {
+        // 1. Local AUDIO track (always for both voice and video calls)
+        if (localAudioTrack == null) {
+            val hasAudioPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasAudioPerm) {
+                val constraints = MediaConstraints().apply {
+                    mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+                }
+                val aSource = activeFactory.createAudioSource(constraints)
+                val aTrack = activeFactory.createAudioTrack(AUDIO_TRACK_ID, aSource).apply {
+                    setEnabled(!userMuted)
+                }
+                audioSource = aSource
+                localAudioTrack = aTrack
+                attachTrackToPc(pc, aTrack, MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, forCalleeAfterOffer)
+                Log.d(TAG, "LOCAL_TRACK_ADDED_AUDIO callId=$callId isCaller=$isCaller enabled=${aTrack.enabled()}")
+                logCrashlytics("LOCAL_TRACK_ADDED_AUDIO callId=$callId isCaller=$isCaller")
+            } else {
+                Log.e(TAG, "RECORD_AUDIO permission missing callId=$callId")
             }
-
-            override fun onIceCandidate(candidate: IceCandidate?) {
-                // Trickle ICE: send every candidate immediately without waiting for COMPLETE
-                if (candidate == null || !isRunning) return
-                repository.pushIceCandidate(
-                    callId = callId,
-                    isCaller = isCallerRole,
-                    sdpMid = candidate.sdpMid,
-                    sdpMLineIndex = candidate.sdpMLineIndex,
-                    candidate = candidate.sdp
-                )
-                pushIceCandidateToFirestore(
-                    callId = callId,
-                    isCaller = isCallerRole,
-                    sdpMid = candidate.sdpMid,
-                    sdpMLineIndex = candidate.sdpMLineIndex,
-                    candidate = candidate.sdp
-                )
-            }
-
-            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) = Unit
-
-            override fun onAddStream(stream: MediaStream?) = Unit
-
-            override fun onRemoveStream(stream: MediaStream?) = Unit
-
-            override fun onDataChannel(channel: DataChannel?) = Unit
-
-            override fun onRenegotiationNeeded() = Unit
-
-            override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
-                val track = receiver?.track() ?: return
-                handleRemoteTrackReceived(callId, track, source = "onAddTrack")
-            }
-
-            override fun onTrack(transceiver: RtpTransceiver?) {
-                val track = transceiver?.receiver?.track() ?: return
-                handleRemoteTrackReceived(callId, track, source = "onTrack")
-            }
-        })
-
-        if (pc == null) {
-            logCrashlytics("createPeerConnection returned null callId=$callId")
-            stop()
-            return
-        }
-        peerConnection = pc
-
-        // 1. ALWAYS add local AUDIO track BEFORE createOffer / createAnswer (when RECORD_AUDIO is granted)
-        val hasAudioPermission = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (hasAudioPermission) {
-            val audioConstraints = MediaConstraints().apply {
-                mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
-                mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-                mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
-                mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
-            }
-            val aSource = activeFactory.createAudioSource(audioConstraints)
-            val aTrack = activeFactory.createAudioTrack(AUDIO_TRACK_ID, aSource).apply {
-                setEnabled(!userMuted)
-            }
-            audioSource = aSource
-            audioTrack = aTrack
-            pc.addTrack(aTrack, listOf(STREAM_ID))
-            Log.d(TAG, "LOCAL_TRACK_ADDED_AUDIO callId=$callId isCaller=$isCaller enabled=${aTrack.enabled()}")
-            logCrashlytics("LOCAL_TRACK_ADDED_AUDIO callId=$callId isCaller=$isCaller enabled=${aTrack.enabled()}")
-        } else {
-            Log.e(TAG, "RECORD_AUDIO permission NOT granted before addTrack callId=$callId")
-            logCrashlytics("RECORD_AUDIO permission missing callId=$callId")
         }
 
-        // 2. For VIDEO CALL ONLY: ALWAYS add local VIDEO track BEFORE createOffer / createAnswer
-        if (isVideoCall) {
-            val hasCameraPermission = ContextCompat.checkSelfPermission(
+        // 2. Local VIDEO track (ONLY for video calls)
+        if (isVideoCallActive && localVideoTrackInternal == null) {
+            val hasCamPerm = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.CAMERA
             ) == PackageManager.PERMISSION_GRANTED
-            val capturer = if (hasCameraPermission) {
-                runCatching { createCameraCapturer(useFrontCamera) }.getOrNull()
+            val capturer = if (hasCamPerm) {
+                runCatching { createCameraCapturer(useFrontCam) }.getOrNull()
             } else {
-                Log.e(TAG, "CAMERA permission NOT granted before addTrack callId=$callId")
+                Log.e(TAG, "CAMERA permission missing callId=$callId")
                 null
             }
             if (capturer != null) {
-                val attached = runCatching {
+                runCatching {
                     val vSource = activeFactory.createVideoSource(capturer.isScreencast)
                     val helper = SurfaceTextureHelper.create("TellmeCaptureThread", activeEgl.eglBaseContext)
                     capturer.initialize(helper, context.applicationContext, vSource.capturerObserver)
                     runCatching { capturer.startCapture(640, 480, 24) }
                         .onFailure {
-                            logCrashlytics("480p capture failed, fallback 480x360@20: ${it.message}", it)
+                            Log.w(TAG, "640x480 capture failed, trying 480x360: ${it.message}")
                             runCatching { capturer.startCapture(480, 360, 20) }
                         }
                     val vTrack = activeFactory.createVideoTrack(VIDEO_TRACK_ID, vSource).apply {
@@ -689,222 +682,106 @@ class TellmeWebRtcEngine(
                     videoSource = vSource
                     localVideoTrackInternal = vTrack
                     _localVideoTrack.value = vTrack
-                    videoSender = pc.addTrack(vTrack, listOf(STREAM_ID))
+                    attachTrackToPc(pc, vTrack, MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, forCalleeAfterOffer)
                     Log.d(TAG, "LOCAL_TRACK_ADDED_VIDEO callId=$callId isCaller=$isCaller enabled=${vTrack.enabled()}")
-                    logCrashlytics("LOCAL_TRACK_ADDED_VIDEO callId=$callId isCaller=$isCaller enabled=${vTrack.enabled()}")
+                    logCrashlytics("LOCAL_TRACK_ADDED_VIDEO callId=$callId isCaller=$isCaller")
                 }.onFailure { err ->
-                    Log.e(TAG, "Local video setup failed callId=$callId: ${err.message}", err)
-                    logCrashlytics("Local video setup failed: ${err.message}", err)
-                }.isSuccess
-                if (!attached) {
-                    runCatching {
-                        pc.addTransceiver(
-                            MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
-                            RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
-                        )
-                    }
+                    Log.e(TAG, "Local video capture setup failed callId=$callId: ${err.message}", err)
+                    logCrashlytics("Local video capture setup failed: ${err.message}", err)
                 }
             } else {
-                logCrashlytics("No camera capturer available — adding recvonly video transceiver")
-                runCatching {
-                    pc.addTransceiver(
-                        MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
-                        RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
-                    )
-                }
+                Log.w(TAG, "No camera capturer available callId=$callId")
             }
         }
 
-        // Enforce SEND_RECV direction on all active media transceivers before SDP creation
-        ensureTransceiversSendRecv(pc)
+        updateDebugInfo(
+            hasLocalAudio = localAudioTrack != null,
+            hasLocalVideo = localVideoTrackInternal != null
+        )
+    }
 
-        startSignalingObservers(scope, callId)
-        startFirestoreIceObserver(callId)
-        registerNetworkSwitchCallback()
-        startAdaptiveStatsMonitor(scope)
-        // Start 10s fallback timer immediately upon call start in case ICE never enters CONNECTED
-        scheduleBackupOpenRelayFallback(callId)
+    /**
+     * In Unified Plan:
+     * - Caller calls pc.addTrack() before createOffer().
+     * - Callee runs AFTER setRemoteDescription(offer): reuse the offer's matched transceiver via
+     *   sender.setTrack(...) + direction = SEND_RECV so mid=0/mid=1 never turn into recvonly or
+     *   duplicate m-lines. Falls back to pc.addTrack() if no transceiver matches.
+     */
+    private fun attachTrackToPc(
+        pc: PeerConnection,
+        track: MediaStreamTrack,
+        mediaType: MediaStreamTrack.MediaType,
+        matchExistingTransceiver: Boolean
+    ) {
+        if (matchExistingTransceiver) {
+            val existing = pc.transceivers.firstOrNull { tr ->
+                tr.mediaType == mediaType && tr.sender?.track() == null
+            }
+            if (existing != null) {
+                val setOk = runCatching { existing.sender.setTrack(track, false) }.getOrDefault(false)
+                if (setOk) {
+                    runCatching { existing.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV }
+                    return
+                }
+            }
+        }
+        pc.addTrack(track, listOf(STREAM_ID))
+    }
 
-        if (isCaller) {
-            signalingExecutor.execute {
-                if (isRunning && activeCallId == callId) {
-                    createAndSendOffer(iceRestart = false)
+    private fun forceMediaTransceiversSendRecv(pc: PeerConnection) {
+        runCatching {
+            pc.transceivers.forEach { tr ->
+                val hasSender = tr.sender?.track() != null
+                val shouldSendRecv = (tr.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO && hasSender) ||
+                    (isVideoCallActive && tr.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO && hasSender)
+                if (shouldSendRecv && tr.direction != RtpTransceiver.RtpTransceiverDirection.SEND_RECV) {
+                    tr.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
                 }
             }
         }
     }
 
-    private fun handleRemoteTrackReceived(callId: String, track: MediaStreamTrack, source: String) {
+    private fun handleRemoteTrack(callId: String, track: MediaStreamTrack, source: String) {
+        val trackId = track.id().orEmpty().ifBlank { "${track.kind()}_${System.identityHashCode(track)}" }
+        val isNewTrack = synchronized(seenRemoteTrackIds) { seenRemoteTrackIds.add(trackId) }
+        if (isNewTrack) {
+            val count = onTrackCount.incrementAndGet()
+            updateDebugInfo(onTrackCount = count)
+        }
         when {
             track is VideoTrack || track.kind() == MediaStreamTrack.VIDEO_TRACK_KIND -> {
                 val vTrack = track as? VideoTrack ?: return
                 runCatching { vTrack.setEnabled(true) }
                 _remoteVideoTrack.value = vTrack
-                Log.d(TAG, "ON_TRACK_RECEIVED_VIDEO callId=$callId source=$source trackId=${vTrack.id()} isCaller=$isCallerRole")
+                Log.d(TAG, "ON_TRACK_RECEIVED_VIDEO callId=$callId source=$source trackId=$trackId isCaller=$isCallerRole")
                 logCrashlytics("ON_TRACK_RECEIVED_VIDEO callId=$callId source=$source")
             }
             track is AudioTrack || track.kind() == MediaStreamTrack.AUDIO_TRACK_KIND -> {
                 val aTrack = track as? AudioTrack ?: return
                 runCatching { aTrack.setEnabled(true) }
                 configureAudioRouting(currentSpeakerOn)
-                Log.d(TAG, "ON_TRACK_RECEIVED_AUDIO callId=$callId source=$source trackId=${aTrack.id()} isCaller=$isCallerRole")
+                Log.d(TAG, "ON_TRACK_RECEIVED_AUDIO callId=$callId source=$source trackId=$trackId isCaller=$isCallerRole")
                 logCrashlytics("ON_TRACK_RECEIVED_AUDIO callId=$callId source=$source")
             }
         }
     }
 
-    private fun ensureTransceiversSendRecv(pc: PeerConnection) {
+    private fun syncRemoteTracks(pc: PeerConnection?, callId: String) {
+        if (pc == null) return
         runCatching {
-            pc.transceivers.forEach { tr ->
-                val mediaType = tr.mediaType
-                val hasLocalSenderTrack = tr.sender?.track() != null
-                if ((mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO && hasLocalSenderTrack) ||
-                    (isVideoCallActive && mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO && hasLocalSenderTrack)
-                ) {
-                    if (tr.direction != RtpTransceiver.RtpTransceiverDirection.SEND_RECV) {
-                        tr.direction = RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+            val tracks = (pc.transceivers.mapNotNull { it.receiver?.track() } +
+                pc.receivers.mapNotNull { it.track() }).distinct()
+            tracks.forEach { t ->
+                when {
+                    t is AudioTrack || t.kind() == MediaStreamTrack.AUDIO_TRACK_KIND -> {
+                        runCatching { (t as? AudioTrack)?.setEnabled(true) }
                     }
-                }
-            }
-        }
-    }
-
-    private fun handleIncomingRemoteCandidate(sdpMid: String, sdpMLineIndex: Int, candidateSdp: String) {
-        if (candidateSdp.isBlank()) return
-        val fingerprint = "$sdpMid|$sdpMLineIndex|$candidateSdp"
-        synchronized(seenCandidateKeys) {
-            if (!seenCandidateKeys.add(fingerprint)) return
-        }
-        val candidate = IceCandidate(sdpMid, sdpMLineIndex, candidateSdp)
-        signalingExecutor.execute {
-            if (!isRunning) return@execute
-            if (remoteDescSet.get()) {
-                runCatching { peerConnection?.addIceCandidate(candidate) }
-                    .onFailure { err -> logCrashlytics("addIceCandidate failed: ${err.message}", err) }
-            } else {
-                // Buffer remote candidates arriving before setRemoteDescription
-                synchronized(pendingRemoteCandidates) {
-                    pendingRemoteCandidates.add(candidate)
-                }
-            }
-        }
-    }
-
-    private fun pushIceCandidateToFirestore(
-        callId: String,
-        isCaller: Boolean,
-        sdpMid: String?,
-        sdpMLineIndex: Int,
-        candidate: String,
-        attempt: Int = 0
-    ) {
-        val fs = firestoreOrNull() ?: return
-        // Caller ALWAYS sends to callerCandidates; Callee ALWAYS sends to calleeCandidates
-        val bucket = if (isCaller) "callerCandidates" else "calleeCandidates"
-        val doc = hashMapOf<String, Any>(
-            "sdpMid" to (sdpMid ?: ""),
-            "sdpMLineIndex" to sdpMLineIndex,
-            "candidate" to candidate,
-            "createdAt" to System.currentTimeMillis()
-        )
-        runCatching {
-            fs.collection("calls")
-                .document(callId)
-                .collection(bucket)
-                .add(doc)
-                .addOnFailureListener { err ->
-                    val isPerm = err.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true
-                    if (isPerm && attempt < 3 && isRunning && activeCallId == callId) {
-                        val backoffMs = (attempt + 1) * 450L
-                        activeScope?.launch(Dispatchers.IO) {
-                            delay(backoffMs)
-                            if (isRunning && activeCallId == callId) {
-                                pushIceCandidateToFirestore(callId, isCaller, sdpMid, sdpMLineIndex, candidate, attempt + 1)
-                            }
-                        }
-                    } else {
-                        logCrashlytics("Firestore pushIceCandidate failed ($bucket): ${err.message}", err)
-                    }
-                }
-        }.onFailure { err ->
-            logCrashlytics("Firestore pushIceCandidate exception: ${err.message}", err)
-        }
-    }
-
-    private fun startFirestoreIceObserver(callId: String, attempt: Int = 0) {
-        firestoreIceListener?.remove()
-        firestoreIceListener = null
-        val fs = firestoreOrNull() ?: return
-        // Callee ALWAYS listens to callerCandidates; Caller ALWAYS listens to calleeCandidates
-        val bucket = if (!isCallerRole) "callerCandidates" else "calleeCandidates"
-        runCatching {
-            firestoreIceListener = fs.collection("calls")
-                .document(callId)
-                .collection(bucket)
-                .addSnapshotListener { snapshot, error ->
-                    if (error != null) {
-                        val isPerm = error.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED
-                        if (isPerm && attempt < 4 && isRunning && activeCallId == callId) {
-                            val backoffMs = (attempt + 1) * 450L
-                            firestoreIceListener?.remove()
-                            firestoreIceListener = null
-                            activeScope?.launch(Dispatchers.IO) {
-                                delay(backoffMs)
-                                if (isRunning && activeCallId == callId) {
-                                    startFirestoreIceObserver(callId, attempt + 1)
-                                }
-                            }
-                        } else {
-                            logCrashlytics("Firestore ICE observer error ($bucket): ${error.message}", error)
-                        }
-                        return@addSnapshotListener
-                    }
-                    if (!isRunning || activeCallId != callId || snapshot == null) return@addSnapshotListener
-                    for (change in snapshot.documentChanges) {
-                        if (change.type == DocumentChange.Type.ADDED) {
-                            val d = change.document
-                            val sdpMid = d.getString("sdpMid").orEmpty()
-                            val idx = (d.getLong("sdpMLineIndex") ?: 0L).toInt()
-                            val cand = d.getString("candidate").orEmpty()
-                            handleIncomingRemoteCandidate(sdpMid, idx, cand)
-                        }
-                    }
-                }
-        }.onFailure { err ->
-            logCrashlytics("Firestore ICE listener setup failed: ${err.message}", err)
-        }
-    }
-
-    private fun startSignalingObservers(scope: CoroutineScope, callId: String) {
-        iceObserverJob = scope.launch(Dispatchers.IO) {
-            repository.observeIceCandidates(callId = callId, fromCaller = !isCallerRole).collect { ice ->
-                if (!isRunning || activeCallId != callId) return@collect
-                handleIncomingRemoteCandidate(ice.sdpMid, ice.sdpMLineIndex, ice.candidate)
-            }
-        }
-
-        if (isCallerRole) {
-            answerObserverJob = scope.launch(Dispatchers.IO) {
-                repository.observeCallAnswer(callId).collect { answer ->
-                    if (!isRunning || activeCallId != callId) return@collect
-                    if (answer.version <= lastHandledAnswerVersion.get()) return@collect
-                    lastHandledAnswerVersion.set(answer.version)
-                    signalingExecutor.execute {
-                        if (isRunning && activeCallId == callId) {
-                            handleRemoteAnswer(answer.sdp)
-                        }
-                    }
-                }
-            }
-        } else {
-            offerObserverJob = scope.launch(Dispatchers.IO) {
-                repository.observeCallOffer(callId).collect { offer ->
-                    if (!isRunning || activeCallId != callId) return@collect
-                    if (offer.version <= lastHandledOfferVersion.get()) return@collect
-                    lastHandledOfferVersion.set(offer.version)
-                    signalingExecutor.execute {
-                        if (isRunning && activeCallId == callId) {
-                            handleRemoteOfferAndSendAnswer(offer.sdp, offer.version)
+                    isVideoCallActive && (t is VideoTrack || t.kind() == MediaStreamTrack.VIDEO_TRACK_KIND) -> {
+                        val vTrack = t as? VideoTrack ?: return@forEach
+                        runCatching { vTrack.setEnabled(true) }
+                        if (_remoteVideoTrack.value !== vTrack) {
+                            _remoteVideoTrack.value = vTrack
+                            Log.d(TAG, "ON_TRACK_RECEIVED_VIDEO callId=$callId source=sync trackId=${vTrack.id()}")
                         }
                     }
                 }
@@ -912,30 +789,33 @@ class TellmeWebRtcEngine(
         }
     }
 
-    private fun createAndSendOffer(iceRestart: Boolean) {
+    private fun createAndSendOffer(gen: Long, callId: String, iceRestart: Boolean) {
         val pc = peerConnection ?: return
-        val callId = activeCallId ?: return
-        ensureTransceiversSendRecv(pc)
+        if (callGeneration.get() != gen) return
+        if (!iceRestart && localOfferCreated.getAndSet(true)) return
+
+        forceMediaTransceiversSendRecv(pc)
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (isVideoCallActive) "true" else "false"))
-            if (iceRestart) {
-                mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
-            }
+            if (iceRestart) mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
         }
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(desc: SessionDescription?) {
-                if (desc == null || !isRunning) return
+                if (desc == null || callGeneration.get() != gen) return
                 var tuned = prioritizeSdpCodecs(desc.description, "audio", AUDIO_CODEC_PRIORITY)
                 if (isVideoCallActive) {
                     tuned = prioritizeSdpCodecs(tuned, "video", VIDEO_CODEC_PRIORITY)
                 }
-                val hasAudio = tuned.contains("\nm=audio ") || tuned.startsWith("m=audio ")
-                val hasVideo = tuned.contains("\nm=video ") || tuned.startsWith("m=video ")
-                Log.d(TAG, "Offer created callId=$callId hasAudio=$hasAudio hasVideo=$hasVideo iceRestart=$iceRestart")
+                val hasAudio = sdpHasMedia(tuned, "audio")
+                val hasVideo = sdpHasMedia(tuned, "video")
+                updateDebugInfo(sdpHasAudio = hasAudio, sdpHasVideo = hasVideo)
+                Log.d(TAG, "OFFER_CREATED callId=$callId hasAudio=$hasAudio hasVideo=$hasVideo iceRestart=$iceRestart")
+
                 val finalDesc = SessionDescription(desc.type, tuned)
                 pc.setLocalDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
+                        if (callGeneration.get() != gen) return
                         val ver = offerVersion.incrementAndGet()
                         activeScope?.launch(Dispatchers.IO) {
                             repository.saveCallOffer(
@@ -955,63 +835,93 @@ class TellmeWebRtcEngine(
             }
 
             override fun onCreateFailure(error: String?) {
-                Log.e(TAG, "createOffer failed (iceRestart=$iceRestart): $error")
-                logCrashlytics("createOffer failed (iceRestart=$iceRestart): $error")
-                isRestartingIce.set(false)
+                Log.e(TAG, "createOffer failed: $error")
+                logCrashlytics("createOffer failed: $error")
             }
         }, constraints)
     }
 
-    private fun handleRemoteOfferAndSendAnswer(rawSdp: String, version: Long) {
+    private fun handleRemoteOfferAndSendAnswer(gen: Long, callId: String, rawSdp: String, version: Long) {
         val pc = peerConnection ?: return
-        val callId = activeCallId ?: return
+        val activeFactory = factory ?: return
+        val activeEgl = eglBase ?: return
+        if (callGeneration.get() != gen) return
+        if (version <= lastHandledOfferVersion.get()) return
+        lastHandledOfferVersion.set(version)
+
         val remoteOffer = SessionDescription(SessionDescription.Type.OFFER, rawSdp)
+        Log.d(TAG, "REMOTE_OFFER_RECEIVED callId=$callId v=$version hasAudio=${sdpHasMedia(rawSdp, "audio")} hasVideo=${sdpHasMedia(rawSdp, "video")}")
+
         pc.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
-                remoteDescSet.set(true)
-                drainPendingCandidates()
-                // Guarantee our pre-added local tracks are matched as SEND_RECV BEFORE createAnswer
-                ensureTransceiversSendRecv(pc)
-                syncRemoteTracks(pc)
-                val constraints = MediaConstraints().apply {
-                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (isVideoCallActive) "true" else "false"))
-                }
-                pc.createAnswer(object : SimpleSdpObserver() {
-                    override fun onCreateSuccess(desc: SessionDescription?) {
-                        if (desc == null || !isRunning) return
-                        var tuned = prioritizeSdpCodecs(desc.description, "audio", AUDIO_CODEC_PRIORITY)
-                        if (isVideoCallActive) {
-                            tuned = prioritizeSdpCodecs(tuned, "video", VIDEO_CODEC_PRIORITY)
-                        }
-                        val hasAudio = tuned.contains("\nm=audio ") || tuned.startsWith("m=audio ")
-                        val hasVideo = tuned.contains("\nm=video ") || tuned.startsWith("m=video ")
-                        Log.d(TAG, "Answer created callId=$callId hasAudio=$hasAudio hasVideo=$hasVideo")
-                        val finalAnswer = SessionDescription(desc.type, tuned)
-                        pc.setLocalDescription(object : SimpleSdpObserver() {
-                            override fun onSetSuccess() {
-                                activeScope?.launch(Dispatchers.IO) {
-                                    repository.saveCallAnswer(
-                                        callId = callId,
-                                        type = finalAnswer.type.canonicalForm(),
-                                        sdp = finalAnswer.description,
-                                        version = version
-                                    )
+                if (callGeneration.get() != gen) return
+                // On Callee: execute track attachment + createAnswer on signalingExecutor
+                signalingExecutor.execute {
+                    if (callGeneration.get() != gen) return@execute
+                    remoteDescApplied.set(true)
+
+                    // CALLEE STRICT ORDER:
+                    // setRemoteDescription(offer) -> create local tracks -> attach/addTrack -> createAnswer -> setLocalDescription -> send answer
+                    if (!offerProcessedByCallee.getAndSet(true) || localAudioTrack == null || (isVideoCallActive && localVideoTrackInternal == null)) {
+                        createAndAttachLocalTracks(
+                            activeFactory = activeFactory,
+                            activeEgl = activeEgl,
+                            pc = pc,
+                            callId = callId,
+                            isCaller = false,
+                            forCalleeAfterOffer = true
+                        )
+                    }
+                    forceMediaTransceiversSendRecv(pc)
+                    syncRemoteTracks(pc, callId)
+
+                    val constraints = MediaConstraints().apply {
+                        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (isVideoCallActive) "true" else "false"))
+                    }
+                    pc.createAnswer(object : SimpleSdpObserver() {
+                        override fun onCreateSuccess(desc: SessionDescription?) {
+                            if (desc == null || callGeneration.get() != gen) return
+                            var tuned = prioritizeSdpCodecs(desc.description, "audio", AUDIO_CODEC_PRIORITY)
+                            if (isVideoCallActive) {
+                                tuned = prioritizeSdpCodecs(tuned, "video", VIDEO_CODEC_PRIORITY)
+                            }
+                            val hasAudio = sdpHasMedia(tuned, "audio")
+                            val hasVideo = sdpHasMedia(tuned, "video")
+                            updateDebugInfo(sdpHasAudio = hasAudio, sdpHasVideo = hasVideo)
+                            Log.d(TAG, "ANSWER_CREATED callId=$callId v=$version hasAudio=$hasAudio hasVideo=$hasVideo")
+
+                            val finalAnswer = SessionDescription(desc.type, tuned)
+                            pc.setLocalDescription(object : SimpleSdpObserver() {
+                                override fun onSetSuccess() {
+                                    if (callGeneration.get() != gen) return
+                                    // Drain buffered remote ICE candidates AFTER local+remote description are ready
+                                    signalingExecutor.execute {
+                                        if (callGeneration.get() == gen) drainPendingCandidates()
+                                    }
+                                    activeScope?.launch(Dispatchers.IO) {
+                                        repository.saveCallAnswer(
+                                            callId = callId,
+                                            type = finalAnswer.type.canonicalForm(),
+                                            sdp = finalAnswer.description,
+                                            version = version
+                                        )
+                                    }
                                 }
-                            }
 
-                            override fun onSetFailure(error: String?) {
-                                Log.e(TAG, "setLocalDescription(answer) failed: $error")
-                                logCrashlytics("setLocalDescription(answer) failed: $error")
-                            }
-                        }, finalAnswer)
-                    }
+                                override fun onSetFailure(error: String?) {
+                                    Log.e(TAG, "setLocalDescription(answer) failed: $error")
+                                    logCrashlytics("setLocalDescription(answer) failed: $error")
+                                }
+                            }, finalAnswer)
+                        }
 
-                    override fun onCreateFailure(error: String?) {
-                        Log.e(TAG, "createAnswer failed: $error")
-                        logCrashlytics("createAnswer failed: $error")
-                    }
-                }, constraints)
+                        override fun onCreateFailure(error: String?) {
+                            Log.e(TAG, "createAnswer failed: $error")
+                            logCrashlytics("createAnswer failed: $error")
+                        }
+                    }, constraints)
+                }
             }
 
             override fun onSetFailure(error: String?) {
@@ -1021,16 +931,25 @@ class TellmeWebRtcEngine(
         }, remoteOffer)
     }
 
-    private fun handleRemoteAnswer(rawSdp: String) {
+    private fun handleRemoteAnswer(gen: Long, callId: String, rawSdp: String, version: Long) {
         val pc = peerConnection ?: return
+        if (callGeneration.get() != gen) return
+        if (version <= lastHandledAnswerVersion.get()) return
+        lastHandledAnswerVersion.set(version)
+        answerProcessedByCaller.set(true)
+
         val remoteAnswer = SessionDescription(SessionDescription.Type.ANSWER, rawSdp)
+        Log.d(TAG, "REMOTE_ANSWER_RECEIVED callId=$callId v=$version hasAudio=${sdpHasMedia(rawSdp, "audio")} hasVideo=${sdpHasMedia(rawSdp, "video")}")
+
         pc.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
-                remoteDescSet.set(true)
-                drainPendingCandidates()
-                syncRemoteTracks(pc)
-                isRestartingIce.set(false)
-                logCrashlytics("Remote Answer applied")
+                if (callGeneration.get() != gen) return
+                signalingExecutor.execute {
+                    if (callGeneration.get() != gen) return@execute
+                    remoteDescApplied.set(true)
+                    drainPendingCandidates()
+                    syncRemoteTracks(pc, callId)
+                }
             }
 
             override fun onSetFailure(error: String?) {
@@ -1038,6 +957,26 @@ class TellmeWebRtcEngine(
                 logCrashlytics("setRemoteDescription(answer) failed: $error")
             }
         }, remoteAnswer)
+    }
+
+    private fun handleIncomingRemoteCandidate(gen: Long, sdpMid: String, sdpMLineIndex: Int, candidateSdp: String) {
+        if (candidateSdp.isBlank() || callGeneration.get() != gen) return
+        val fingerprint = "$sdpMid|$sdpMLineIndex|$candidateSdp"
+        synchronized(seenCandidateKeys) {
+            if (!seenCandidateKeys.add(fingerprint)) return
+        }
+        val candidate = IceCandidate(sdpMid, sdpMLineIndex, candidateSdp)
+        signalingExecutor.execute {
+            if (callGeneration.get() != gen) return@execute
+            if (remoteDescApplied.get()) {
+                runCatching { peerConnection?.addIceCandidate(candidate) }
+                    .onFailure { err -> Log.w(TAG, "addIceCandidate failed: ${err.message}") }
+            } else {
+                synchronized(pendingRemoteCandidates) {
+                    pendingRemoteCandidates.add(candidate)
+                }
+            }
+        }
     }
 
     private fun drainPendingCandidates() {
@@ -1048,28 +987,39 @@ class TellmeWebRtcEngine(
         }
         copy.forEach { cand ->
             runCatching { peerConnection?.addIceCandidate(cand) }
-                .onFailure { err -> logCrashlytics("drain addIceCandidate failed: ${err.message}", err) }
+                .onFailure { err -> Log.w(TAG, "drain addIceCandidate failed: ${err.message}") }
         }
     }
 
-    private fun syncRemoteTracks(pc: PeerConnection?) {
-        if (pc == null) return
-        val callId = activeCallId.orEmpty()
-        runCatching {
-            val allTracks = (pc.transceivers.mapNotNull { it.receiver?.track() } +
-                pc.receivers.mapNotNull { it.track() }).distinct()
-            allTracks.forEach { track ->
-                when {
-                    track is AudioTrack || track.kind() == MediaStreamTrack.AUDIO_TRACK_KIND -> {
-                        val aTrack = track as? AudioTrack ?: return@forEach
-                        runCatching { aTrack.setEnabled(true) }
+    private fun startSignalingObservers(scope: CoroutineScope, gen: Long, callId: String) {
+        rtdbIceObserverJob?.cancel()
+        rtdbIceObserverJob = scope.launch(Dispatchers.IO) {
+            repository.observeIceCandidates(callId = callId, fromCaller = !isCallerRole).collect { ice ->
+                if (callGeneration.get() != gen) return@collect
+                handleIncomingRemoteCandidate(gen, ice.sdpMid, ice.sdpMLineIndex, ice.candidate)
+            }
+        }
+
+        if (isCallerRole) {
+            answerObserverJob?.cancel()
+            answerObserverJob = scope.launch(Dispatchers.IO) {
+                repository.observeCallAnswer(callId).collect { answer ->
+                    if (callGeneration.get() != gen) return@collect
+                    signalingExecutor.execute {
+                        if (callGeneration.get() == gen) {
+                            handleRemoteAnswer(gen, callId, answer.sdp, answer.version)
+                        }
                     }
-                    isVideoCallActive && (track is VideoTrack || track.kind() == MediaStreamTrack.VIDEO_TRACK_KIND) -> {
-                        val vTrack = track as? VideoTrack ?: return@forEach
-                        runCatching { vTrack.setEnabled(true) }
-                        if (_remoteVideoTrack.value !== vTrack) {
-                            _remoteVideoTrack.value = vTrack
-                            Log.d(TAG, "ON_TRACK_RECEIVED_VIDEO callId=$callId source=sync trackId=${vTrack.id()}")
+                }
+            }
+        } else {
+            offerObserverJob?.cancel()
+            offerObserverJob = scope.launch(Dispatchers.IO) {
+                repository.observeCallOffer(callId).collect { offer ->
+                    if (callGeneration.get() != gen) return@collect
+                    signalingExecutor.execute {
+                        if (callGeneration.get() == gen) {
+                            handleRemoteOfferAndSendAnswer(gen, callId, offer.sdp, offer.version)
                         }
                     }
                 }
@@ -1077,194 +1027,96 @@ class TellmeWebRtcEngine(
         }
     }
 
-    private fun scheduleCheckingWatchdog(callId: String) {
-        if (!isRunning || !isCallerRole) return
-        if (checkingWatchdogJob?.isActive == true) return
-        checkingWatchdogJob = activeScope?.launch(Dispatchers.IO) {
-            while (isActive && isRunning && activeCallId == callId && !_iceConnected.value) {
-                delay(CHECKING_RESTART_DELAY_MS)
-                if (!isRunning || activeCallId != callId || _iceConnected.value) break
-                val attempt = iceRestartCount.get()
-                if (attempt >= MAX_AUTO_ICE_RESTARTS) {
-                    logCrashlytics("Max auto ICE restarts ($MAX_AUTO_ICE_RESTARTS) reached callId=$callId")
-                    break
-                }
-                scheduleIceRestart(delayMs = 0L, countAsAutoRestart = true)
-            }
-        }
-    }
-
-    private fun scheduleBackupOpenRelayFallback(callId: String) {
-        if (!isRunning || usingBackupOpenRelay.get()) return
-        if (backupTurnFallbackJob?.isActive == true) return
-        backupTurnFallbackJob = activeScope?.launch(Dispatchers.IO) {
-            delay(BACKUP_TURN_FALLBACK_DELAY_MS)
-            if (!isRunning || activeCallId != callId || _iceConnected.value) return@launch
-            activateBackupOpenRelayFallback(callId)
-        }
-    }
-
-    private fun activateBackupOpenRelayFallback(callId: String) {
-        if (!isRunning || activeCallId != callId || _iceConnected.value) return
-        if (!usingBackupOpenRelay.compareAndSet(false, true)) return
-        logCrashlytics("Not connected after 10s — falling back to backup OpenRelay TURN callId=$callId")
-        signalingExecutor.execute {
-            if (!isRunning || activeCallId != callId) return@execute
-            val pc = peerConnection ?: return@execute
-            runCatching {
-                pc.setConfiguration(buildRtcConfig(includeBackupOpenRelay = true))
-            }.onFailure { err ->
-                logCrashlytics("setConfiguration(backup OpenRelay) failed: ${err.message}", err)
-            }
-            if (isCallerRole) {
-                isRestartingIce.set(true)
-                createAndSendOffer(iceRestart = true)
-            }
-        }
-    }
-
-    private fun scheduleIceRestart(delayMs: Long, countAsAutoRestart: Boolean) {
-        if (!isRunning || !isCallerRole) return
-        if (countAsAutoRestart && iceRestartCount.get() >= MAX_AUTO_ICE_RESTARTS) return
-        if (!isRestartingIce.compareAndSet(false, true)) return
-        iceRestartJob?.cancel()
-        iceRestartJob = activeScope?.launch(Dispatchers.IO) {
-            if (delayMs > 0L) delay(delayMs)
-            if (!isRunning) {
-                isRestartingIce.set(false)
-                return@launch
-            }
-            if (countAsAutoRestart) {
-                val n = iceRestartCount.incrementAndGet()
-                if (n > MAX_AUTO_ICE_RESTARTS) {
-                    isRestartingIce.set(false)
-                    return@launch
-                }
-                logCrashlytics("Auto ICE restart #$n/$MAX_AUTO_ICE_RESTARTS callId=$activeCallId")
-            } else {
-                logCrashlytics("Network handoff ICE restart callId=$activeCallId")
-            }
-            signalingExecutor.execute {
-                if (isRunning) createAndSendOffer(iceRestart = true)
-            }
-        }
-    }
-
-    private fun registerNetworkSwitchCallback() {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                val id = network.toString()
-                val prev = lastNetworkId
-                lastNetworkId = id
-                if (prev != null && prev != id && isRunning && isCallerRole) {
-                    scheduleIceRestart(delayMs = 300L, countAsAutoRestart = false)
-                }
-            }
-        }
-        networkCallback = cb
-        runCatching {
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            cm.registerNetworkCallback(req, cb)
-        }.onFailure { err ->
-            logCrashlytics("NetworkCallback registration failed: ${err.message}", err)
-        }
-    }
-
-    private fun startAdaptiveStatsMonitor(scope: CoroutineScope) {
-        statsJob = scope.launch(Dispatchers.IO) {
-            while (isActive && isRunning) {
-                delay(2_500L)
-                val pc = peerConnection ?: continue
-                pc.getStats { report ->
-                    var lost = 0L
-                    var received = 0L
-                    var rttMs = 0.0
-                    report.statsMap.values.forEach { stats ->
-                        if (stats.type == "inbound-rtp") {
-                            lost += (stats.members["packetsLost"] as? Number)?.toLong() ?: 0L
-                            received += (stats.members["packetsReceived"] as? Number)?.toLong() ?: 0L
-                        } else if (stats.type == "candidate-pair" && stats.members["state"] == "succeeded") {
-                            val rttSec = (stats.members["currentRoundTripTime"] as? Number)?.toDouble() ?: 0.0
-                            if (rttSec > 0.0) rttMs = rttSec * 1000.0
-                        }
-                    }
-                    val dLost = (lost - prevPacketsLost).coerceAtLeast(0L)
-                    val dRecv = (received - prevPacketsReceived).coerceAtLeast(0L)
-                    prevPacketsLost = lost
-                    prevPacketsReceived = received
-                    val total = dLost + dRecv
-                    val lossRatio = if (total > 10) dLost.toDouble() / total.toDouble() else 0.0
-
-                    val isSevere = lossRatio > 0.18 || rttMs > 900.0
-                    val isModerate = lossRatio > 0.06 || rttMs > 400.0
-
-                    if (isSevere) {
-                        poorStreak = (poorStreak + 2).coerceAtMost(8)
-                        goodStreak = 0
-                    } else if (isModerate) {
-                        poorStreak = (poorStreak + 1).coerceAtMost(8)
-                        goodStreak = 0
-                    } else {
-                        poorStreak = (poorStreak - 1).coerceAtLeast(0)
-                        goodStreak = (goodStreak + 1).coerceAtMost(6)
-                    }
-
-                    if (isVideoCallActive && _iceConnected.value && total > 30) {
-                        when {
-                            poorStreak >= 4 -> {
-                                _networkQuality.value = VoipNetworkQuality.AUDIO_ONLY
-                                applyVideoQualityParams(scaleDown = 4.0, maxFps = 10, maxBitrateBps = 200_000, minBitrateBps = 60_000)
-                                if (userCameraEnabled && !autoPausedVideoForNetwork) {
-                                    autoPausedVideoForNetwork = true
-                                    localVideoTrackInternal?.setEnabled(false)
-                                }
-                            }
-                            poorStreak >= 2 -> {
-                                _networkQuality.value = VoipNetworkQuality.WEAK
-                                applyVideoQualityParams(scaleDown = 2.0, maxFps = 15, maxBitrateBps = 450_000, minBitrateBps = 100_000)
-                                if (userCameraEnabled && autoPausedVideoForNetwork) {
-                                    autoPausedVideoForNetwork = false
-                                    localVideoTrackInternal?.setEnabled(true)
-                                }
-                            }
-                            goodStreak >= 2 -> {
-                                _networkQuality.value = VoipNetworkQuality.GOOD
-                                applyVideoQualityParams(scaleDown = 1.0, maxFps = 24, maxBitrateBps = 900_000, minBitrateBps = 150_000)
-                                if (userCameraEnabled && autoPausedVideoForNetwork) {
-                                    autoPausedVideoForNetwork = false
-                                    localVideoTrackInternal?.setEnabled(true)
-                                }
-                            }
-                        }
-                    } else {
-                        _networkQuality.value = if (poorStreak >= 2) VoipNetworkQuality.WEAK else VoipNetworkQuality.GOOD
-                    }
-                }
-            }
-        }
-    }
-
-    private fun applyVideoQualityParams(
-        scaleDown: Double,
-        maxFps: Int,
-        maxBitrateBps: Int = 900_000,
-        minBitrateBps: Int = 150_000
+    private fun pushIceCandidateToFirestore(
+        gen: Long,
+        callId: String,
+        isCaller: Boolean,
+        sdpMid: String?,
+        sdpMLineIndex: Int,
+        candidate: String,
+        attempt: Int = 0
     ) {
-        val sender = videoSender ?: return
+        val fs = firestoreOrNull() ?: return
+        val bucket = if (isCaller) "callerCandidates" else "calleeCandidates"
+        val doc = hashMapOf<String, Any>(
+            "sdpMid" to (sdpMid ?: ""),
+            "sdpMLineIndex" to sdpMLineIndex,
+            "candidate" to candidate,
+            "createdAt" to System.currentTimeMillis()
+        )
         runCatching {
-            val params: RtpParameters = sender.parameters
-            if (params.encodings.isNotEmpty()) {
-                params.degradationPreference = RtpParameters.DegradationPreference.BALANCED
-                params.encodings.forEach { enc ->
-                    enc.scaleResolutionDownBy = scaleDown
-                    enc.maxFramerate = maxFps
-                    enc.maxBitrateBps = maxBitrateBps
-                    enc.minBitrateBps = minBitrateBps
+            fs.collection("calls").document(callId).collection(bucket).add(doc)
+                .addOnFailureListener { err ->
+                    val isPerm = err.message?.contains("PERMISSION_DENIED", ignoreCase = true) == true
+                    if (isPerm && attempt < 3 && callGeneration.get() == gen) {
+                        activeScope?.launch(Dispatchers.IO) {
+                            delay((attempt + 1) * 450L)
+                            if (callGeneration.get() == gen) {
+                                pushIceCandidateToFirestore(gen, callId, isCaller, sdpMid, sdpMLineIndex, candidate, attempt + 1)
+                            }
+                        }
+                    }
                 }
-                sender.parameters = params
+        }
+    }
+
+    private fun startFirestoreIceObserver(gen: Long, callId: String, attempt: Int = 0) {
+        firestoreIceListener?.remove()
+        firestoreIceListener = null
+        val fs = firestoreOrNull() ?: return
+        val bucket = if (!isCallerRole) "callerCandidates" else "calleeCandidates"
+        runCatching {
+            firestoreIceListener = fs.collection("calls").document(callId).collection(bucket)
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        val isPerm = error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                        if (isPerm && attempt < 4 && callGeneration.get() == gen) {
+                            firestoreIceListener?.remove()
+                            firestoreIceListener = null
+                            activeScope?.launch(Dispatchers.IO) {
+                                delay((attempt + 1) * 450L)
+                                if (callGeneration.get() == gen) {
+                                    startFirestoreIceObserver(gen, callId, attempt + 1)
+                                }
+                            }
+                        }
+                        return@addSnapshotListener
+                    }
+                    if (callGeneration.get() != gen || snapshot == null) return@addSnapshotListener
+                    for (change in snapshot.documentChanges) {
+                        if (change.type == DocumentChange.Type.ADDED) {
+                            val d = change.document
+                            handleIncomingRemoteCandidate(
+                                gen = gen,
+                                sdpMid = d.getString("sdpMid").orEmpty(),
+                                sdpMLineIndex = (d.getLong("sdpMLineIndex") ?: 0L).toInt(),
+                                candidateSdp = d.getString("candidate").orEmpty()
+                            )
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun scheduleBackupOpenRelayFallback(scope: CoroutineScope, gen: Long, callId: String) {
+        backupTurnJob?.cancel()
+        backupTurnJob = scope.launch(Dispatchers.IO) {
+            delay(BACKUP_TURN_FALLBACK_DELAY_MS)
+            if (callGeneration.get() != gen || _iceConnected.value) return@launch
+            activateBackupOpenRelayFallback(gen, callId)
+        }
+    }
+
+    private fun activateBackupOpenRelayFallback(gen: Long, callId: String) {
+        if (callGeneration.get() != gen || _iceConnected.value) return
+        if (!usingBackupOpenRelay.compareAndSet(false, true)) return
+        Log.d(TAG, "Activating backup OpenRelay TURN on SAME PeerConnection callId=$callId")
+        signalingExecutor.execute {
+            if (callGeneration.get() != gen) return@execute
+            val pc = peerConnection ?: return@execute
+            runCatching { pc.setConfiguration(buildRtcConfig(includeBackupOpenRelay = true)) }
+            if (isCallerRole && answerProcessedByCaller.get()) {
+                createAndSendOffer(gen, callId, iceRestart = true)
             }
         }
     }
@@ -1278,8 +1130,7 @@ class TellmeWebRtcEngine(
         val names = enumerator.deviceNames
         val primary = names.firstOrNull { if (preferFront) enumerator.isFrontFacing(it) else enumerator.isBackFacing(it) }
         val secondary = names.firstOrNull { it != primary }
-        val ordered = listOfNotNull(primary, secondary)
-        ordered.forEach { name ->
+        listOfNotNull(primary, secondary).forEach { name ->
             val cap = enumerator.createCapturer(name, null)
             if (cap != null) return cap
         }
@@ -1304,11 +1155,7 @@ class TellmeWebRtcEngine(
                 }
             } else {
                 @Suppress("DEPRECATION")
-                audioManager.requestAudioFocus(
-                    null,
-                    AudioManager.STREAM_VOICE_CALL,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
-                )
+                audioManager.requestAudioFocus(null, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
             }
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             audioManager.isMicrophoneMute = false
@@ -1326,23 +1173,40 @@ class TellmeWebRtcEngine(
             val devices = audioManager.availableCommunicationDevices
             val target = devices.firstOrNull { it.type == targetType }
                 ?: if (!speakerOn) devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } else null
-            if (target != null) {
-                audioManager.setCommunicationDevice(target)
-            }
+            if (target != null) audioManager.setCommunicationDevice(target)
         }
         @Suppress("DEPRECATION")
         audioManager.isSpeakerphoneOn = speakerOn
     }
 
+    private fun updateDebugInfo(
+        pcCount: Int = _debugInfo.value.peerConnectionCount,
+        sdpHasAudio: Boolean = _debugInfo.value.sdpHasAudio,
+        sdpHasVideo: Boolean = _debugInfo.value.sdpHasVideo,
+        onTrackCount: Int = _debugInfo.value.onTrackCount,
+        iceState: String = _debugInfo.value.iceState,
+        hasLocalAudio: Boolean = _debugInfo.value.hasLocalAudio,
+        hasLocalVideo: Boolean = _debugInfo.value.hasLocalVideo
+    ) {
+        _debugInfo.value = WebRtcDebugInfo(
+            peerConnectionCount = pcCount,
+            sdpHasAudio = sdpHasAudio,
+            sdpHasVideo = sdpHasVideo,
+            onTrackCount = onTrackCount,
+            iceState = iceState,
+            hasLocalAudio = hasLocalAudio,
+            hasLocalVideo = hasLocalVideo
+        )
+    }
+
     fun setMuted(muted: Boolean) {
         userMuted = muted
-        runCatching { audioTrack?.setEnabled(!muted) }
+        signalingExecutor.execute { runCatching { localAudioTrack?.setEnabled(!muted) } }
     }
 
     fun setCameraEnabled(enabled: Boolean) {
         userCameraEnabled = enabled
-        autoPausedVideoForNetwork = false
-        runCatching { localVideoTrackInternal?.setEnabled(enabled) }
+        signalingExecutor.execute { runCatching { localVideoTrackInternal?.setEnabled(enabled) } }
     }
 
     fun switchCamera() {
@@ -1359,33 +1223,22 @@ class TellmeWebRtcEngine(
     }
 
     fun stop() {
-        isRunning = false
+        callGeneration.incrementAndGet()
         activeCallId = null
         activeScope = null
-        offerObserverJob?.cancel()
-        answerObserverJob?.cancel()
-        iceObserverJob?.cancel()
-        statsJob?.cancel()
-        iceRestartJob?.cancel()
-        checkingWatchdogJob?.cancel()
-        backupTurnFallbackJob?.cancel()
-        offerObserverJob = null
-        answerObserverJob = null
-        iceObserverJob = null
-        statsJob = null
-        iceRestartJob = null
-        checkingWatchdogJob = null
-        backupTurnFallbackJob = null
+        offerObserverJob?.cancel(); offerObserverJob = null
+        answerObserverJob?.cancel(); answerObserverJob = null
+        rtdbIceObserverJob?.cancel(); rtdbIceObserverJob = null
+        backupTurnJob?.cancel(); backupTurnJob = null
         runCatching { firestoreIceListener?.remove() }
         firestoreIceListener = null
 
-        networkCallback?.let { cb ->
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            runCatching { cm?.unregisterNetworkCallback(cb) }
+        signalingExecutor.execute {
+            releaseCallResourcesOnExecutor()
         }
-        networkCallback = null
-        lastNetworkId = null
+    }
 
+    private fun releaseCallResourcesOnExecutor() {
         runCatching { videoCapturer?.stopCapture() }
         runCatching { videoCapturer?.dispose() }
         videoCapturer = null
@@ -1398,13 +1251,12 @@ class TellmeWebRtcEngine(
         _localVideoTrack.value = null
         _remoteVideoTrack.value = null
 
-        runCatching { audioTrack?.dispose() }
-        audioTrack = null
+        runCatching { localAudioTrack?.dispose() }
+        localAudioTrack = null
         runCatching { videoSource?.dispose() }
         videoSource = null
         runCatching { audioSource?.dispose() }
         audioSource = null
-        videoSender = null
 
         runCatching { peerConnection?.close() }
         runCatching { peerConnection?.dispose() }
@@ -1412,8 +1264,7 @@ class TellmeWebRtcEngine(
 
         _iceConnected.value = false
         _networkQuality.value = VoipNetworkQuality.GOOD
-        iceRestartCount.set(0)
-        usingBackupOpenRelay.set(false)
+        _debugInfo.value = WebRtcDebugInfo()
 
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         runCatching {
@@ -1425,9 +1276,7 @@ class TellmeWebRtcEngine(
             audioManager?.isMicrophoneMute = false
             audioManager?.mode = AudioManager.MODE_NORMAL
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                audioFocusRequest?.let { req ->
-                    audioManager?.abandonAudioFocusRequest(req)
-                }
+                audioFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
                 audioFocusRequest = null
             } else {
                 @Suppress("DEPRECATION")

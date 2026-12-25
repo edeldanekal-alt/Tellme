@@ -46,11 +46,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Forward
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -1670,298 +1672,323 @@ fun FriendProfilePhotoDialog(
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.88f))
                 .clickable(onClick = onDismiss)
-                .padding(20.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             contentAlignment = Alignment.Center
         ) {
             Surface(
-                shape = RoundedCornerShape(26.dp),
+                shape = RoundedCornerShape(22.dp),
                 color = TellmeThemeColors.glassCard,
                 shadowElevation = 10.dp,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .widthIn(max = 420.dp)
+                    .widthIn(max = 380.dp)
                     .clickable(enabled = false) {}
-                    .border(1.5.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(26.dp))
+                    .border(1.5.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
                     .testTag("friend_photo_modal")
             ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        IconButton(
-                            onClick = onDismiss,
-                            modifier = Modifier.align(Alignment.CenterEnd)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Tutup",
-                                tint = TellmeThemeColors.textPrimary
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    // Full Display Photo Container (supports static & animated GIF)
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = Color(0xFF060E1B),
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 240.dp, max = 350.dp)
-                            .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(20.dp))
-                            .clip(RoundedCornerShape(20.dp))
-                            .clickable(enabled = model != null) { showEdgeToEdgePhoto = true }
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        if (photoRequest != null) {
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                SubcomposeAsyncImage(
-                                    model = photoRequest,
-                                    contentDescription = friend.username,
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier.fillMaxSize()
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        // Compact Square Profile Photo (supports static & animated GIF)
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color(0xFF060E1B),
+                            modifier = Modifier
+                                .size(164.dp)
+                                .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(16.dp))
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable(enabled = model != null) { showEdgeToEdgePhoto = true }
+                        ) {
+                            if (photoRequest != null) {
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    SubcomposeAsyncImage(
+                                        model = photoRequest,
+                                        contentDescription = friend.username,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = Color.Black.copy(alpha = 0.58f),
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(6.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Fullscreen,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(3.dp))
+                                            Text(
+                                                text = "Full",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = friend.username.firstOrNull()?.uppercaseChar()?.toString() ?: "T",
+                                        style = MaterialTheme.typography.displayMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = TellmeThemeColors.accentDarkOrMint
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Text(
+                            text = friend.nama.ifBlank { friend.username },
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = TellmeThemeColors.textPrimary,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp)
+                        )
+
+                        Spacer(modifier = Modifier.height(2.dp))
+
+                        val friendOnline = friend.isVisibleOnline
+                        Text(
+                            text = formatLastSeenWhatsApp(
+                                isOnline = friend.isOnline,
+                                lastSeenMillis = friend.lastSeen,
+                                stealthMode = friend.stealthMode
+                            ),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp,
+                                fontWeight = if (friendOnline) FontWeight.SemiBold else FontWeight.Normal
+                            ),
+                            color = if (friendOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            softWrap = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp)
+                        )
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // Mutual Screenshot Restriction Notice
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = TellmeThemeColors.softMint.copy(alpha = 0.8f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, TellmeThemeColors.borderGreen.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                                .testTag("friend_screenshot_restricted_badge")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Security,
+                                    contentDescription = null,
+                                    tint = TellmeThemeColors.accentDarkOrMint,
+                                    modifier = Modifier.size(13.dp)
                                 )
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = Color.Black.copy(alpha = 0.55f),
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(10.dp)
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(id = R.string.profile_screenshot_restricted),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        lineHeight = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = TellmeThemeColors.textSecondary
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        // WhatsApp-style Status / Info
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = TellmeThemeColors.softMint,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(12.dp))
+                                .testTag("friend_modal_status_card")
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)) {
+                                Text(
+                                    text = stringResource(id = R.string.status_info_title),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = TellmeTealGreen
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = friend.statusText.ifBlank { stringResource(id = R.string.status_info_default) },
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontSize = 12.sp,
+                                        lineHeight = 15.sp,
+                                        fontWeight = FontWeight.Medium
+                                    ),
+                                    color = TellmeThemeColors.textPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (friend.statusUpdatedAt > 0L && friend.statusText.isNotBlank()) {
+                                    val fmt = remember(friend.statusUpdatedAt) {
+                                        java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.getDefault())
+                                            .format(java.util.Date(friend.statusUpdatedAt))
+                                    }
+                                    Text(
+                                        text = "Diperbarui $fmt",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                        color = TellmeThemeColors.textSecondary
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        // PIN number clearly visible below compact square photo
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = TellmeThemeColors.softMint,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(12.dp))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(id = R.string.my_profile_label_pin),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = TellmeThemeColors.textSecondary
+                                    )
+                                    Text(
+                                        text = friend.pin.ifBlank { "-" },
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            letterSpacing = 3.sp
+                                        ),
+                                        color = TellmeThemeColors.accentDarkOrMint,
+                                        modifier = Modifier.testTag("friend_modal_pin_text")
+                                    )
+                                    if (copied) {
+                                        Text(
+                                            text = stringResource(id = R.string.pin_copied_message),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = TellmeSendGreen
+                                        )
+                                    }
+                                }
+                                if (friend.pin.isNotBlank()) {
+                                    IconButton(
+                                        onClick = {
+                                            copyPinToClipboard(context, friend.pin)
+                                            copied = true
+                                        }
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.Fullscreen,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(
-                                            text = "Full Display",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = Color.White
+                                            imageVector = Icons.Rounded.ContentCopy,
+                                            contentDescription = "Salin PIN",
+                                            tint = TellmeThemeColors.accentDarkOrMint,
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                 }
                             }
-                        } else {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = friend.username.firstOrNull()?.uppercaseChar()?.toString() ?: "T",
-                                    style = MaterialTheme.typography.displayLarge.copy(fontWeight = FontWeight.Bold),
-                                    color = TellmeThemeColors.accentDarkOrMint
-                                )
-                            }
                         }
-                    }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
 
-                    Text(
-                        text = friend.nama.ifBlank { friend.username },
-                        style = MaterialTheme.typography.titleLarge.copy(
-                            fontWeight = FontWeight.Bold
-                        ),
-                        color = TellmeThemeColors.textPrimary,
-                        textAlign = TextAlign.Center,
-                        maxLines = 2,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp)
-                    )
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    val friendOnline = friend.isVisibleOnline
-                    Text(
-                        text = formatLastSeenWhatsApp(
-                            isOnline = friend.isOnline,
-                            lastSeenMillis = friend.lastSeen,
-                            stealthMode = friend.stealthMode
-                        ),
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontSize = 12.sp,
-                            fontWeight = if (friendOnline) FontWeight.SemiBold else FontWeight.Normal
-                        ),
-                        color = if (friendOnline) TellmeMintOnline else TellmeThemeColors.textSecondary,
-                        textAlign = TextAlign.Center,
-                        maxLines = 2,
-                        softWrap = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp)
-                    )
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    // Mutual Screenshot Restriction Notice
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = TellmeThemeColors.softMint.copy(alpha = 0.8f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, TellmeThemeColors.borderGreen.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-                            .testTag("friend_screenshot_restricted_badge")
-                    ) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Security,
-                                contentDescription = null,
-                                tint = TellmeThemeColors.accentDarkOrMint,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(7.dp))
-                            Text(
-                                text = stringResource(id = R.string.profile_screenshot_restricted),
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = TellmeThemeColors.textSecondary
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    // WhatsApp-style Status / Info
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = TellmeThemeColors.softMint,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(14.dp))
-                            .testTag("friend_modal_status_card")
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                            Text(
-                                text = stringResource(id = R.string.status_info_title),
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = TellmeTealGreen
-                            )
-                            Spacer(modifier = Modifier.height(3.dp))
-                            Text(
-                                text = friend.statusText.ifBlank { stringResource(id = R.string.status_info_default) },
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                color = TellmeThemeColors.textPrimary
-                            )
-                            if (friend.statusUpdatedAt > 0L && friend.statusText.isNotBlank()) {
-                                val fmt = remember(friend.statusUpdatedAt) {
-                                    java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.getDefault())
-                                        .format(java.util.Date(friend.statusUpdatedAt))
-                                }
-                                Text(
-                                    text = "Diperbarui $fmt",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = TellmeThemeColors.textSecondary
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    // PIN number displayed below full photo
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = TellmeThemeColors.softMint,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(16.dp))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column {
-                                Text(
-                                    text = stringResource(id = R.string.my_profile_label_pin),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = TellmeThemeColors.textSecondary
-                                )
-                                Text(
-                                    text = friend.pin.ifBlank { "-" },
-                                    style = MaterialTheme.typography.headlineSmall.copy(
-                                        fontWeight = FontWeight.ExtraBold,
-                                        letterSpacing = 4.sp
-                                    ),
-                                    color = TellmeThemeColors.accentDarkOrMint,
-                                    modifier = Modifier.testTag("friend_modal_pin_text")
-                                )
-                                if (copied) {
-                                    Text(
-                                        text = stringResource(id = R.string.pin_copied_message),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = TellmeSendGreen
-                                    )
-                                }
-                            }
-                            if (friend.pin.isNotBlank()) {
-                                IconButton(
-                                    onClick = {
-                                        copyPinToClipboard(context, friend.pin)
-                                        copied = true
-                                    }
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ContentCopy,
-                                        contentDescription = "Salin PIN",
-                                        tint = TellmeThemeColors.accentDarkOrMint
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = { confirmBlock = true },
-                            shape = RoundedCornerShape(22.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = TellmeErrorRed
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("friend_modal_block_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Block,
-                                contentDescription = null,
-                                tint = TellmeErrorRed,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Blokir", fontWeight = FontWeight.Bold)
-                        }
-                        if (onOpenChat != null) {
-                            Button(
-                                onClick = {
-                                    onDismiss()
-                                    onOpenChat(friend)
-                                },
-                                shape = RoundedCornerShape(22.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = TellmeSendGreen,
-                                    contentColor = Color.White
+                            OutlinedButton(
+                                onClick = { confirmBlock = true },
+                                shape = RoundedCornerShape(18.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = TellmeErrorRed
                                 ),
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
+                                    .testTag("friend_modal_block_button")
                             ) {
-                                Text("Chat", fontWeight = FontWeight.Bold)
+                                Icon(
+                                    imageVector = Icons.Rounded.Block,
+                                    contentDescription = null,
+                                    tint = TellmeErrorRed,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Blokir", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            }
+                            if (onOpenChat != null) {
+                                Button(
+                                    onClick = {
+                                        onDismiss()
+                                        onOpenChat(friend)
+                                    },
+                                    shape = RoundedCornerShape(18.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = TellmeSendGreen,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                ) {
+                                    Text("Chat", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                }
                             }
                         }
+                    }
+
+                    // Close icon overlaid cleanly at top-end so it wastes zero vertical space
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Tutup",
+                            tint = TellmeThemeColors.textPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                 }
             }
