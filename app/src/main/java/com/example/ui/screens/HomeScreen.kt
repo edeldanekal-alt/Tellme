@@ -127,6 +127,7 @@ import com.example.data.GroupInvite
 import com.example.data.OutgoingFriendRequest
 import com.example.data.TellmeGroup
 import com.example.data.TellmeUser
+import com.example.data.UserStatusGroup
 import com.example.data.VoipCallType
 import com.example.data.formatLastSeenWhatsApp
 import com.example.data.resolveEnglishGreeting
@@ -177,6 +178,9 @@ fun HomeScreen(
     onDeleteRecentChatsWithOption: (Set<String>, Boolean) -> Unit = { uids, _ -> onDeleteRecentChats(uids) },
     onBlockedCallAttempt: (TellmeUser) -> Unit = {},
     onRefresh: () -> Unit = {},
+    onOpenStatusComposer: () -> Unit = {},
+    onOpenMyStatuses: () -> Unit = {},
+    onOpenGroupStatus: (UserStatusGroup) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val currentUser = uiState.currentUser ?: return
@@ -332,7 +336,7 @@ fun HomeScreen(
                                 Text(
                                     text = stringResource(id = R.string.tab_chats),
                                     style = MaterialTheme.typography.titleMedium.copy(
-                                        fontSize = 12.sp,
+                                        fontSize = 11.5.sp,
                                         fontWeight = if (uiState.selectedTab == MainTab.CHATS) {
                                             FontWeight.Bold
                                         } else {
@@ -346,6 +350,44 @@ fun HomeScreen(
                                     softWrap = false,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                            }
+                        )
+                        val hasUnviewedStatus = uiState.friendStatusGroups.any { it.hasUnviewed }
+                        Tab(
+                            selected = uiState.selectedTab == MainTab.STATUS,
+                            onClick = { onSelectTab(MainTab.STATUS) },
+                            modifier = Modifier.testTag("tab_status"),
+                            text = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(id = R.string.tab_status),
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (uiState.selectedTab == MainTab.STATUS) {
+                                                FontWeight.Bold
+                                            } else {
+                                                FontWeight.Medium
+                                            }
+                                        ),
+                                        color = Color.White.copy(
+                                            alpha = if (uiState.selectedTab == MainTab.STATUS) 1f else 0.75f
+                                        ),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (hasUnviewedStatus) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(TellmeMintOnline)
+                                        )
+                                    }
+                                }
                             }
                         )
                         val inviteCount = uiState.incomingGroupInvites.size
@@ -362,7 +404,7 @@ fun HomeScreen(
                                 Text(
                                     text = groupsLabel,
                                     style = MaterialTheme.typography.titleMedium.copy(
-                                        fontSize = 12.sp,
+                                        fontSize = 11.5.sp,
                                         fontWeight = if (uiState.selectedTab == MainTab.GROUPS) {
                                             FontWeight.Bold
                                         } else {
@@ -392,7 +434,7 @@ fun HomeScreen(
                                 Text(
                                     text = friendsLabel,
                                     style = MaterialTheme.typography.titleMedium.copy(
-                                        fontSize = 12.sp,
+                                        fontSize = 11.5.sp,
                                         fontWeight = if (uiState.selectedTab == MainTab.FRIENDS) {
                                             FontWeight.Bold
                                         } else {
@@ -410,34 +452,16 @@ fun HomeScreen(
                         )
                     }
 
-                    // Compact Setting icon+label directly next to Friends on frontpage top bar
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .padding(end = 4.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color.White.copy(alpha = 0.14f))
-                            .clickable(onClick = onOpenSettings)
-                            .padding(horizontal = 6.dp, vertical = 6.dp)
-                            .testTag("top_settings_button")
+                    // Compact Settings icon button beside tabs so all 4 tab labels fit cleanly without truncation
+                    IconButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.testTag("top_settings_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,
                             contentDescription = stringResource(id = R.string.settings_title),
                             tint = Color.White,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text(
-                            text = stringResource(id = R.string.settings_title),
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp
-                            ),
-                            color = Color.White,
-                            maxLines = 1,
-                            softWrap = false
+                            modifier = Modifier.size(21.dp)
                         )
                     }
                 }
@@ -483,6 +507,15 @@ fun HomeScreen(
                     onDeleteCallLog = onDeleteCallLog,
                     onPinOrUnpinChat = onPinOrUnpinChat,
                     onDeleteRecentChats = onDeleteRecentChatsWithOption
+                )
+
+                MainTab.STATUS -> StatusScreen(
+                    currentUser = currentUser,
+                    myStatuses = uiState.myStatuses,
+                    friendStatusGroups = uiState.friendStatusGroups,
+                    onOpenMyStatuses = onOpenMyStatuses,
+                    onOpenGroupStatus = onOpenGroupStatus,
+                    onAddStatusClick = onOpenStatusComposer
                 )
 
                 MainTab.GROUPS -> GroupsTabContent(

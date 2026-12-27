@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -97,6 +98,9 @@ fun MyProfileScreen(
     onChangePhoto: (Uri, Boolean, Float, Float, Float) -> Unit,
     onToggleStealth: (Boolean) -> Unit,
     onLogoutClick: () -> Unit,
+    activeStatusCount: Int = 0,
+    onOpenStatusComposer: () -> Unit = {},
+    onOpenMyStatuses: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -332,6 +336,71 @@ fun MyProfileScreen(
                         ) {
                             Text(
                                 text = if (isUpdatingStatus) "…" else "Ubah",
+                                color = TellmeSendGreen,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // WhatsApp-style Photo / Video / MP3 Story Status Update Card
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = TellmeThemeColors.glassCard,
+                    shadowElevation = 3.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(22.dp))
+                        .clip(RoundedCornerShape(22.dp))
+                        .clickable {
+                            if (activeStatusCount > 0) onOpenMyStatuses() else onOpenStatusComposer()
+                        }
+                        .testTag("my_profile_story_status_card")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = TellmeThemeColors.softMint,
+                            modifier = Modifier.size(42.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PhotoLibrary,
+                                    contentDescription = null,
+                                    tint = TellmeSendGreen,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Update Status (24 Jam)",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = TellmeTealGreen
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = if (activeStatusCount > 0) {
+                                    "$activeStatusCount status aktif • Ketuk untuk lihat"
+                                } else {
+                                    "Bagikan foto, video, atau musik MP3"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TellmeThemeColors.textPrimary
+                            )
+                        }
+                        TextButton(
+                            onClick = onOpenStatusComposer,
+                            modifier = Modifier.testTag("my_profile_add_story_button")
+                        ) {
+                            Text(
+                                text = "Buat",
                                 color = TellmeSendGreen,
                                 fontWeight = FontWeight.Bold
                             )

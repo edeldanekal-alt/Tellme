@@ -44,7 +44,11 @@ import com.example.data.TellmeOfflineCache
 import com.example.data.TellmePreferences
 import com.example.data.TellmeRepository
 import com.example.data.TellmeRingtone
+import com.example.data.StatusMediaType
+import com.example.data.TellmeStatusItem
+import com.example.data.TellmeStatusRepository
 import com.example.data.TellmeUser
+import com.example.data.UserStatusGroup
 import com.example.data.VideoCompressor
 import com.example.data.VoipCallSession
 import com.example.data.VoipCallStatus
@@ -78,6 +82,7 @@ import java.util.UUID
 
 enum class MainTab {
     CHATS,
+    STATUS,
     GROUPS,
     FRIENDS
 }
@@ -227,7 +232,17 @@ data class TellmeUiState(
 
     // Group voice/video conference signaling
     val groupCallParticipants: List<TellmeUser> = emptyList(),
-    val isInGroupCall: Boolean = false
+    val isInGroupCall: Boolean = false,
+
+    // WhatsApp-style Status Updates (24h Photo/Video + optional MP3 music)
+    val myStatuses: List<TellmeStatusItem> = emptyList(),
+    val friendStatusGroups: List<UserStatusGroup> = emptyList(),
+    val viewedStatusIds: Set<String> = emptySet(),
+    val showStatusComposer: Boolean = false,
+    val isUploadingStatus: Boolean = false,
+    val statusUploadProgress: Int = 0,
+    val statusUploadLabel: String = "",
+    val statusUploadError: String? = null
 )
 
 class ChatViewModel @JvmOverloads constructor(
@@ -298,6 +313,10 @@ class ChatViewModel @JvmOverloads constructor(
     private var groupCallObserverJob: Job? = null
     private var usersPresenceObserverJob: Job? = null
     private var observedPresenceKey: String = ""
+    private var statusesObserverJob: Job? = null
+    private var viewedStatusesObserverJob: Job? = null
+    private var observedStatusUidsKey: String = ""
+    private var latestRawStatusesByUser: Map<String, List<TellmeStatusItem>> = emptyMap()
     private var outgoingRingbackStartedCallId: String? = null
     private val pausedUploadMsgIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val cancelledUploadMsgIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -646,11 +665,18 @@ class ChatViewModel @JvmOverloads constructor(
         usersPresenceObserverJob?.cancel()
         usersPresenceObserverJob = null
         observedPresenceKey = ""
+        statusesObserverJob?.cancel()
+        statusesObserverJob = null
+        viewedStatusesObserverJob?.cancel()
+        viewedStatusesObserverJob = null
+        observedStatusUidsKey = ""
+        latestRawStatusesByUser = emptyMap()
     }
 
     private fun refreshPresenceSubscription() {
         val state = _uiState.value
         val myUid = state.currentUser?.uid
+        syncStatusObservers()
         val uids = buildSet {
             state.friends.forEach { add(it.uid) }
             state.activePrivateFriend?.uid?.let { add(it) }
@@ -894,6 +920,15 @@ class ChatViewModel @JvmOverloads constructor(
                 refreshGroupsAndInvites(activeUser.uid)
             }
         }
+
+        // 6. Real-Time WhatsApp-style Status Updates (24h Photo / Video + MP3)
+        viewedStatusesObserverJob = viewModelScope.launch {
+            TellmeStatusRepository.observeViewedStatusIds(user.uid).collect { viewedIds ->
+                _uiState.update { it.copy(viewedStatusIds = viewedIds) }
+                publishStatusListFromRaw()
+            }
+        }
+        syncStatusObservers(force = true)
     }
 
     private fun syncPrivateRoomObservers(user: TellmeUser, friends: List<TellmeUser>) {
@@ -1258,6 +1293,7 @@ class ChatViewModel @JvmOverloads constructor(
                     refreshFriendsAndRequests(user.uid)
                     refreshCallLogs(user.uid)
                 }
+                MainTab.STATUS -> syncStatusObservers(force = true)
                 MainTab.GROUPS -> refreshGroupsAndInvites(user.uid)
                 MainTab.FRIENDS -> refreshFriendsAndRequests(user.uid)
             }
@@ -4212,6 +4248,7 @@ class ChatViewModel @JvmOverloads constructor(
         pendingOpenRequests = false
         val destination = when {
             openRequests || cleanTab == "friends" || cleanTab == "requests" -> MainTab.FRIENDS
+            cleanTab == "status" -> MainTab.STATUS
             cleanTab == "groups" -> MainTab.GROUPS
             else -> MainTab.CHATS
         }
@@ -6340,6 +6377,283 @@ class ChatViewModel @JvmOverloads constructor(
             if (latest > 0L) result[peerUid] = latest
         }
         return result
+    }
+
+    // =====================================================================
+    // WHATSAPP-STYLE STATUS UPDATES (PHOTO / VIDEO + OPTIONAL MP3 MUSIC)
+    // =====================================================================
+
+    private fun syncStatusObservers(force: Boolean = false) {
+        val state = _uiState.value
+        val myUid = state.currentUser?.uid ?: return
+        val friendUids = state.friends.map { it.uid }.filter { it.isNotBlank() && it != myUid }.toSet()
+        val key = (friendUids + myUid).sorted().joinToString(",")
+        if (!force && key == observedStatusUidsKey && statusesObserverJob?.isActive == true) {
+            return
+        }
+        statusesObserverJob?.cancel()
+        observedStatusUidsKey = key
+        statusesObserverJob = viewModelScope.launch {
+            TellmeStatusRepository.observeStatusesForUsers(
+                myUid = myUid,
+                targetUids = friendUids
+            ).collect { rawMap ->
+                latestRawStatusesByUser = rawMap
+                publishStatusListFromRaw()
+            }
+        }
+    }
+
+    private fun publishStatusListFromRaw() {
+        val state = _uiState.value
+        val myUid = state.currentUser?.uid ?: return
+        val viewedIds = state.viewedStatusIds
+        val friendsByUid = state.friends.associateBy { it.uid }
+        val now = System.currentTimeMillis()
+
+        val mine = latestRawStatusesByUser[myUid]
+            .orEmpty()
+            .filter { it.isActive(now) }
+            .sortedBy { it.createdAt }
+
+        val friendGroups = latestRawStatusesByUser
+            .filterKeys { it != myUid }
+            .mapNotNull { (uid, items) ->
+                val active = items.filter { it.isActive(now) }.sortedBy { it.createdAt }
+                if (active.isEmpty()) return@mapNotNull null
+                val friend = friendsByUid[uid]
+                val latest = active.last()
+                val ownerName = friend?.nama?.ifBlank { friend.username }
+                    ?.ifBlank { latest.ownerName }
+                    ?: latest.ownerName.ifBlank { "Tellme User" }
+                val ownerFoto = friend?.foto?.ifBlank { latest.ownerFoto } ?: latest.ownerFoto
+                UserStatusGroup(
+                    ownerUid = uid,
+                    ownerName = ownerName,
+                    ownerFoto = ownerFoto,
+                    statuses = active.map { it.copy(ownerName = ownerName, ownerFoto = ownerFoto) },
+                    latestAt = latest.createdAt,
+                    hasUnviewed = active.any { it.statusId !in viewedIds }
+                )
+            }
+            .sortedWith(
+                compareByDescending<UserStatusGroup> { it.hasUnviewed }
+                    .thenByDescending { it.latestAt }
+            )
+
+        _uiState.update {
+            it.copy(
+                myStatuses = mine,
+                friendStatusGroups = friendGroups
+            )
+        }
+    }
+
+    fun openStatusComposer() {
+        _uiState.update {
+            it.copy(
+                showStatusComposer = true,
+                statusUploadError = null,
+                statusUploadProgress = 0,
+                statusUploadLabel = ""
+            )
+        }
+    }
+
+    fun closeStatusComposer() {
+        if (_uiState.value.isUploadingStatus) return
+        _uiState.update {
+            it.copy(
+                showStatusComposer = false,
+                statusUploadError = null,
+                statusUploadProgress = 0,
+                statusUploadLabel = ""
+            )
+        }
+    }
+
+    fun publishStatus(
+        mediaUri: Uri,
+        mediaType: StatusMediaType,
+        caption: String,
+        trimStartMs: Long,
+        trimEndMs: Long,
+        musicUri: Uri?,
+        musicTitle: String
+    ) {
+        val owner = _uiState.value.currentUser ?: return
+        if (_uiState.value.isUploadingStatus) return
+        val appCtx = getApplication<Application>().applicationContext
+
+        _uiState.update {
+            it.copy(
+                isUploadingStatus = true,
+                statusUploadProgress = 5,
+                statusUploadLabel = if (mediaType == StatusMediaType.VIDEO) "Menyiapkan video…" else "Mengompres foto…",
+                statusUploadError = null
+            )
+        }
+
+        viewModelScope.launch {
+            var tempMediaFile: File? = null
+            var tempMusicFile: File? = null
+            try {
+                val hasMusic = musicUri != null
+                val durationSec: Int
+                val mediaUrl: String
+
+                if (mediaType == StatusMediaType.VIDEO) {
+                    val prepRes = VideoCompressor.trimAndPrepareVideo(
+                        context = appCtx,
+                        uri = mediaUri,
+                        startMs = trimStartMs,
+                        endMs = trimEndMs,
+                        onProgress = { pct ->
+                            val mapped = (5 + pct * 0.30f).toInt().coerceIn(5, 35)
+                            _uiState.update {
+                                it.copy(statusUploadProgress = mapped, statusUploadLabel = "Memotong & mengompres video…")
+                            }
+                        }
+                    )
+                    val prep = prepRes.getOrElse { err ->
+                        throw IllegalStateException(err.message ?: "Gagal menyiapkan video status")
+                    }
+                    tempMediaFile = prep.file
+                    durationSec = prep.durationSec.coerceIn(3, 60)
+
+                    val upRes = CloudinaryUploader.uploadFile(
+                        file = prep.file,
+                        fileName = prep.fileName,
+                        mimeType = "video/mp4",
+                        onProgress = { pct ->
+                            val upper = if (hasMusic) 35f else 58f
+                            val mapped = (35 + pct * (upper / 100f)).toInt().coerceIn(35, 93)
+                            _uiState.update {
+                                it.copy(statusUploadProgress = mapped, statusUploadLabel = "Mengunggah video status…")
+                            }
+                        }
+                    )
+                    mediaUrl = upRes.getOrElse { err ->
+                        throw IllegalStateException(err.message ?: "Gagal mengunggah video status")
+                    }
+                } else {
+                    val prepRes = MediaAttachmentHelper.prepareImageFileForUpload(appCtx, mediaUri)
+                    val prep = prepRes.getOrElse { err ->
+                        throw IllegalStateException(err.message ?: "Gagal memproses foto status")
+                    }
+                    tempMediaFile = prep.file
+                    durationSec = if (hasMusic) 15 else 6
+
+                    val upRes = CloudinaryUploader.uploadFile(
+                        file = prep.file,
+                        fileName = prep.fileName,
+                        mimeType = prep.mimeType,
+                        onProgress = { pct ->
+                            val upper = if (hasMusic) 45f else 78f
+                            val mapped = (15 + pct * (upper / 100f)).toInt().coerceIn(15, 93)
+                            _uiState.update {
+                                it.copy(statusUploadProgress = mapped, statusUploadLabel = "Mengunggah foto status…")
+                            }
+                        }
+                    )
+                    mediaUrl = upRes.getOrElse { err ->
+                        throw IllegalStateException(err.message ?: "Gagal mengunggah foto status")
+                    }
+                }
+
+                var uploadedMusicUrl = ""
+                val cleanMusicTitle = musicTitle.trim().take(80)
+                if (musicUri != null) {
+                    _uiState.update {
+                        it.copy(statusUploadProgress = 72, statusUploadLabel = "Menyiapkan musik MP3…")
+                    }
+                    val musicPrepRes = MediaAttachmentHelper.copyUriToTempFile(appCtx, musicUri, AttachmentType.AUDIO)
+                    val musicPrep = musicPrepRes.getOrElse { err ->
+                        throw IllegalStateException(err.message ?: "Gagal membaca file musik MP3")
+                    }
+                    tempMusicFile = musicPrep.file
+                    val musicUpRes = CloudinaryUploader.uploadFile(
+                        file = musicPrep.file,
+                        fileName = musicPrep.fileName.ifBlank { "status_music.mp3" },
+                        mimeType = musicPrep.mimeType.ifBlank { "audio/mpeg" },
+                        onProgress = { pct ->
+                            val mapped = (72 + pct * 0.22f).toInt().coerceIn(72, 94)
+                            _uiState.update {
+                                it.copy(statusUploadProgress = mapped, statusUploadLabel = "Mengunggah musik MP3…")
+                            }
+                        }
+                    )
+                    uploadedMusicUrl = musicUpRes.getOrElse { err ->
+                        throw IllegalStateException(err.message ?: "Gagal mengunggah musik MP3")
+                    }
+                }
+
+                _uiState.update {
+                    it.copy(statusUploadProgress = 96, statusUploadLabel = "Menyimpan status…")
+                }
+
+                val saveRes = TellmeStatusRepository.publishStatus(
+                    owner = owner,
+                    mediaType = mediaType,
+                    mediaUrl = mediaUrl,
+                    caption = caption,
+                    musicUrl = uploadedMusicUrl,
+                    musicTitle = cleanMusicTitle,
+                    durationSec = durationSec
+                )
+                saveRes.getOrElse { err ->
+                    throw IllegalStateException(err.message ?: "Gagal menyimpan status")
+                }
+
+                _uiState.update {
+                    it.copy(
+                        isUploadingStatus = false,
+                        showStatusComposer = false,
+                        statusUploadProgress = 0,
+                        statusUploadLabel = "",
+                        statusUploadError = null,
+                        toastFeedback = "Status berhasil dibagikan!"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isUploadingStatus = false,
+                        statusUploadError = e.message ?: "Gagal mengunggah status",
+                        statusUploadProgress = 0,
+                        statusUploadLabel = ""
+                    )
+                }
+            } finally {
+                runCatching { tempMediaFile?.delete() }
+                runCatching { tempMusicFile?.delete() }
+            }
+        }
+    }
+
+    fun deleteStatus(item: TellmeStatusItem) {
+        val myUid = _uiState.value.currentUser?.uid ?: return
+        if (item.ownerUid != myUid) return
+        viewModelScope.launch {
+            val res = TellmeStatusRepository.deleteStatus(myUid, item.statusId)
+            res.onSuccess {
+                _uiState.update { it.copy(toastFeedback = "Status dihapus") }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(toastFeedback = err.message ?: "Gagal menghapus status")
+                }
+            }
+        }
+    }
+
+    fun markStatusViewed(statusId: String) {
+        val myUid = _uiState.value.currentUser?.uid ?: return
+        if (statusId.isBlank() || statusId in _uiState.value.viewedStatusIds) return
+        _uiState.update { it.copy(viewedStatusIds = it.viewedStatusIds + statusId) }
+        publishStatusListFromRaw()
+        viewModelScope.launch {
+            TellmeStatusRepository.markStatusViewed(myUid, statusId)
+        }
     }
 }
 

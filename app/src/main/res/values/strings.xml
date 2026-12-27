@@ -38,6 +38,7 @@
 
     <!-- Main Tabs, Groups & Friends -->
     <string name="tab_chats">Chats</string>
+    <string name="tab_status">Status</string>
     <string name="tab_groups">Groups</string>
     <string name="tab_friends">Friends</string>
     <string name="create_group_button">Create New Group</string>

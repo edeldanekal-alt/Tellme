@@ -68,6 +68,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -94,6 +95,7 @@ import com.aistudio.tellme.kqmtxz.R
 import com.example.auth.GoogleAuthHelper
 import com.example.data.AppThemeMode
 import com.example.data.TellmeRepository
+import com.example.data.UserStatusGroup
 import com.example.data.VoipCallStatus
 import com.example.data.VoipCallType
 import com.example.notifications.TellmeBackgroundSyncService
@@ -102,6 +104,8 @@ import com.example.ui.ChatViewModel
 import com.example.ui.MainTab
 import com.example.ui.components.ForwardMessageDialog
 import com.example.ui.components.FriendProfilePhotoDialog
+import com.example.ui.components.StatusComposerDialog
+import com.example.ui.components.StatusViewerDialog
 import com.example.ui.components.TellmeUserAvatar
 import com.example.ui.screens.AppLockGateScreen
 import com.example.ui.screens.WebRtcVideoSurface
@@ -314,6 +318,34 @@ class MainActivity : ComponentActivity() {
                     if (!msg.isNullOrBlank()) {
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         viewModel.clearToastFeedback()
+                    }
+                }
+
+                var statusViewerGroups by remember { mutableStateOf<List<UserStatusGroup>?>(null) }
+                var statusViewerStartIndex by remember { mutableIntStateOf(0) }
+                val openMyStatusViewer = {
+                    val me = uiState.currentUser
+                    if (me != null && uiState.myStatuses.isNotEmpty()) {
+                        val myGroup = UserStatusGroup(
+                            ownerUid = me.uid,
+                            ownerName = me.nama.ifBlank { me.username }.ifBlank { "Status Saya" },
+                            ownerFoto = me.foto,
+                            statuses = uiState.myStatuses,
+                            latestAt = uiState.myStatuses.maxOfOrNull { it.createdAt } ?: 0L,
+                            hasUnviewed = false
+                        )
+                        statusViewerGroups = listOf(myGroup)
+                        statusViewerStartIndex = 0
+                    }
+                }
+                val openFriendStatusViewer: (UserStatusGroup) -> Unit = { clicked ->
+                    val recent = uiState.friendStatusGroups.filter { it.hasUnviewed }.sortedByDescending { it.latestAt }
+                    val viewed = uiState.friendStatusGroups.filterNot { it.hasUnviewed }.sortedByDescending { it.latestAt }
+                    val ordered = recent + viewed
+                    val idx = ordered.indexOfFirst { it.ownerUid == clicked.ownerUid }.coerceAtLeast(0)
+                    if (ordered.isNotEmpty()) {
+                        statusViewerGroups = ordered
+                        statusViewerStartIndex = idx
                     }
                 }
 
@@ -706,6 +738,9 @@ class MainActivity : ComponentActivity() {
                                         onUpdateStatus = viewModel::updateProfileStatus,
                                         onChangePhoto = viewModel::updateProfilePhoto,
                                         onToggleStealth = viewModel::toggleStealthMode,
+                                        activeStatusCount = uiState.myStatuses.size,
+                                        onOpenStatusComposer = viewModel::openStatusComposer,
+                                        onOpenMyStatuses = openMyStatusViewer,
                                         onLogoutClick = {
                                             TellmeBackgroundSyncService.stop(context)
                                             scope.launch {
@@ -867,7 +902,10 @@ class MainActivity : ComponentActivity() {
                                 onPinOrUnpinChat = viewModel::pinOrUnpinRecentChat,
                                 onDeleteRecentChatsWithOption = viewModel::deleteRecentChats,
                                 onBlockedCallAttempt = viewModel::showBlockedCallDialog,
-                                onRefresh = viewModel::refreshHomeData
+                                onRefresh = viewModel::refreshHomeData,
+                                onOpenStatusComposer = viewModel::openStatusComposer,
+                                onOpenMyStatuses = openMyStatusViewer,
+                                onOpenGroupStatus = openFriendStatusViewer
                             )
                         }
 
@@ -1026,6 +1064,45 @@ class MainActivity : ComponentActivity() {
                                 onForwardToGroup = viewModel::forwardToGroup,
                                 onForwardToFriend = viewModel::forwardToFriend
                             )
+                        }
+
+                        // WhatsApp-style Status Composer (Photo / Video with trim preview + optional MP3)
+                        if (uiState.showStatusComposer) {
+                            StatusComposerDialog(
+                                isUploading = uiState.isUploadingStatus,
+                                uploadProgress = uiState.statusUploadProgress,
+                                uploadLabel = uiState.statusUploadLabel,
+                                errorMessage = uiState.statusUploadError,
+                                onDismiss = viewModel::closeStatusComposer,
+                                onPublish = viewModel::publishStatus
+                            )
+                        }
+
+                        // WhatsApp-style Full-Screen Status Viewer
+                        val viewerGroups = statusViewerGroups
+                        if (viewerGroups != null && viewerGroups.isNotEmpty()) {
+                            val meUid = uiState.currentUser?.uid.orEmpty()
+                            // Refresh viewer groups live if user deletes one of their own statuses
+                            val liveGroups = viewerGroups.mapNotNull { g ->
+                                if (g.ownerUid == meUid) {
+                                    val fresh = uiState.myStatuses
+                                    if (fresh.isEmpty()) null else g.copy(statuses = fresh)
+                                } else {
+                                    uiState.friendStatusGroups.firstOrNull { it.ownerUid == g.ownerUid } ?: g
+                                }
+                            }
+                            if (liveGroups.isEmpty()) {
+                                LaunchedEffect(Unit) { statusViewerGroups = null }
+                            } else {
+                                StatusViewerDialog(
+                                    groups = liveGroups,
+                                    initialGroupIndex = statusViewerStartIndex,
+                                    myUid = meUid,
+                                    onMarkViewed = viewModel::markStatusViewed,
+                                    onDeleteStatus = viewModel::deleteStatus,
+                                    onDismiss = { statusViewerGroups = null }
+                                )
+                            }
                         }
 
                         // Blocked-peer call guard dialog

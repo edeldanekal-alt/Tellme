@@ -66,20 +66,18 @@ data class CartoonSticker(
 )
 
 /**
- * 10 animated cute Asian kids cartoon stickers (5 boys + 5 girls) with everyday emotions.
+ * 8 animated cute Asian girl stickers ("Bocil Asia") matching the reference video style & live motion.
  */
 object AnimatedKidsStickerPack {
     val ALL: List<CartoonSticker> = listOf(
-        CartoonSticker("kid_boy_happy", "Senang", R.drawable.sticker_kid_boy_happy, isAnimated = true),
-        CartoonSticker("kid_boy_hello", "Halo!", R.drawable.sticker_kid_boy_hello, isAnimated = true),
-        CartoonSticker("kid_boy_shock", "Kaget!", R.drawable.sticker_kid_boy_shock, isAnimated = true),
-        CartoonSticker("kid_boy_sad", "Sedih", R.drawable.sticker_kid_boy_sad, isAnimated = true),
-        CartoonSticker("kid_boy_angry", "Marah", R.drawable.sticker_kid_boy_angry, isAnimated = true),
-        CartoonSticker("kid_girl_shy", "Malu", R.drawable.sticker_kid_girl_shy, isAnimated = true),
-        CartoonSticker("kid_girl_love", "Sayang!", R.drawable.sticker_kid_girl_love, isAnimated = true),
-        CartoonSticker("kid_girl_ok", "Siap!", R.drawable.sticker_kid_girl_ok, isAnimated = true),
-        CartoonSticker("kid_girl_sleepy", "Ngantuk", R.drawable.sticker_kid_girl_sleepy, isAnimated = true),
-        CartoonSticker("kid_girl_think", "Bingung?", R.drawable.sticker_kid_girl_think, isAnimated = true)
+        CartoonSticker("bocil_senyum", "Senyum", R.drawable.sticker_bocil_senyum, isAnimated = true),
+        CartoonSticker("bocil_cemberut", "Cemberut", R.drawable.sticker_bocil_cemberut, isAnimated = true),
+        CartoonSticker("bocil_melet", "Melet!", R.drawable.sticker_bocil_melet, isAnimated = true),
+        CartoonSticker("bocil_kaget", "Kaget!", R.drawable.sticker_bocil_kaget, isAnimated = true),
+        CartoonSticker("bocil_ngambek", "Ngambek", R.drawable.sticker_bocil_ngambek, isAnimated = true),
+        CartoonSticker("bocil_cibir", "Hmmp!", R.drawable.sticker_bocil_cibir, isAnimated = true),
+        CartoonSticker("bocil_makasih", "Makasih", R.drawable.sticker_bocil_makasih, isAnimated = true),
+        CartoonSticker("bocil_muach", "Muach!", R.drawable.sticker_bocil_muach, isAnimated = true)
     )
 }
 
@@ -122,7 +120,17 @@ object TellmeStickerPack {
         "angry" to "ngambek",
         "shock" to "hah",
         "hug" to "peluk_dong",
-        "chill" to "santai_aje"
+        "chill" to "santai_aje",
+        "kid_boy_happy" to "bocil_senyum",
+        "kid_boy_hello" to "bocil_melet",
+        "kid_boy_shock" to "bocil_kaget",
+        "kid_boy_sad" to "bocil_cemberut",
+        "kid_boy_angry" to "bocil_ngambek",
+        "kid_girl_shy" to "bocil_cibir",
+        "kid_girl_love" to "bocil_muach",
+        "kid_girl_ok" to "bocil_makasih",
+        "kid_girl_sleepy" to "bocil_cemberut",
+        "kid_girl_think" to "bocil_kaget"
     )
 
     fun byId(id: String): CartoonSticker? {
@@ -143,8 +151,10 @@ fun CartoonStickerGraphic(
         AsyncImage(
             model = sticker.drawableRes,
             contentDescription = sticker.label,
-            contentScale = ContentScale.Fit,
-            modifier = modifier.size(size)
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .size(size)
+                .clip(RoundedCornerShape(14.dp))
         )
     } else {
         Image(
