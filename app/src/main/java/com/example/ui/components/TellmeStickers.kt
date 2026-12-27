@@ -61,8 +61,27 @@ import com.example.ui.theme.TellmeThemeColors
 data class CartoonSticker(
     val id: String,
     val label: String,
-    @DrawableRes val drawableRes: Int
+    @DrawableRes val drawableRes: Int,
+    val isAnimated: Boolean = false
 )
+
+/**
+ * 10 animated cute Asian kids cartoon stickers (5 boys + 5 girls) with everyday emotions.
+ */
+object AnimatedKidsStickerPack {
+    val ALL: List<CartoonSticker> = listOf(
+        CartoonSticker("kid_boy_happy", "Senang", R.drawable.sticker_kid_boy_happy, isAnimated = true),
+        CartoonSticker("kid_boy_hello", "Halo!", R.drawable.sticker_kid_boy_hello, isAnimated = true),
+        CartoonSticker("kid_boy_shock", "Kaget!", R.drawable.sticker_kid_boy_shock, isAnimated = true),
+        CartoonSticker("kid_boy_sad", "Sedih", R.drawable.sticker_kid_boy_sad, isAnimated = true),
+        CartoonSticker("kid_boy_angry", "Marah", R.drawable.sticker_kid_boy_angry, isAnimated = true),
+        CartoonSticker("kid_girl_shy", "Malu", R.drawable.sticker_kid_girl_shy, isAnimated = true),
+        CartoonSticker("kid_girl_love", "Sayang!", R.drawable.sticker_kid_girl_love, isAnimated = true),
+        CartoonSticker("kid_girl_ok", "Siap!", R.drawable.sticker_kid_girl_ok, isAnimated = true),
+        CartoonSticker("kid_girl_sleepy", "Ngantuk", R.drawable.sticker_kid_girl_sleepy, isAnimated = true),
+        CartoonSticker("kid_girl_think", "Bingung?", R.drawable.sticker_kid_girl_think, isAnimated = true)
+    )
+}
 
 /**
  * 20 exact die-cut WebP stickers sliced pixel-for-pixel from the user's character sheet
@@ -109,6 +128,7 @@ object TellmeStickerPack {
     fun byId(id: String): CartoonSticker? {
         val resolved = LEGACY_MAP[id] ?: id
         return ALL.firstOrNull { it.id == resolved }
+            ?: AnimatedKidsStickerPack.ALL.firstOrNull { it.id == resolved }
     }
 }
 
@@ -119,12 +139,27 @@ fun CartoonStickerGraphic(
     modifier: Modifier = Modifier
 ) {
     val sticker = TellmeStickerPack.byId(stickerId) ?: TellmeStickerPack.ALL.first()
-    Image(
-        painter = painterResource(id = sticker.drawableRes),
-        contentDescription = sticker.label,
-        contentScale = ContentScale.Fit,
-        modifier = modifier.size(size)
-    )
+    if (sticker.isAnimated) {
+        AsyncImage(
+            model = sticker.drawableRes,
+            contentDescription = sticker.label,
+            contentScale = ContentScale.Fit,
+            modifier = modifier.size(size)
+        )
+    } else {
+        Image(
+            painter = painterResource(id = sticker.drawableRes),
+            contentDescription = sticker.label,
+            contentScale = ContentScale.Fit,
+            modifier = modifier.size(size)
+        )
+    }
+}
+
+private enum class StickerTrayTab(val title: String, val tag: String) {
+    TELLME("Tellme", "sticker_tab_tellme"),
+    CUSTOM("Your sticker", "sticker_tab_your_sticker"),
+    ANIMATED_KIDS("Bocil Asia", "sticker_tab_bocil_asia")
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -138,6 +173,7 @@ fun StickerPickerTray(
     modifier: Modifier = Modifier
 ) {
     var pendingDelete by remember { mutableStateOf<CustomStickerItem?>(null) }
+    var selectedTab by remember { mutableStateOf(StickerTrayTab.TELLME) }
 
     Surface(
         shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
@@ -148,33 +184,85 @@ fun StickerPickerTray(
             .testTag("sticker_picker_tray")
     ) {
         Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
+            // 3 separated sticker tabs: Tellme | Your sticker | Bocil Asia
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                    .padding(horizontal = 2.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StickerTrayTab.entries.forEach { tab ->
+                    val isSelected = selectedTab == tab
+                    val countSuffix = when (tab) {
+                        StickerTrayTab.TELLME -> ""
+                        StickerTrayTab.CUSTOM -> if (customStickers.isNotEmpty()) " (${customStickers.size})" else ""
+                        StickerTrayTab.ANIMATED_KIDS -> ""
+                    }
+                    Surface(
+                        onClick = { selectedTab = tab },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isSelected) TellmeSendGreen else TellmeThemeColors.softMint.copy(alpha = 0.7f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .border(
+                                width = 1.dp,
+                                color = if (isSelected) TellmeSendGreen else TellmeThemeColors.borderGreen,
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            .testTag(tab.tag)
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 6.dp)
+                        ) {
+                            Text(
+                                text = "${tab.title}$countSuffix",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                ),
+                                color = if (isSelected) Color.White else TellmeThemeColors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                val sectionLabel = when (selectedTab) {
+                    StickerTrayTab.TELLME -> "Stiker Tellme (${TellmeStickerPack.ALL.size})"
+                    StickerTrayTab.CUSTOM -> "Your sticker (${customStickers.size})"
+                    StickerTrayTab.ANIMATED_KIDS -> "Bocil Asia Animasi (${AnimatedKidsStickerPack.ALL.size})"
+                }
                 Text(
-                    text = if (customStickers.isNotEmpty()) {
-                        "Stiker (${customStickers.size} buatan • ${TellmeStickerPack.ALL.size} bawaan)"
-                    } else {
-                        "Stiker Tellme (${TellmeStickerPack.ALL.size})"
-                    },
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    text = sectionLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                     color = TellmeThemeColors.textSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Tahan stiker buatan untuk hapus",
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    color = TellmeThemeColors.textSecondary.copy(alpha = 0.72f),
-                    maxLines = 1
-                )
+                if (selectedTab == StickerTrayTab.CUSTOM) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Tahan stiker untuk hapus",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = TellmeThemeColors.textSecondary.copy(alpha = 0.72f),
+                        maxLines = 1
+                    )
+                }
             }
+
             LazyVerticalGrid(
                 columns = GridCells.Fixed(4),
                 contentPadding = PaddingValues(vertical = 4.dp),
@@ -182,102 +270,139 @@ fun StickerPickerTray(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(228.dp)
+                    .height(216.dp)
             ) {
-                item(key = "create_custom_sticker_tile") {
-                    Surface(
-                        onClick = onCreateStickerClick,
-                        shape = RoundedCornerShape(14.dp),
-                        color = TellmeThemeColors.softMint,
-                        modifier = Modifier
-                            .aspectRatio(1f)
-                            .border(1.5.dp, TellmeSendGreen.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
-                            .testTag("sticker_create_custom_btn")
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
-                            modifier = Modifier.padding(4.dp)
-                        ) {
+                when (selectedTab) {
+                    StickerTrayTab.TELLME -> {
+                        items(TellmeStickerPack.ALL, key = { "tellme_${it.id}" }) { sticker ->
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(CircleShape)
-                                    .background(TellmeSendGreen)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { onSelectSticker(sticker) }
+                                    .padding(2.dp)
+                                    .testTag("sticker_item_${sticker.id}")
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Add,
-                                    contentDescription = "Buat Stiker",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                CartoonStickerGraphic(stickerId = sticker.id, size = 76.dp)
                             }
-                            Spacer(modifier = Modifier.height(3.dp))
-                            Text(
-                                text = "Buat",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 11.sp
-                                ),
-                                color = TellmeThemeColors.accentDarkOrMint
-                            )
                         }
                     }
-                }
 
-                items(customStickers, key = { "custom_${it.id}" }) { custom ->
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .aspectRatio(1f)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(TellmeThemeColors.softMint.copy(alpha = 0.4f))
-                            .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(14.dp))
-                            .combinedClickable(
-                                onClick = { onSelectCustomSticker(custom) },
-                                onLongClick = { pendingDelete = custom }
-                            )
-                            .padding(3.dp)
-                            .testTag("custom_sticker_item_${custom.id}")
-                    ) {
-                        AsyncImage(
-                            model = custom.displayModel,
-                            contentDescription = custom.label,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .size(72.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                        )
-                        if (custom.isAnimated) {
-                            Box(
+                    StickerTrayTab.CUSTOM -> {
+                        item(key = "create_custom_sticker_tile") {
+                            Surface(
+                                onClick = onCreateStickerClick,
+                                shape = RoundedCornerShape(14.dp),
+                                color = TellmeThemeColors.softMint,
                                 modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(Color.Black.copy(alpha = 0.62f))
-                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                                    .aspectRatio(1f)
+                                    .border(1.5.dp, TellmeSendGreen.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                                    .testTag("sticker_create_custom_btn")
                             ) {
-                                Text(
-                                    text = if (custom.isVideoSource) "MOV" else "GIF",
-                                    color = Color.White,
-                                    fontSize = 8.sp,
-                                    fontWeight = FontWeight.Bold
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                    modifier = Modifier.padding(4.dp)
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(CircleShape)
+                                            .background(TellmeSendGreen)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = "Buat Stiker",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Text(
+                                        text = "Buat",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp
+                                        ),
+                                        color = TellmeThemeColors.accentDarkOrMint
+                                    )
+                                }
+                            }
+                        }
+
+                        items(customStickers, key = { "custom_${it.id}" }) { custom ->
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .aspectRatio(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(TellmeThemeColors.softMint.copy(alpha = 0.4f))
+                                    .border(1.dp, TellmeThemeColors.borderGreen, RoundedCornerShape(14.dp))
+                                    .combinedClickable(
+                                        onClick = { onSelectCustomSticker(custom) },
+                                        onLongClick = { pendingDelete = custom }
+                                    )
+                                    .padding(3.dp)
+                                    .testTag("custom_sticker_item_${custom.id}")
+                            ) {
+                                AsyncImage(
+                                    model = custom.displayModel,
+                                    contentDescription = custom.label,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .size(72.dp)
+                                        .clip(RoundedCornerShape(10.dp))
                                 )
+                                if (custom.isAnimated) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(Color.Black.copy(alpha = 0.62f))
+                                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                                    ) {
+                                        Text(
+                                            text = if (custom.isVideoSource) "ANIM" else "GIF",
+                                            color = Color.White,
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
-                }
 
-                items(TellmeStickerPack.ALL, key = { it.id }) { sticker ->
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable { onSelectSticker(sticker) }
-                            .padding(2.dp)
-                            .testTag("sticker_item_${sticker.id}")
-                    ) {
-                        CartoonStickerGraphic(stickerId = sticker.id, size = 76.dp)
+                    StickerTrayTab.ANIMATED_KIDS -> {
+                        items(AnimatedKidsStickerPack.ALL, key = { "kid_${it.id}" }) { sticker ->
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .aspectRatio(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(TellmeThemeColors.softMint.copy(alpha = 0.25f))
+                                    .clickable { onSelectSticker(sticker) }
+                                    .padding(2.dp)
+                                    .testTag("sticker_item_${sticker.id}")
+                            ) {
+                                CartoonStickerGraphic(stickerId = sticker.id, size = 76.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(TellmeSendGreen.copy(alpha = 0.85f))
+                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                ) {
+                                    Text(
+                                        text = "GIF",
+                                        color = Color.White,
+                                        fontSize = 7.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

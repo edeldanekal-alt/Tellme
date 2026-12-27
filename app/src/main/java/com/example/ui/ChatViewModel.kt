@@ -444,10 +444,39 @@ class ChatViewModel @JvmOverloads constructor(
             }
         }
 
-        // Fast splash dismissal (cached UI appears immediately instead of blocking 2.1s)
+        // Fast splash dismissal: skip login flash when a cached signed-in session exists
         viewModelScope.launch {
-            delay(200L)
-            _uiState.update { it.copy(showSplash = false) }
+            val signedOut = preferences.isExplicitlySignedOut()
+            val lastUid = if (!signedOut) preferences.getLastActiveUid() else ""
+            if (lastUid.isNotBlank()) {
+                val cached = offlineCache.loadSnapshot(lastUid)
+                if (cached?.user != null) {
+                    val initialValidated = checkHasValidatedNetworkNow()
+                    hasValidatedNetwork = initialValidated
+                    seenFriendUids.addAll(cached.friends.map { it.uid })
+                    _uiState.update { state ->
+                        if (state.currentUser != null) state
+                        else state.copy(
+                            isProfileLoading = false,
+                            currentUser = cached.user.copy(isOnline = initialValidated),
+                            friends = cached.friends,
+                            groups = cached.groups,
+                            callLogs = cached.callLogs,
+                            privateChatUnreadCounts = cached.privateChatUnreadCounts,
+                            privateChatClearedBeforeTs = cached.privateChatClearedBeforeTs,
+                            isOnline = initialValidated,
+                            isOfflineMode = !initialValidated,
+                            showProfileCreatedBanner = false,
+                            profileLoadError = null
+                        )
+                    }
+                }
+                delay(200L)
+                _uiState.update { it.copy(showSplash = false) }
+            } else {
+                delay(200L)
+                _uiState.update { it.copy(showSplash = false) }
+            }
         }
 
         // Lightweight loop: only refreshes active group room or active call backup alongside realtime Firebase listeners.
@@ -3677,13 +3706,22 @@ class ChatViewModel @JvmOverloads constructor(
         val group = _uiState.value.activeGroup ?: return
         val caption = _uiState.value.groupMessageInput.trim()
         _uiState.update { it.copy(groupMessageInput = "", isSendingGroup = true, groupChatError = null) }
-        if (type == AttachmentType.IMAGE || type == AttachmentType.VIDEO) {
+        if (type == AttachmentType.IMAGE || type == AttachmentType.VIDEO ||
+            type == AttachmentType.OFFICE || type == AttachmentType.AUDIO || type == AttachmentType.FILE
+        ) {
             val chunkRoomId = "grp_${group.groupId}"
             val chunkMsgId = "med_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
             val optimisticId = "pending_$chunkMsgId"
+            val typeLabel = when (type) {
+                AttachmentType.IMAGE -> "foto"
+                AttachmentType.VIDEO -> "video"
+                AttachmentType.AUDIO -> "audio"
+                AttachmentType.OFFICE -> "dokumen"
+                else -> "file"
+            }
             TellmeTransferService.launchTask(
                 context = context,
-                title = "Mengirim ${if (type == AttachmentType.IMAGE) "foto" else "video"} ke ${group.name}",
+                title = "Mengirim $typeLabel ke ${group.name}",
                 initialDetail = "Memproses media…"
             ) { reportProgress ->
                 reportProgress(0.08f, "Menyiapkan file…")
@@ -3694,9 +3732,16 @@ class ChatViewModel @JvmOverloads constructor(
                 }
                 prepRes.fold(
                     onSuccess = { prepared ->
+                        val effectiveType = if (type == AttachmentType.FILE || type == AttachmentType.OFFICE) {
+                            MediaAttachmentHelper.resolveAttachmentTypeByFileName(
+                                prepared.fileName,
+                                prepared.mimeType,
+                                fallback = type
+                            )
+                        } else type
                         val now = System.currentTimeMillis()
                         val baseAtt = ChatAttachment(
-                            type = type,
+                            type = effectiveType,
                             fileName = prepared.fileName,
                             mimeType = prepared.mimeType,
                             sizeBytes = prepared.sizeBytes,
@@ -3751,7 +3796,7 @@ class ChatViewModel @JvmOverloads constructor(
                             isCancelled = { optimisticId in cancelledUploadMsgIds },
                             onProgress = { pct ->
                                 if (optimisticId in cancelledUploadMsgIds) return@uploadFile
-                                reportProgress(pct / 100f, "Mengunggah foto $pct%…")
+                                reportProgress(pct / 100f, "Mengunggah $typeLabel $pct%…")
                                 pendingGroupMessages = pendingGroupMessages.map { m ->
                                     if (m.id == optimisticId) {
                                         m.copy(attachment = m.attachment?.copy(uploadProgress = pct))
@@ -3822,7 +3867,7 @@ class ChatViewModel @JvmOverloads constructor(
                                 if (optimisticId in cancelledUploadMsgIds || err.message == "UPLOAD_PAUSED") {
                                     return@fold
                                 }
-                                val errText = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengunggah foto")
+                                val errText = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengunggah $typeLabel")
                                 pendingGroupMessages = pendingGroupMessages.filterNot { it.id == optimisticId }
                                 _uiState.update { s ->
                                     s.copy(
@@ -5189,12 +5234,21 @@ class ChatViewModel @JvmOverloads constructor(
         val friend = _uiState.value.activePrivateFriend ?: return
         val caption = _uiState.value.privateMessageInput.trim()
         _uiState.update { it.copy(privateMessageInput = "", isSendingPrivate = true, privateChatError = null) }
-        if (type == AttachmentType.IMAGE || type == AttachmentType.VIDEO) {
+        if (type == AttachmentType.IMAGE || type == AttachmentType.VIDEO ||
+            type == AttachmentType.OFFICE || type == AttachmentType.AUDIO || type == AttachmentType.FILE
+        ) {
             val roomId = PinGenerator.buildPrivateRoomId(user.uid, friend.uid)
             val messageKey = repository.preGeneratePrivateMessageId(user.uid, friend.uid)
+            val typeLabel = when (type) {
+                AttachmentType.IMAGE -> "foto"
+                AttachmentType.VIDEO -> "video"
+                AttachmentType.AUDIO -> "audio"
+                AttachmentType.OFFICE -> "dokumen"
+                else -> "file"
+            }
             TellmeTransferService.launchTask(
                 context = context,
-                title = "Mengirim ${if (type == AttachmentType.IMAGE) "foto" else "video"} ke ${friend.username.ifBlank { friend.nama }}",
+                title = "Mengirim $typeLabel ke ${friend.username.ifBlank { friend.nama }}",
                 initialDetail = "Memproses media…"
             ) { reportProgress ->
                 reportProgress(0.08f, "Menyiapkan file…")
@@ -5205,9 +5259,16 @@ class ChatViewModel @JvmOverloads constructor(
                 }
                 prepRes.fold(
                     onSuccess = { prepared ->
+                        val effectiveType = if (type == AttachmentType.FILE || type == AttachmentType.OFFICE) {
+                            MediaAttachmentHelper.resolveAttachmentTypeByFileName(
+                                prepared.fileName,
+                                prepared.mimeType,
+                                fallback = type
+                            )
+                        } else type
                         val now = System.currentTimeMillis()
                         val baseAtt = ChatAttachment(
-                            type = type,
+                            type = effectiveType,
                             fileName = prepared.fileName,
                             mimeType = prepared.mimeType,
                             sizeBytes = prepared.sizeBytes,
@@ -5269,7 +5330,7 @@ class ChatViewModel @JvmOverloads constructor(
                             isCancelled = { messageKey in cancelledUploadMsgIds },
                             onProgress = { pct ->
                                 if (messageKey in cancelledUploadMsgIds) return@uploadFile
-                                reportProgress(pct / 100f, "Mengunggah foto $pct%…")
+                                reportProgress(pct / 100f, "Mengunggah $typeLabel $pct%…")
                                 activePrivateMessagesMap[messageKey]?.let { cur ->
                                     activePrivateMessagesMap[messageKey] = cur.copy(
                                         attachment = cur.attachment?.copy(uploadProgress = pct)
@@ -5325,7 +5386,7 @@ class ChatViewModel @JvmOverloads constructor(
                                 if (messageKey in cancelledUploadMsgIds || err.message == "UPLOAD_PAUSED") {
                                     return@fold
                                 }
-                                val errText = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengunggah foto")
+                                val errText = TellmeRepository.friendlyNetworkMessage(err, "Gagal mengunggah $typeLabel")
                                 activePrivateMessagesMap[messageKey]?.let { cur ->
                                     activePrivateMessagesMap[messageKey] = cur.copy(
                                         isPending = false,

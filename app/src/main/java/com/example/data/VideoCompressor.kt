@@ -31,8 +31,8 @@ data class PreparedVideoResult(
  * MediaExtractor + MediaMuxer with OOM guards.
  */
 object VideoCompressor {
-    const val TARGET_MAX_BYTES = 8L * 1024L * 1024L // <8 MB target
-    const val HARD_MAX_BYTES = 14L * 1024L * 1024L  // Safe fallback cap for RTDB chunk upload
+    const val TARGET_MAX_BYTES = 25L * 1024L * 1024L // <25 MB HD target
+    const val HARD_MAX_BYTES = 80L * 1024L * 1024L   // Max 80 MB per video upload
     const val MAX_CHUNK_RAW_BYTES = 180 * 1024      // 180 KB raw per chunk (~240 KB base64)
     private const val STREAM_BUFFER_BYTES = 512 * 1024
 
@@ -176,7 +176,7 @@ object VideoCompressor {
                 trimmedFile.delete()
                 val mb = String.format(java.util.Locale.US, "%.1f", finalSize / (1024.0 * 1024.0))
                 return@withContext Result.failure(
-                    IllegalStateException("Video terlalu besar ($mb MB setelah trim). Potong durasi lebih pendek (target <8 MB).")
+                    IllegalStateException("Video terlalu besar ($mb MB setelah trim). Potong durasi lebih pendek (maks 80 MB).")
                 )
             }
 

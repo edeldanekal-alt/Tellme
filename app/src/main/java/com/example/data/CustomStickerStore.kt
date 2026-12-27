@@ -275,76 +275,42 @@ object CustomStickerStore {
             val b = cropBottomFrac.coerceIn(t + 0.02f, 1f)
 
             if (isVideo) {
-                // Retrieve video dimensions & duration
-                var srcW = 0
-                var srcH = 0
-                var durMs = 0L
-                val retriever = MediaMetadataRetriever()
-                runCatching {
-                    retriever.setDataSource(context, sourceUri)
-                    srcW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                    srcH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-                    val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-                    if (rot == 90 || rot == 270) {
-                        val tmp = srcW; srcW = srcH; srcH = tmp
-                    }
-                    durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                }
-                runCatching { retriever.release() }
-
-                val rawSize = queryFileSize(context, sourceUri)
-                val safeEndMs = if (trimEndMs > trimStartMs) trimEndMs else min(durMs.takeIf { it > 0L } ?: 5000L, 6000L)
+                val safeEndMs = if (trimEndMs > trimStartMs) trimEndMs else 5000L
                 val clippedEndMs = min(safeEndMs, trimStartMs + 6000L)
+                val localGifFile = File(dir(context), "$stickerId.gif")
 
-                val uploadFile: File
-                val alreadyTrimmed: Boolean
-                if (rawSize > 14L * 1024L * 1024L) {
-                    val trimRes = VideoCompressor.trimAndPrepareVideo(context, sourceUri, trimStartMs, clippedEndMs)
-                    val prepared = trimRes.getOrElse { return@withContext Result.failure(it) }
-                    uploadFile = prepared.file
-                    tempUploadFile = prepared.file
-                    alreadyTrimmed = true
-                } else {
-                    val copied = copyUriToFile(context, sourceUri, "$stickerId.mp4")
-                        ?: return@withContext Result.failure(IllegalStateException("Video tidak dapat dibaca."))
-                    uploadFile = copied
-                    tempUploadFile = copied
-                    alreadyTrimmed = false
-                }
+                val gifRes = AnimatedGifEncoder.encodeVideoToAnimatedGif(
+                    context = context,
+                    videoUri = sourceUri,
+                    outputFile = localGifFile,
+                    cropLeftFrac = l,
+                    cropTopFrac = t,
+                    cropRightFrac = r,
+                    cropBottomFrac = b,
+                    trimStartMs = trimStartMs,
+                    trimEndMs = clippedEndMs,
+                    maxSizePx = 256,
+                    fps = 8,
+                    onProgress = { pct -> onProgress(pct.coerceIn(5, 70)) }
+                )
+                val encodedGif = gifRes.getOrElse { return@withContext Result.failure(it) }
 
                 val upRes = CloudinaryUploader.uploadFile(
-                    file = uploadFile,
-                    fileName = "$stickerId.mp4",
-                    mimeType = "video/mp4",
+                    file = encodedGif,
+                    fileName = "$stickerId.gif",
+                    mimeType = "image/gif",
                     uploadId = stickerId,
-                    onProgress = onProgress
+                    onProgress = { pct -> onProgress((70 + pct * 0.30f).roundToInt().coerceIn(70, 100)) }
                 )
-                val secureUrl = upRes.getOrElse { return@withContext Result.failure(it) }
-                val stickerUrl = buildCloudinaryVideoStickerUrl(
-                    secureUrl = secureUrl,
-                    srcWidth = srcW,
-                    srcHeight = srcH,
-                    leftFrac = l,
-                    topFrac = t,
-                    rightFrac = r,
-                    bottomFrac = b,
-                    startSec = if (alreadyTrimmed) 0.0 else trimStartMs / 1000.0,
-                    endSec = if (alreadyTrimmed) ((clippedEndMs - trimStartMs).coerceAtLeast(500L) / 1000.0) else clippedEndMs / 1000.0
-                )
-                val localAnimatedPath = runCatching {
-                    CloudinaryUploader.downloadUrlToFile(
-                        context = context,
-                        url = stickerUrl,
-                        targetDir = dir(context),
-                        cacheKey = stickerId,
-                        fileName = "$stickerId.gif"
-                    ).getOrNull()?.absolutePath.orEmpty()
-                }.getOrDefault("")
+                val secureUrl = upRes.getOrElse {
+                    runCatching { encodedGif.delete() }
+                    return@withContext Result.failure(it)
+                }
                 val item = CustomStickerItem(
                     id = stickerId,
                     label = safeLabel,
-                    mediaUrl = stickerUrl,
-                    localPath = localAnimatedPath,
+                    mediaUrl = secureUrl,
+                    localPath = encodedGif.absolutePath,
                     isAnimated = true,
                     isVideoSource = true
                 )

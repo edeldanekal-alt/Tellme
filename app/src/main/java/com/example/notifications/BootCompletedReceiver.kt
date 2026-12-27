@@ -19,7 +19,8 @@ class BootCompletedReceiver : BroadcastReceiver() {
         val action = intent?.action ?: return
         if (action != Intent.ACTION_BOOT_COMPLETED &&
             action != Intent.ACTION_MY_PACKAGE_REPLACED &&
-            action != "android.intent.action.QUICKBOOT_POWERON"
+            action != "android.intent.action.QUICKBOOT_POWERON" &&
+            action != "com.htc.intent.action.QUICKBOOT_POWERON"
         ) {
             return
         }
@@ -36,7 +37,11 @@ class BootCompletedReceiver : BroadcastReceiver() {
                 }.getOrNull()?.takeIf { it.isNotBlank() }
                     ?: prefs.getLastActiveUid()
                 if (uid.isNotBlank()) {
-                    TellmeBackgroundSyncService.start(appCtx, uid)
+                    runCatching {
+                        TellmeBackgroundSyncService.start(appCtx, uid)
+                    }.onFailure { err ->
+                        android.util.Log.w("TellmeBoot", "Background sync start skipped: ${err.message}")
+                    }
                 }
             } finally {
                 runCatching { pendingResult.finish() }

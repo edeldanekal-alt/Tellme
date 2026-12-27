@@ -3,10 +3,14 @@ package com.example.ui.components
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.view.Surface
+import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +21,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -52,6 +57,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -79,6 +85,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
@@ -88,6 +95,7 @@ import com.example.ui.theme.TellmeErrorRed
 import com.example.ui.theme.TellmeSendGreen
 import com.example.ui.theme.TellmeThemeColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -122,6 +130,15 @@ fun CustomStickerCreatorDialog(
     var isUploading by remember { mutableStateOf(false) }
     var uploadProgress by remember { mutableStateOf(0) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    // Live video preview state
+    var videoPlayer by remember(selectedUri, isVideo) { mutableStateOf<MediaPlayer?>(null) }
+    var isVideoPrepared by remember(selectedUri, isVideo) { mutableStateOf(false) }
+    var videoPreviewFailed by remember(selectedUri, isVideo) { mutableStateOf(false) }
+    var latestTrimStartMs by remember { mutableLongStateOf(0L) }
+    var latestTrimEndMs by remember { mutableLongStateOf(5000L) }
+    latestTrimStartMs = (trimStartSec * 1000f).toLong().coerceAtLeast(0L)
+    latestTrimEndMs = (trimEndSec * 1000f).toLong().coerceAtLeast(latestTrimStartMs + 500L)
 
     fun resetTransform() {
         zoom = 1f
@@ -244,19 +261,77 @@ fun CustomStickerCreatorDialog(
         }
     }
 
-    // Refresh video preview frame when trim start changes
-    LaunchedEffect(trimStartSec, selectedUri, isVideo) {
+    // Refresh fallback frame when trim start changes (only if live MediaPlayer fails)
+    LaunchedEffect(trimStartSec, selectedUri, isVideo, videoPreviewFailed) {
         val uri = selectedUri ?: return@LaunchedEffect
         if (!isVideo) return@LaunchedEffect
-        withContext(Dispatchers.IO) {
-            val retriever = MediaMetadataRetriever()
-            val frame = runCatching {
-                retriever.setDataSource(context, uri)
-                retriever.getFrameAtTime((trimStartSec * 1_000_000f).toLong(), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            }.getOrNull()
-            runCatching { retriever.release() }
-            if (frame != null) {
-                withContext(Dispatchers.Main) { previewBitmap = frame }
+        val mp = videoPlayer
+        if (mp != null && isVideoPrepared && !videoPreviewFailed) {
+            runCatching {
+                val targetMs = (trimStartSec * 1000f).toInt().coerceAtLeast(0)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    mp.seekTo(targetMs.toLong(), MediaPlayer.SEEK_CLOSEST)
+                } else {
+                    mp.seekTo(targetMs)
+                }
+            }
+            return@LaunchedEffect
+        }
+        if (videoPreviewFailed) {
+            withContext(Dispatchers.IO) {
+                val retriever = MediaMetadataRetriever()
+                val frame = runCatching {
+                    retriever.setDataSource(context, uri)
+                    retriever.getFrameAtTime((trimStartSec * 1_000_000f).toLong(), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }.getOrNull()
+                runCatching { retriever.release() }
+                if (frame != null) {
+                    withContext(Dispatchers.Main) { previewBitmap = frame }
+                }
+            }
+        }
+    }
+
+    // Loop live video preview smoothly inside [trimStartSec, trimEndSec]
+    LaunchedEffect(isVideo, selectedUri, isVideoPrepared, isUploading, videoPreviewFailed) {
+        if (!isVideo || !isVideoPrepared || videoPreviewFailed) return@LaunchedEffect
+        val mp = videoPlayer ?: return@LaunchedEffect
+        if (isUploading) {
+            runCatching { if (mp.isPlaying) mp.pause() }
+            return@LaunchedEffect
+        }
+        runCatching {
+            val pos = mp.currentPosition.toLong()
+            if (pos < latestTrimStartMs || pos >= latestTrimEndMs) {
+                mp.seekTo(latestTrimStartMs.toInt())
+            }
+            if (!mp.isPlaying) mp.start()
+        }
+        while (true) {
+            val active = videoPlayer ?: break
+            runCatching {
+                val pos = active.currentPosition.toLong()
+                if (pos >= latestTrimEndMs || !active.isPlaying) {
+                    active.seekTo(latestTrimStartMs.toInt())
+                    if (!active.isPlaying) active.start()
+                }
+            }
+            delay(90L)
+        }
+    }
+
+    DisposableEffect(selectedUri, isVideo) {
+        onDispose {
+            val mp = videoPlayer
+            videoPlayer = null
+            isVideoPrepared = false
+            runCatching {
+                mp?.setOnPreparedListener(null)
+                mp?.setOnErrorListener(null)
+                mp?.setOnCompletionListener(null)
+                if (mp?.isPlaying == true) mp.stop()
+                mp?.reset()
+                mp?.release()
             }
         }
     }
@@ -436,6 +511,138 @@ fun CustomStickerCreatorDialog(
                                 contentScale = ContentScale.Fit,
                                 modifier = imgMod
                             )
+                        } else if (isVideo && !videoPreviewFailed) {
+                            BoxWithConstraints(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                val vw = srcWidth.toFloat().coerceAtLeast(1f)
+                                val vh = srcHeight.toFloat().coerceAtLeast(1f)
+                                val boxW = maxWidth
+                                val boxH = maxHeight
+                                val aspect = vw / vh
+                                val fitModifier = if (boxW / boxH > aspect) {
+                                    Modifier.height(boxH).width(boxH * aspect)
+                                } else {
+                                    Modifier.width(boxW).height(boxW / aspect)
+                                }
+
+                                AndroidView(
+                                    factory = { ctx ->
+                                        TextureView(ctx).apply {
+                                            isOpaque = false
+                                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                                private var attachedSurface: Surface? = null
+
+                                                private fun startPlayer(st: SurfaceTexture) {
+                                                    runCatching {
+                                                        videoPlayer?.release()
+                                                    }
+                                                    val surface = Surface(st)
+                                                    attachedSurface = surface
+                                                    val mp = MediaPlayer()
+                                                    videoPlayer = mp
+                                                    isVideoPrepared = false
+                                                    runCatching {
+                                                        mp.setDataSource(ctx, uri)
+                                                        mp.setSurface(surface)
+                                                        mp.setVolume(0f, 0f)
+                                                        mp.isLooping = false
+                                                        mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+                                                        mp.setOnPreparedListener { prepared ->
+                                                            if (srcWidth <= 0 || srcHeight <= 0) {
+                                                                if (prepared.videoWidth > 0 && prepared.videoHeight > 0) {
+                                                                    srcWidth = prepared.videoWidth
+                                                                    srcHeight = prepared.videoHeight
+                                                                }
+                                                            }
+                                                            if (videoDurationMs <= 0L && prepared.duration > 0) {
+                                                                videoDurationMs = prepared.duration.toLong()
+                                                                val maxS = max(1f, prepared.duration / 1000f)
+                                                                trimEndSec = min(maxS, 5f)
+                                                            }
+                                                            isVideoPrepared = true
+                                                            prepared.seekTo(latestTrimStartMs.toInt())
+                                                            if (!isUploading) {
+                                                                prepared.start()
+                                                            }
+                                                        }
+                                                        mp.setOnCompletionListener { completed ->
+                                                            if (!isUploading) {
+                                                                runCatching {
+                                                                    completed.seekTo(latestTrimStartMs.toInt())
+                                                                    completed.start()
+                                                                }
+                                                            }
+                                                        }
+                                                        mp.setOnErrorListener { _, _, _ ->
+                                                            isVideoPrepared = false
+                                                            videoPreviewFailed = true
+                                                            true
+                                                        }
+                                                        mp.prepareAsync()
+                                                    }.onFailure {
+                                                        isVideoPrepared = false
+                                                        videoPreviewFailed = true
+                                                    }
+                                                }
+
+                                                override fun onSurfaceTextureAvailable(
+                                                    surface: SurfaceTexture,
+                                                    width: Int,
+                                                    height: Int
+                                                ) {
+                                                    startPlayer(surface)
+                                                }
+
+                                                override fun onSurfaceTextureSizeChanged(
+                                                    surface: SurfaceTexture,
+                                                    width: Int,
+                                                    height: Int
+                                                ) = Unit
+
+                                                override fun onSurfaceTextureDestroyed(
+                                                    surface: SurfaceTexture
+                                                ): Boolean {
+                                                    val mp = videoPlayer
+                                                    videoPlayer = null
+                                                    isVideoPrepared = false
+                                                    runCatching {
+                                                        mp?.setSurface(null)
+                                                        mp?.release()
+                                                    }
+                                                    runCatching { attachedSurface?.release() }
+                                                    attachedSurface = null
+                                                    return true
+                                                }
+
+                                                override fun onSurfaceTextureUpdated(
+                                                    surface: SurfaceTexture
+                                                ) = Unit
+                                            }
+                                        }
+                                    },
+                                    modifier = fitModifier.graphicsLayer(
+                                        scaleX = zoom,
+                                        scaleY = zoom,
+                                        translationX = panX,
+                                        translationY = panY
+                                    )
+                                )
+                                if (!isVideoPrepared) {
+                                    val bmp = previewBitmap
+                                    if (bmp != null) {
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = "Pratinjau Video",
+                                            contentScale = ContentScale.Fit,
+                                            modifier = imgMod
+                                        )
+                                    } else {
+                                        CircularProgressIndicator(color = TellmeSendGreen)
+                                    }
+                                }
+                            }
                         } else {
                             val bmp = previewBitmap
                             if (bmp != null) {

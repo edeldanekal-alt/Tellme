@@ -7,6 +7,7 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -201,13 +202,21 @@ class TellmeWebRtcEngine(
                     if (fmtpIndex >= 0) {
                         var fmtp = lines[fmtpIndex]
                         if (!fmtp.contains("useinbandfec=")) fmtp += ";useinbandfec=1"
-                        if (!fmtp.contains("usedtx=")) fmtp += ";usedtx=1"
-                        if (!fmtp.contains("maxaveragebitrate=")) fmtp += ";maxaveragebitrate=32000"
+                        fmtp = if (fmtp.contains("usedtx=")) {
+                            fmtp.replace(Regex("usedtx=\\d"), "usedtx=0")
+                        } else {
+                            "$fmtp;usedtx=0"
+                        }
+                        fmtp = if (fmtp.contains("maxaveragebitrate=")) {
+                            fmtp.replace(Regex("maxaveragebitrate=\\d+"), "maxaveragebitrate=48000")
+                        } else {
+                            "$fmtp;maxaveragebitrate=48000"
+                        }
                         lines[fmtpIndex] = fmtp
                     } else {
                         val rtpIdx = lines.indexOfFirst { it.startsWith("a=rtpmap:$opusPt ") }
                         if (rtpIdx >= 0) {
-                            lines.add(rtpIdx + 1, "a=fmtp:$opusPt minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=32000")
+                            lines.add(rtpIdx + 1, "a=fmtp:$opusPt minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=48000")
                         }
                     }
                 }
@@ -292,6 +301,7 @@ class TellmeWebRtcEngine(
     private val offerProcessedByCallee = AtomicBoolean(false)
     private val answerProcessedByCaller = AtomicBoolean(false)
     private val usingBackupOpenRelay = AtomicBoolean(false)
+    private val callVolumeBoosted = AtomicBoolean(false)
     private val firestoreCallDocReady = AtomicBoolean(false)
     private val firestoreIceListenerActive = AtomicBoolean(false)
     @Volatile private var firestoreReadyCallId: String? = null
@@ -342,13 +352,14 @@ class TellmeWebRtcEngine(
                 true
             )
             val decoderFactory = DefaultVideoDecoderFactory(createdEgl.eglBaseContext)
-            val useHwAec = runCatching { JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported() }
-                .getOrDefault(false)
-            val useHwNs = runCatching { JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported() }
-                .getOrDefault(false)
+            // Prefer WebRTC software AEC/NS + AGC over aggressive OEM hardware AEC/NS which
+            // severely attenuates mic & speaker loudness on many Android phones during speakerphone calls.
             val adm = JavaAudioDeviceModule.builder(context.applicationContext)
-                .setUseHardwareAcousticEchoCanceler(useHwAec)
-                .setUseHardwareNoiseSuppressor(useHwNs)
+                .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                .setUseHardwareAcousticEchoCanceler(false)
+                .setUseHardwareNoiseSuppressor(false)
+                .setUseStereoInput(false)
+                .setUseStereoOutput(false)
                 .setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
                     override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
                         Log.e(TAG, "AudioRecord init error: $errorMessage")
@@ -488,6 +499,7 @@ class TellmeWebRtcEngine(
             offerProcessedByCallee.set(false)
             answerProcessedByCaller.set(false)
             usingBackupOpenRelay.set(false)
+            callVolumeBoosted.set(false)
             // Callee already received calls/{callId} from Firestore; caller waits for onCallDocumentReady or first snapshot/retry
             firestoreCallDocReady.set(!isCaller || firestoreReadyCallId == callId)
             firestoreIceListenerActive.set(false)
@@ -683,11 +695,15 @@ class TellmeWebRtcEngine(
                     mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl2", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googAudioMirroring", "false"))
                 }
                 val aSource = activeFactory.createAudioSource(constraints)
                 val aTrack = activeFactory.createAudioTrack(AUDIO_TRACK_ID, aSource).apply {
                     setEnabled(!userMuted)
+                    runCatching { setVolume(1.5) }
                 }
                 audioSource = aSource
                 localAudioTrack = aTrack
@@ -805,7 +821,10 @@ class TellmeWebRtcEngine(
             }
             track is AudioTrack || track.kind() == MediaStreamTrack.AUDIO_TRACK_KIND -> {
                 val aTrack = track as? AudioTrack ?: return
-                runCatching { aTrack.setEnabled(true) }
+                runCatching {
+                    aTrack.setEnabled(true)
+                    aTrack.setVolume(4.0)
+                }
                 configureAudioRouting(currentSpeakerOn)
                 Log.d(TAG, "ON_TRACK_RECEIVED_AUDIO callId=$callId source=$source trackId=$trackId isCaller=$isCallerRole")
                 logCrashlytics("ON_TRACK_RECEIVED_AUDIO callId=$callId source=$source")
@@ -821,7 +840,10 @@ class TellmeWebRtcEngine(
             tracks.forEach { t ->
                 when {
                     t is AudioTrack || t.kind() == MediaStreamTrack.AUDIO_TRACK_KIND -> {
-                        runCatching { (t as? AudioTrack)?.setEnabled(true) }
+                        runCatching {
+                            (t as? AudioTrack)?.setEnabled(true)
+                            (t as? AudioTrack)?.setVolume(4.0)
+                        }
                     }
                     isVideoCallActive && (t is VideoTrack || t.kind() == MediaStreamTrack.VIDEO_TRACK_KIND) -> {
                         val vTrack = t as? VideoTrack ?: return@forEach
@@ -1332,6 +1354,19 @@ class TellmeWebRtcEngine(
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             audioManager.isMicrophoneMute = false
             applySpeakerDevice(audioManager, speakerOn)
+            // Ensure voice call stream starts loudly & clearly (once per call, without overriding later manual changes)
+            if (callVolumeBoosted.compareAndSet(false, true)) {
+                runCatching {
+                    val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                    if (maxVol > 0) {
+                        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                        val minTarget = ((maxVol * 0.9f).toInt()).coerceAtLeast(1).coerceAtMost(maxVol)
+                        if (curVol < minTarget) {
+                            audioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minTarget, 0)
+                        }
+                    }
+                }
+            }
         }
     }
 

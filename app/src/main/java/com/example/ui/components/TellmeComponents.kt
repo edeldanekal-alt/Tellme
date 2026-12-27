@@ -330,6 +330,8 @@ fun WhatsAppBubbleItem(
     onCancelUploadClick: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val bubbleScope = rememberCoroutineScope()
+    var isOpeningAttachment by remember(messageId) { mutableStateOf(false) }
     var previewImageBytes by remember { mutableStateOf<ByteArray?>(null) }
     var previewImageUrl by remember { mutableStateOf<String?>(null) }
     var previewImageLocalFile by remember { mutableStateOf<File?>(null) }
@@ -738,20 +740,54 @@ fun WhatsAppBubbleItem(
                             }
 
                             AttachmentType.AUDIO -> {
-                                VoiceNoteBubblePlayer(
-                                    messageId = messageId,
-                                    attachment = attachment,
-                                    label = attachment.fileName.ifBlank { "Audio" },
-                                    accentColor = Color(0xFF0EA5E9),
-                                    isMusic = true,
-                                    onOpenExternal = {
-                                        MediaAttachmentHelper.openAttachmentWithViewer(
+                                val openAudio: () -> Unit = {
+                                    if (!isOpeningAttachment) {
+                                        val cached = com.example.data.TellmeLocalMediaStore.findLocalFile(
                                             context,
                                             messageId,
                                             attachment
                                         )
+                                        if (cached != null) {
+                                            MediaAttachmentHelper.openLocalFileWithViewer(context, cached, attachment)
+                                        } else if (attachment.hasRemoteUrl) {
+                                            isOpeningAttachment = true
+                                            bubbleScope.launch {
+                                                val res = com.example.data.TellmeLocalMediaStore.ensureRemoteDownloaded(
+                                                    context = context,
+                                                    messageId = messageId,
+                                                    attachment = attachment
+                                                )
+                                                isOpeningAttachment = false
+                                                res.getOrNull()?.let { file ->
+                                                    MediaAttachmentHelper.openLocalFileWithViewer(context, file, attachment)
+                                                }
+                                            }
+                                        } else {
+                                            MediaAttachmentHelper.openAttachmentWithViewer(context, messageId, attachment)
+                                        }
                                     }
-                                )
+                                }
+                                if (isPending && attachment.uploadProgress in 0..99) {
+                                    AttachmentFileCard(
+                                        icon = Icons.Rounded.MusicNote,
+                                        badgeText = "${attachment.uploadProgress}%",
+                                        badgeColor = Color(0xFF0EA5E9),
+                                        fileName = attachment.fileName.ifBlank { "Audio" },
+                                        sizeBytes = attachment.sizeBytes,
+                                        uploadProgress = attachment.uploadProgress,
+                                        isLoading = false,
+                                        onClick = { onCancelUploadClick?.invoke(messageId) }
+                                    )
+                                } else {
+                                    VoiceNoteBubblePlayer(
+                                        messageId = messageId,
+                                        attachment = attachment,
+                                        label = attachment.fileName.ifBlank { "Audio" },
+                                        accentColor = Color(0xFF0EA5E9),
+                                        isMusic = true,
+                                        onOpenExternal = openAudio
+                                    )
+                                }
                                 Spacer(modifier = Modifier.height(6.dp))
                             }
 
@@ -764,18 +800,43 @@ fun WhatsAppBubbleItem(
                                     "PDF" -> Color(0xFFDC2626)
                                     else -> TellmeTealGreen
                                 }
+                                val isUploadingDoc = isPending && attachment.uploadProgress in 0..99
                                 AttachmentFileCard(
                                     icon = Icons.Rounded.Description,
-                                    badgeText = ext.ifBlank { "DOC" },
+                                    badgeText = if (isUploadingDoc) "${attachment.uploadProgress}%" else ext.ifBlank { "DOC" },
                                     badgeColor = badgeColor,
                                     fileName = attachment.fileName.ifBlank { "Dokumen" },
                                     sizeBytes = attachment.sizeBytes,
+                                    uploadProgress = if (isUploadingDoc) attachment.uploadProgress else -1,
+                                    isLoading = isOpeningAttachment,
                                     onClick = {
-                                        MediaAttachmentHelper.openAttachmentWithViewer(
-                                            context,
-                                            messageId,
-                                            attachment
-                                        )
+                                        if (isUploadingDoc) {
+                                            onCancelUploadClick?.invoke(messageId)
+                                        } else if (!isOpeningAttachment) {
+                                            val cached = com.example.data.TellmeLocalMediaStore.findLocalFile(
+                                                context,
+                                                messageId,
+                                                attachment
+                                            )
+                                            if (cached != null) {
+                                                MediaAttachmentHelper.openLocalFileWithViewer(context, cached, attachment)
+                                            } else if (attachment.hasRemoteUrl) {
+                                                isOpeningAttachment = true
+                                                bubbleScope.launch {
+                                                    val res = com.example.data.TellmeLocalMediaStore.ensureRemoteDownloaded(
+                                                        context = context,
+                                                        messageId = messageId,
+                                                        attachment = attachment
+                                                    )
+                                                    isOpeningAttachment = false
+                                                    res.getOrNull()?.let { file ->
+                                                        MediaAttachmentHelper.openLocalFileWithViewer(context, file, attachment)
+                                                    }
+                                                }
+                                            } else {
+                                                MediaAttachmentHelper.openAttachmentWithViewer(context, messageId, attachment)
+                                            }
+                                        }
                                     }
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
@@ -791,18 +852,43 @@ fun WhatsAppBubbleItem(
                                     "MP3", "WAV", "OGG", "M4A", "FLAC", "AAC" -> Icons.Rounded.MusicNote to Color(0xFF0EA5E9)
                                     else -> Icons.Rounded.InsertDriveFile to TellmeTealGreen
                                 }
+                                val isUploadingFile = isPending && attachment.uploadProgress in 0..99
                                 AttachmentFileCard(
                                     icon = fileIcon,
-                                    badgeText = ext.ifBlank { "FILE" },
+                                    badgeText = if (isUploadingFile) "${attachment.uploadProgress}%" else ext.ifBlank { "FILE" },
                                     badgeColor = badgeColor,
                                     fileName = attachment.fileName.ifBlank { "File" },
                                     sizeBytes = attachment.sizeBytes,
+                                    uploadProgress = if (isUploadingFile) attachment.uploadProgress else -1,
+                                    isLoading = isOpeningAttachment,
                                     onClick = {
-                                        MediaAttachmentHelper.openAttachmentWithViewer(
-                                            context,
-                                            messageId,
-                                            attachment
-                                        )
+                                        if (isUploadingFile) {
+                                            onCancelUploadClick?.invoke(messageId)
+                                        } else if (!isOpeningAttachment) {
+                                            val cached = com.example.data.TellmeLocalMediaStore.findLocalFile(
+                                                context,
+                                                messageId,
+                                                attachment
+                                            )
+                                            if (cached != null) {
+                                                MediaAttachmentHelper.openLocalFileWithViewer(context, cached, attachment)
+                                            } else if (attachment.hasRemoteUrl) {
+                                                isOpeningAttachment = true
+                                                bubbleScope.launch {
+                                                    val res = com.example.data.TellmeLocalMediaStore.ensureRemoteDownloaded(
+                                                        context = context,
+                                                        messageId = messageId,
+                                                        attachment = attachment
+                                                    )
+                                                    isOpeningAttachment = false
+                                                    res.getOrNull()?.let { file ->
+                                                        MediaAttachmentHelper.openLocalFileWithViewer(context, file, attachment)
+                                                    }
+                                                }
+                                            } else {
+                                                MediaAttachmentHelper.openAttachmentWithViewer(context, messageId, attachment)
+                                            }
+                                        }
                                     }
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
@@ -2650,15 +2736,19 @@ private fun VoiceNoteBubblePlayer(
                                 isPlaying = true
                             }
                         } else {
-                            val file = MediaAttachmentHelper.writeAttachmentToCache(
+                            val existingFile = com.example.data.TellmeLocalMediaStore.findLocalFile(
+                                context,
+                                messageId,
+                                attachment
+                            ) ?: MediaAttachmentHelper.writeAttachmentToCache(
                                 context,
                                 messageId,
                                 attachment
                             )
-                            if (file != null) {
+                            if (existingFile != null) {
                                 runCatching {
                                     val mp = MediaPlayer().apply {
-                                        setDataSource(file.absolutePath)
+                                        setDataSource(existingFile.absolutePath)
                                         prepare()
                                         totalDurationMs = duration
                                         setOnCompletionListener {
@@ -2778,6 +2868,8 @@ private fun AttachmentFileCard(
     badgeColor: Color,
     fileName: String,
     sizeBytes: Long,
+    uploadProgress: Int = -1,
+    isLoading: Boolean = false,
     onClick: () -> Unit
 ) {
     Surface(
@@ -2789,54 +2881,75 @@ private fun AttachmentFileCard(
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
     ) {
-        Row(
-            modifier = Modifier.padding(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = badgeColor,
-                modifier = Modifier.size(42.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (badgeText.length <= 4) {
-                        Text(
-                            text = badgeText,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 10.sp
-                            ),
-                            color = Color.White
-                        )
-                    } else {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(22.dp)
-                        )
+        Column(modifier = Modifier.padding(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = badgeColor,
+                    modifier = Modifier.size(42.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (isLoading) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        } else if (badgeText.length <= 4) {
+                            Text(
+                                text = badgeText,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 10.sp
+                                ),
+                                color = Color.White
+                            )
+                        } else {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                 }
-            }
-            Spacer(modifier = Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = fileName,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = TellmeThemeColors.textPrimary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                val sizeLabel = MediaAttachmentHelper.formatFileSize(sizeBytes)
-                if (sizeLabel.isNotBlank()) {
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "$sizeLabel • Ketuk untuk buka",
+                        text = fileName,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = TellmeThemeColors.textPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val sizeLabel = MediaAttachmentHelper.formatFileSize(sizeBytes)
+                    val subLabel = when {
+                        uploadProgress in 0..99 -> "Mengunggah $uploadProgress% • Ketuk untuk batal"
+                        isLoading -> "Mengunduh file…"
+                        sizeLabel.isNotBlank() -> "$sizeLabel • Ketuk untuk buka"
+                        else -> "Ketuk untuk buka"
+                    }
+                    Text(
+                        text = subLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = TellmeThemeColors.textSecondary
                     )
                 }
+            }
+            if (uploadProgress in 0..99) {
+                Spacer(modifier = Modifier.height(6.dp))
+                LinearProgressIndicator(
+                    progress = { (uploadProgress / 100f).coerceIn(0.03f, 1f) },
+                    color = TellmeSendGreen,
+                    trackColor = TellmeSendGreen.copy(alpha = 0.2f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                )
             }
         }
     }

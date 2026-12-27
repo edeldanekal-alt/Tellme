@@ -16,7 +16,7 @@ import java.io.FileOutputStream
 import kotlin.math.max
 
 object MediaAttachmentHelper {
-    const val MAX_ATTACHMENT_BYTES = 30L * 1024L * 1024L // 30 MB max per file
+    const val MAX_ATTACHMENT_BYTES = 80L * 1024L * 1024L // 80 MB max per file
 
     fun toCoilImageModel(photoOrDataUri: String?): Any? {
         if (photoOrDataUri.isNullOrBlank()) return null
@@ -166,7 +166,7 @@ object MediaAttachmentHelper {
                             if (read <= 0) break
                             total += read
                             if (total > MAX_ATTACHMENT_BYTES) {
-                                return@withContext Result.failure(IllegalArgumentException("max 30mb"))
+                                return@withContext Result.failure(IllegalArgumentException("max 80mb"))
                             }
                             buffer.write(chunk, 0, read)
                         }
@@ -189,7 +189,7 @@ object MediaAttachmentHelper {
                     ?: return@withContext Result.failure(IllegalStateException("Gagal memproses gambar"))
                 if (bytes.size > MAX_ATTACHMENT_BYTES) {
                     return@withContext Result.failure(
-                        IllegalArgumentException("max 30mb")
+                        IllegalArgumentException("max 80mb")
                     )
                 }
                 val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
@@ -233,7 +233,7 @@ object MediaAttachmentHelper {
                                 total += read
                                 if (total > MAX_ATTACHMENT_BYTES) {
                                     outFile.delete()
-                                    return@withContext Result.failure(IllegalArgumentException("Ukuran file maksimal 30 MB"))
+                                    return@withContext Result.failure(IllegalArgumentException("Ukuran file maksimal 80 MB"))
                                 }
                                 fos.write(buf, 0, read)
                             }
@@ -260,10 +260,10 @@ object MediaAttachmentHelper {
                 } else {
                     "${name.substringBeforeLast('.')}.jpg"
                 }
-                val bytes = compressBitmapFromUri(context, uri, maxDim = 1280, quality = 82)
+                val bytes = compressBitmapFromUri(context, uri, maxDim = 1920, quality = 86)
                     ?: return@withContext Result.failure(IllegalStateException("Gagal memproses gambar"))
                 if (bytes.size > MAX_ATTACHMENT_BYTES) {
-                    return@withContext Result.failure(IllegalArgumentException("Ukuran file maksimal 30 MB"))
+                    return@withContext Result.failure(IllegalArgumentException("Ukuran file maksimal 80 MB"))
                 }
                 val outFile = File(uploadDir, "img_${System.currentTimeMillis()}_${jpgName.replace(Regex("[^a-zA-Z0-9._-]"), "_")}")
                 FileOutputStream(outFile).use { fos ->
@@ -312,7 +312,7 @@ object MediaAttachmentHelper {
                         total += read
                         if (total > MAX_ATTACHMENT_BYTES) {
                             target.delete()
-                            return@withContext Result.failure(IllegalArgumentException("Ukuran file maksimal 30 MB"))
+                            return@withContext Result.failure(IllegalArgumentException("Ukuran file maksimal 80 MB"))
                         }
                         fos.write(buf, 0, read)
                     }
@@ -368,7 +368,7 @@ object MediaAttachmentHelper {
                     total += read
                     if (total > MAX_ATTACHMENT_BYTES) {
                         return@withContext Result.failure(
-                            IllegalArgumentException("max 30mb")
+                            IllegalArgumentException("max 80mb")
                         )
                     }
                     buffer.write(chunk, 0, read)
@@ -403,7 +403,7 @@ object MediaAttachmentHelper {
                 }
                 if (bytes.size > MAX_ATTACHMENT_BYTES) {
                     return@withContext Result.failure(
-                        IllegalArgumentException("max 30mb")
+                        IllegalArgumentException("max 80mb")
                     )
                 }
                 val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
@@ -438,7 +438,18 @@ object MediaAttachmentHelper {
         id: String,
         attachment: ChatAttachment
     ): Boolean {
-        val file = writeAttachmentToCache(context, id, attachment) ?: return false
+        val localFile = TellmeLocalMediaStore.findLocalFile(context, id, attachment)
+            ?: writeAttachmentToCache(context, id, attachment)
+            ?: return false
+        return openLocalFileWithViewer(context, localFile, attachment)
+    }
+
+    fun openLocalFileWithViewer(
+        context: Context,
+        file: File,
+        attachment: ChatAttachment
+    ): Boolean {
+        if (!file.exists() || file.length() <= 0L) return false
         val uri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",

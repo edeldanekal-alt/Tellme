@@ -508,7 +508,7 @@ class TellmeParserTest {
         assertEquals("application/zip", MediaAttachmentHelper.guessMimeType("bundle.zip", AttachmentType.FILE))
         assertEquals("application/vnd.rar", MediaAttachmentHelper.guessMimeType("bundle.rar", AttachmentType.FILE))
         assertEquals("application/octet-stream", MediaAttachmentHelper.guessMimeType("setup.exe", AttachmentType.FILE))
-        assertEquals(30L * 1024L * 1024L, MediaAttachmentHelper.MAX_ATTACHMENT_BYTES)
+        assertEquals(80L * 1024L * 1024L, MediaAttachmentHelper.MAX_ATTACHMENT_BYTES)
     }
 
     @Test
@@ -531,8 +531,8 @@ class TellmeParserTest {
         assertEquals("m=audio 9 UDP/TLS/RTP/SAVPF 111 0 8", lines[1])
         val fmtpLine = lines.first { it.startsWith("a=fmtp:111 ") }
         assertTrue(fmtpLine.contains("useinbandfec=1"))
-        assertTrue(fmtpLine.contains("usedtx=1"))
-        assertTrue(fmtpLine.contains("maxaveragebitrate=32000"))
+        assertTrue(fmtpLine.contains("usedtx=0"))
+        assertTrue(fmtpLine.contains("maxaveragebitrate=48000"))
     }
 
     @Test

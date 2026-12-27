@@ -277,6 +277,9 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                 }
+                var isCheckingAutoSignIn by remember {
+                    mutableStateOf(initialFirebaseReady && firebaseUser == null)
+                }
 
                 val notifPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
@@ -325,6 +328,9 @@ class MainActivity : ComponentActivity() {
                     } else {
                         val listener = FirebaseAuth.AuthStateListener { auth ->
                             firebaseUser = auth.currentUser
+                            if (auth.currentUser != null) {
+                                isCheckingAutoSignIn = false
+                            }
                             viewModel.onAuthUserChanged(auth.currentUser)
                         }
                         authInstance.addAuthStateListener(listener)
@@ -333,16 +339,28 @@ class MainActivity : ComponentActivity() {
                 }
 
                 LaunchedEffect(isFirebaseReady) {
-                    if (!isFirebaseReady) return@LaunchedEffect
-                    val authInstance = TellmeFirebaseBootstrap.safeAuth(context) ?: return@LaunchedEffect
+                    if (!isFirebaseReady) {
+                        isCheckingAutoSignIn = false
+                        return@LaunchedEffect
+                    }
+                    val authInstance = TellmeFirebaseBootstrap.safeAuth(context) ?: run {
+                        isCheckingAutoSignIn = false
+                        return@LaunchedEffect
+                    }
                     if (authInstance.currentUser == null) {
-                        val autoUser = GoogleAuthHelper.attemptAutoSignIn(context)
-                        if (autoUser != null) {
-                            firebaseUser = autoUser
-                            viewModel.onAuthUserChanged(autoUser)
+                        val prefs = com.example.data.TellmePreferences(context)
+                        val shouldAttemptAuto = !prefs.isExplicitlySignedOut() && prefs.getLastActiveUid().isNotBlank()
+                        if (shouldAttemptAuto) {
+                            val autoUser = GoogleAuthHelper.attemptAutoSignIn(context)
+                            if (autoUser != null) {
+                                firebaseUser = autoUser
+                                viewModel.onAuthUserChanged(autoUser)
+                            }
                         }
+                        isCheckingAutoSignIn = false
                     } else {
                         firebaseUser = authInstance.currentUser
+                        isCheckingAutoSignIn = false
                         viewModel.onAuthUserChanged(authInstance.currentUser)
                     }
                 }
@@ -381,11 +399,11 @@ class MainActivity : ComponentActivity() {
 
                 val isInPipMode by isInPipModeState
                 val screenKey = when {
-                    uiState.showSplash -> "splash"
+                    uiState.showSplash || isCheckingAutoSignIn -> "splash"
                     !isFirebaseReady -> "firebase_init_error"
                     firebaseUser == null -> "login"
                     uiState.activeCall != null && (!uiState.isCallMinimized || isInPipMode) -> "voice_call"
-                    uiState.isProfileLoading -> "loading_profile"
+                    uiState.isProfileLoading && uiState.currentUser == null -> "loading_profile"
                     uiState.profileLoadError != null -> "profile_error"
                     uiState.currentUser == null -> "create_profile"
                     uiState.showProfileCreatedBanner -> "profile_created"
