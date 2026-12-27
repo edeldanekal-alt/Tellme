@@ -1634,6 +1634,9 @@ class TellmeRepository(
         replyToMessageId: String = "",
         replyToText: String = "",
         replyToSender: String = "",
+        replyToStatusOwnerUid: String = "",
+        replyToStatusMediaType: String = "",
+        replyToStatusThumbUrl: String = "",
         onServerAck: (Boolean) -> Unit,
         onServerResult: ((Boolean, String?) -> Unit)? = null
     ) {
@@ -1669,6 +1672,9 @@ class TellmeRepository(
                 if (replyToMessageId.isNotBlank()) put("replyToMessageId", replyToMessageId)
                 if (replyToText.isNotBlank()) put("replyToText", replyToText)
                 if (replyToSender.isNotBlank()) put("replyToSender", replyToSender)
+                if (replyToStatusOwnerUid.isNotBlank()) put("replyToStatusOwnerUid", replyToStatusOwnerUid)
+                if (replyToStatusMediaType.isNotBlank()) put("replyToStatusMediaType", replyToStatusMediaType)
+                if (replyToStatusThumbUrl.isNotBlank()) put("replyToStatusThumbUrl", replyToStatusThumbUrl)
                 if (attachment != null && attachment.type != AttachmentType.NONE) {
                     put("attachmentType", attachment.type.name)
                     put("attachmentName", attachment.fileName)
@@ -3377,6 +3383,33 @@ class TellmeRepository(
             }
         }
 
+    suspend fun deleteCallLogs(myUid: String, logIds: Set<String>): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (myUid.isBlank() || logIds.isEmpty()) return@withContext Result.success(Unit)
+                val updates = HashMap<String, Any?>()
+                logIds.filter { it.isNotBlank() }.forEach { updates[it] = null }
+                if (updates.isEmpty()) return@withContext Result.success(Unit)
+                requireDatabase().getReference("users").child(myUid)
+                    .child("call_logs").updateChildren(updates).awaitResult()
+                Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun deleteAllCallLogs(myUid: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (myUid.isBlank()) return@withContext Result.success(Unit)
+                requireDatabase().getReference("users").child(myUid)
+                    .child("call_logs").removeValue().awaitResult()
+                Result.success(Unit)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
     internal fun parseCallLogEntry(key: String, node: JSONObject, myUid: String): CallLogEntry? {
         val enc = node.optString("enc", "")
         val obj = if (TellmeCrypto.isEncrypted(enc)) {
@@ -3525,6 +3558,9 @@ class TellmeRepository(
             replyToMessageId = obj.optString("replyToMessageId", ""),
             replyToText = obj.optString("replyToText", ""),
             replyToSender = obj.optString("replyToSender", ""),
+            replyToStatusOwnerUid = obj.optString("replyToStatusOwnerUid", ""),
+            replyToStatusMediaType = obj.optString("replyToStatusMediaType", ""),
+            replyToStatusThumbUrl = obj.optString("replyToStatusThumbUrl", ""),
             isEdited = obj.optBoolean("isEdited", false),
             editedAt = obj.optLong("editedAt", 0L)
         )

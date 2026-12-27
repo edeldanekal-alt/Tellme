@@ -453,6 +453,9 @@ class TellmeOfflineCache(private val context: Context) {
         if (m.replyToMessageId.isNotBlank()) put("replyToMessageId", m.replyToMessageId)
         if (m.replyToText.isNotBlank()) put("replyToText", m.replyToText)
         if (m.replyToSender.isNotBlank()) put("replyToSender", m.replyToSender)
+        if (m.replyToStatusOwnerUid.isNotBlank()) put("replyToStatusOwnerUid", m.replyToStatusOwnerUid)
+        if (m.replyToStatusMediaType.isNotBlank()) put("replyToStatusMediaType", m.replyToStatusMediaType)
+        if (m.replyToStatusThumbUrl.isNotBlank()) put("replyToStatusThumbUrl", m.replyToStatusThumbUrl)
         if (m.isEdited) put("isEdited", true)
         if (m.editedAt > 0L) put("editedAt", m.editedAt)
         m.attachment?.let { att ->
@@ -512,6 +515,9 @@ class TellmeOfflineCache(private val context: Context) {
             replyToMessageId = o.optString("replyToMessageId", ""),
             replyToText = o.optString("replyToText", ""),
             replyToSender = o.optString("replyToSender", ""),
+            replyToStatusOwnerUid = o.optString("replyToStatusOwnerUid", ""),
+            replyToStatusMediaType = o.optString("replyToStatusMediaType", ""),
+            replyToStatusThumbUrl = o.optString("replyToStatusThumbUrl", ""),
             isEdited = o.optBoolean("isEdited", false),
             editedAt = o.optLong("editedAt", 0L),
             deliveryState = ds

@@ -323,6 +323,7 @@ class MainActivity : ComponentActivity() {
 
                 var statusViewerGroups by remember { mutableStateOf<List<UserStatusGroup>?>(null) }
                 var statusViewerStartIndex by remember { mutableIntStateOf(0) }
+                var statusViewerInitialItemId by remember { mutableStateOf<String?>(null) }
                 val openMyStatusViewer = {
                     val me = uiState.currentUser
                     if (me != null && uiState.myStatuses.isNotEmpty()) {
@@ -334,6 +335,7 @@ class MainActivity : ComponentActivity() {
                             latestAt = uiState.myStatuses.maxOfOrNull { it.createdAt } ?: 0L,
                             hasUnviewed = false
                         )
+                        statusViewerInitialItemId = null
                         statusViewerGroups = listOf(myGroup)
                         statusViewerStartIndex = 0
                     }
@@ -344,8 +346,40 @@ class MainActivity : ComponentActivity() {
                     val ordered = recent + viewed
                     val idx = ordered.indexOfFirst { it.ownerUid == clicked.ownerUid }.coerceAtLeast(0)
                     if (ordered.isNotEmpty()) {
+                        statusViewerInitialItemId = null
                         statusViewerGroups = ordered
                         statusViewerStartIndex = idx
+                    }
+                }
+                val openStatusByOwnerAndId: (String, String) -> Unit = { ownerUid, statusId ->
+                    val me = uiState.currentUser
+                    if (me != null && ownerUid == me.uid) {
+                        val found = uiState.myStatuses.firstOrNull { it.statusId == statusId }
+                        if (found != null) {
+                            val myGroup = UserStatusGroup(
+                                ownerUid = me.uid,
+                                ownerName = me.nama.ifBlank { me.username }.ifBlank { "Status Saya" },
+                                ownerFoto = me.foto,
+                                statuses = uiState.myStatuses,
+                                latestAt = uiState.myStatuses.maxOfOrNull { it.createdAt } ?: 0L,
+                                hasUnviewed = false
+                            )
+                            statusViewerInitialItemId = statusId
+                            statusViewerGroups = listOf(myGroup)
+                            statusViewerStartIndex = 0
+                        } else {
+                            Toast.makeText(context, "Status sudah berakhir atau dihapus", Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        val group = uiState.friendStatusGroups.firstOrNull { it.ownerUid == ownerUid }
+                        val found = group?.statuses?.firstOrNull { it.statusId == statusId }
+                        if (group != null && found != null) {
+                            statusViewerInitialItemId = statusId
+                            statusViewerGroups = listOf(group)
+                            statusViewerStartIndex = 0
+                        } else {
+                            Toast.makeText(context, "Status sudah berakhir atau dihapus", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
 
@@ -812,7 +846,8 @@ class MainActivity : ComponentActivity() {
                                         onDeleteCustomSticker = viewModel::deleteCustomSticker,
                                         onSendTrimmedVideo = viewModel::sendPrivateTrimmedVideo,
                                         onTogglePauseVideoUpload = viewModel::togglePauseVideoUpload,
-                                        onCancelMediaUpload = viewModel::cancelMediaUpload
+                                        onCancelMediaUpload = viewModel::cancelMediaUpload,
+                                        onOpenStatusById = openStatusByOwnerAndId
                                     )
                                 }
                             }
@@ -898,6 +933,8 @@ class MainActivity : ComponentActivity() {
                                 onStartVoiceCallFromLog = viewModel::startVoiceCall,
                                 onStartVideoCallFromLog = viewModel::startVideoCall,
                                 onDeleteCallLog = viewModel::deleteCallLog,
+                                onDeleteCallLogs = viewModel::deleteCallLogs,
+                                onDeleteAllCallLogs = viewModel::deleteAllCallLogs,
                                 onDeleteRecentChats = { uids -> viewModel.deleteRecentChats(uids, false) },
                                 onPinOrUnpinChat = viewModel::pinOrUnpinRecentChat,
                                 onDeleteRecentChatsWithOption = viewModel::deleteRecentChats,
@@ -1097,11 +1134,15 @@ class MainActivity : ComponentActivity() {
                                 StatusViewerDialog(
                                     groups = liveGroups,
                                     initialGroupIndex = statusViewerStartIndex,
+                                    initialItemId = statusViewerInitialItemId,
                                     myUid = meUid,
                                     onMarkViewed = viewModel::markStatusViewed,
                                     onDeleteStatus = viewModel::deleteStatus,
                                     onReplyStatus = viewModel::replyToStatus,
-                                    onDismiss = { statusViewerGroups = null }
+                                    onDismiss = {
+                                        statusViewerGroups = null
+                                        statusViewerInitialItemId = null
+                                    }
                                 )
                             }
                         }

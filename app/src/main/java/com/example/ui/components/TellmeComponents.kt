@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -322,6 +323,9 @@ fun WhatsAppBubbleItem(
     replyToMessageId: String = "",
     replyToText: String = "",
     replyToSender: String = "",
+    replyToStatusOwnerUid: String = "",
+    replyToStatusMediaType: String = "",
+    replyToStatusThumbUrl: String = "",
     isEdited: Boolean = false,
     onReplyQuoteClick: ((String) -> Unit)? = null,
     onReplyClick: (() -> Unit)? = null,
@@ -470,6 +474,16 @@ fun WhatsAppBubbleItem(
                     }
 
                     if (replyToText.isNotBlank() || replyToMessageId.isNotBlank()) {
+                        val isStatusReply = replyToStatusOwnerUid.isNotBlank() ||
+                            replyToStatusMediaType.isNotBlank() ||
+                            replyToSender.contains("• Status")
+                        val accentBarColor = if (isStatusReply) Color(0xFF9B8CFF) else TellmeSendGreen
+                        val statusIcon = when (replyToStatusMediaType.uppercase()) {
+                            "VIDEO" -> Icons.Rounded.Videocam
+                            "AUDIO" -> Icons.Rounded.MusicNote
+                            "PHOTO" -> Icons.Rounded.Image
+                            else -> null
+                        }
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = TellmeThemeColors.softMint.copy(alpha = if (isMine) 0.55f else 0.72f),
@@ -482,30 +496,110 @@ fun WhatsAppBubbleItem(
                                 }
                                 .testTag("msg_reply_quote_$messageId")
                         ) {
-                            Row(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
-                                Box(
+                            if (isStatusReply) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
-                                        .width(3.dp)
-                                        .height(32.dp)
-                                        .clip(RoundedCornerShape(2.dp))
-                                        .background(TellmeSendGreen)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = replyToSender.ifBlank { "Pesan" },
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                        color = TellmeSendGreen,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        .fillMaxWidth()
+                                        .height(52.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(4.dp)
+                                            .fillMaxHeight()
+                                            .background(accentBarColor)
                                     )
-                                    Text(
-                                        text = replyToText.ifBlank { "Lampiran" },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = TellmeThemeColors.textSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
+                                    Column(
+                                        verticalArrangement = Arrangement.Center,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = if (replyToSender.contains("• Status")) {
+                                                replyToSender
+                                            } else {
+                                                "${replyToSender.ifBlank { "Teman" }} • Status"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = accentBarColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            if (statusIcon != null) {
+                                                Icon(
+                                                    imageVector = statusIcon,
+                                                    contentDescription = null,
+                                                    tint = TellmeThemeColors.textSecondary,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                            }
+                                            Text(
+                                                text = replyToText.ifBlank { "Status" },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = TellmeThemeColors.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    if (replyToStatusThumbUrl.isNotBlank()) {
+                                        coil.compose.AsyncImage(
+                                            model = replyToStatusThumbUrl,
+                                            contentDescription = "Thumbnail status",
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(52.dp)
+                                                .clip(RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp))
+                                        )
+                                    } else if (replyToStatusMediaType.equals("AUDIO", ignoreCase = true)) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(52.dp)
+                                                .background(
+                                                    Color(0xFF0F4036),
+                                                    RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp)
+                                                )
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.MusicNote,
+                                                contentDescription = "Status MP3",
+                                                tint = TellmeMintOnline,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                Row(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(3.dp)
+                                            .height(32.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(accentBarColor)
                                     )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = replyToSender.ifBlank { "Pesan" },
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = accentBarColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = replyToText.ifBlank { "Lampiran" },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = TellmeThemeColors.textSecondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }

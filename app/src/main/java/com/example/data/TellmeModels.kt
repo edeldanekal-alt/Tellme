@@ -251,6 +251,9 @@ data class PrivateMessage(
     val replyToMessageId: String = "",
     val replyToText: String = "",
     val replyToSender: String = "",
+    val replyToStatusOwnerUid: String = "",
+    val replyToStatusMediaType: String = "",
+    val replyToStatusThumbUrl: String = "",
     val isEdited: Boolean = false,
     val editedAt: Long = 0L,
     val deliveryState: MessageDeliveryState = when {

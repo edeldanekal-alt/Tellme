@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -5813,6 +5814,33 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    fun deleteCallLogs(logIds: Set<String>) {
+        val user = _uiState.value.currentUser ?: return
+        if (logIds.isEmpty()) return
+        viewModelScope.launch {
+            repository.deleteCallLogs(user.uid, logIds)
+            _uiState.update { state ->
+                state.copy(
+                    callLogs = state.callLogs.filterNot { it.id in logIds },
+                    toastFeedback = "${logIds.size} log panggilan dihapus"
+                )
+            }
+        }
+    }
+
+    fun deleteAllCallLogs() {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            repository.deleteAllCallLogs(user.uid)
+            _uiState.update { state ->
+                state.copy(
+                    callLogs = emptyList(),
+                    toastFeedback = "Semua log panggilan dihapus"
+                )
+            }
+        }
+    }
+
     private fun recordCallLogIfNeeded(
         session: VoipCallSession,
         myUid: String,
@@ -6480,7 +6508,8 @@ class ChatViewModel @JvmOverloads constructor(
         trimEndMs: Long,
         musicUri: Uri?,
         musicTitle: String,
-        fitMode: String = "FULL"
+        fitMode: String = "FULL",
+        muteVideoAudio: Boolean = false
     ) {
         val owner = _uiState.value.currentUser ?: return
         if (_uiState.value.isUploadingStatus) return
@@ -6610,7 +6639,18 @@ class ChatViewModel @JvmOverloads constructor(
                         throw IllegalStateException(err.message ?: "Gagal mengunggah musik MP3")
                     }
                     if (effectiveType == StatusMediaType.AUDIO) {
-                        durationSec = 30
+                        val realAudioSec = runCatching {
+                            val retriever = MediaMetadataRetriever()
+                            try {
+                                retriever.setDataSource(musicPrep.file.absolutePath)
+                                val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                    ?.toLongOrNull() ?: 0L
+                                if (durMs > 0L) ((durMs + 500L) / 1000L).toInt() else 30
+                            } finally {
+                                runCatching { retriever.release() }
+                            }
+                        }.getOrDefault(30)
+                        durationSec = realAudioSec.coerceIn(3, 1800)
                     }
                 }
 
@@ -6626,7 +6666,8 @@ class ChatViewModel @JvmOverloads constructor(
                     musicUrl = uploadedMusicUrl,
                     musicTitle = cleanMusicTitle,
                     fitMode = safeFitMode,
-                    durationSec = durationSec
+                    durationSec = durationSec,
+                    muteVideoAudio = if (effectiveType == StatusMediaType.VIDEO) muteVideoAudio else false
                 )
                 saveRes.getOrElse { err ->
                     throw IllegalStateException(err.message ?: "Gagal menyimpan status")
@@ -6686,6 +6727,11 @@ class ChatViewModel @JvmOverloads constructor(
         val ownerLabel = statusItem.ownerName.ifBlank {
             friend?.nama?.ifBlank { friend.username } ?: "Teman"
         }
+        val thumbUrl = when (statusItem.mediaType) {
+            StatusMediaType.PHOTO -> statusItem.mediaUrl.trim()
+            StatusMediaType.VIDEO -> CloudinaryUploader.videoThumbnailUrl(statusItem.mediaUrl).orEmpty()
+            StatusMediaType.AUDIO -> ""
+        }
         val msgId = "msg_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
 
         repository.enqueuePrivateMessageOfflineSafe(
@@ -6698,7 +6744,10 @@ class ChatViewModel @JvmOverloads constructor(
             presetMessageId = msgId,
             replyToMessageId = statusItem.statusId,
             replyToText = statusSummary,
-            replyToSender = ownerLabel,
+            replyToSender = "$ownerLabel • Status",
+            replyToStatusOwnerUid = statusItem.ownerUid,
+            replyToStatusMediaType = statusItem.mediaType.name,
+            replyToStatusThumbUrl = thumbUrl,
             onServerAck = { },
             onServerResult = { ok, err ->
                 if (ok) {

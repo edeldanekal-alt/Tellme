@@ -181,6 +181,7 @@ fun PrivateChatScreen(
     onSendTrimmedVideo: (Uri, Long, Long) -> Unit = { uri, _, _ -> onSendMediaAttachment(uri, AttachmentType.VIDEO) },
     onTogglePauseVideoUpload: (String) -> Unit = {},
     onCancelMediaUpload: (String) -> Unit = {},
+    onOpenStatusById: (ownerUid: String, statusId: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -791,11 +792,18 @@ fun PrivateChatScreen(
                                     replyToMessageId = msg.replyToMessageId,
                                     replyToText = msg.replyToText,
                                     replyToSender = msg.replyToSender,
+                                    replyToStatusOwnerUid = msg.replyToStatusOwnerUid,
+                                    replyToStatusMediaType = msg.replyToStatusMediaType,
+                                    replyToStatusThumbUrl = msg.replyToStatusThumbUrl,
                                     isEdited = msg.isEdited,
                                     onReplyQuoteClick = { targetId ->
-                                        val idx = visibleMessages.indexOfFirst { it.id == targetId }
-                                        if (idx >= 0) {
-                                            scope.launch { listState.animateScrollToItem(idx) }
+                                        if (msg.replyToStatusOwnerUid.isNotBlank()) {
+                                            onOpenStatusById(msg.replyToStatusOwnerUid, targetId)
+                                        } else {
+                                            val idx = visibleMessages.indexOfFirst { it.id == targetId }
+                                            if (idx >= 0) {
+                                                scope.launch { listState.animateScrollToItem(idx) }
+                                            }
                                         }
                                     },
                                     onReplyClick = {

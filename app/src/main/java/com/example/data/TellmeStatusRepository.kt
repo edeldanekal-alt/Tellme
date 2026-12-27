@@ -32,6 +32,8 @@ object TellmeStatusRepository {
         val expiresAt = (snap.child("expiresAt").value as? Number)?.toLong()
             ?: if (createdAt > 0L) createdAt + STORY_TTL_MS else 0L
         val rawFit = snap.child("fitMode").value?.toString()?.trim().orEmpty()
+        val maxDur = if (mediaType == StatusMediaType.AUDIO) 1800 else 60
+        val muteVideoAudio = snap.child("muteVideoAudio").value as? Boolean ?: false
         val item = TellmeStatusItem(
             statusId = statusId,
             ownerUid = snap.child("ownerUid").value?.toString()?.trim().orEmpty().ifBlank { ownerUidFallback },
@@ -43,7 +45,8 @@ object TellmeStatusRepository {
             musicUrl = musicUrl,
             musicTitle = snap.child("musicTitle").value?.toString()?.trim().orEmpty(),
             fitMode = if (rawFit.equals("CROP", ignoreCase = true)) "CROP" else "FULL",
-            durationSec = ((snap.child("durationSec").value as? Number)?.toInt() ?: 6).coerceIn(3, 60),
+            durationSec = ((snap.child("durationSec").value as? Number)?.toInt() ?: 6).coerceIn(3, maxDur),
+            muteVideoAudio = muteVideoAudio,
             createdAt = createdAt,
             expiresAt = expiresAt
         )
@@ -58,13 +61,15 @@ object TellmeStatusRepository {
         musicUrl: String = "",
         musicTitle: String = "",
         fitMode: String = "FULL",
-        durationSec: Int = 6
+        durationSec: Int = 6,
+        muteVideoAudio: Boolean = false
     ): Result<TellmeStatusItem> = withContext(Dispatchers.IO) {
         try {
             val now = System.currentTimeMillis()
             val expiresAt = now + STORY_TTL_MS
             val statusId = "st_${now}_${UUID.randomUUID().toString().take(6)}"
-            val safeDuration = durationSec.coerceIn(3, 60)
+            val maxDur = if (mediaType == StatusMediaType.AUDIO) 1800 else 60
+            val safeDuration = durationSec.coerceIn(3, maxDur)
             val safeFitMode = if (fitMode.equals("CROP", ignoreCase = true)) "CROP" else "FULL"
             val ownerName = owner.nama.ifBlank { owner.username }.ifBlank { "Tellme User" }
             val payload = mapOf(
@@ -78,6 +83,7 @@ object TellmeStatusRepository {
                 "musicTitle" to musicTitle.trim().take(80),
                 "fitMode" to safeFitMode,
                 "durationSec" to safeDuration,
+                "muteVideoAudio" to muteVideoAudio,
                 "createdAt" to now,
                 "expiresAt" to expiresAt
             )
@@ -102,6 +108,7 @@ object TellmeStatusRepository {
                     musicTitle = musicTitle.trim().take(80),
                     fitMode = safeFitMode,
                     durationSec = safeDuration,
+                    muteVideoAudio = muteVideoAudio,
                     createdAt = now,
                     expiresAt = expiresAt
                 )

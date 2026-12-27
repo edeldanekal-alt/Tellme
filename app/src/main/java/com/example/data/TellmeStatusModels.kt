@@ -31,6 +31,7 @@ data class TellmeStatusItem(
     val musicTitle: String = "",
     val fitMode: String = "FULL",
     val durationSec: Int = 6,
+    val muteVideoAudio: Boolean = false,
     val createdAt: Long = 0L,
     val expiresAt: Long = 0L
 ) {

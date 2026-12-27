@@ -100,6 +100,7 @@ import kotlinx.coroutines.delay
 fun StatusViewerDialog(
     groups: List<UserStatusGroup>,
     initialGroupIndex: Int,
+    initialItemId: String? = null,
     myUid: String,
     onMarkViewed: (String) -> Unit,
     onDeleteStatus: (TellmeStatusItem) -> Unit,
@@ -118,7 +119,14 @@ fun StatusViewerDialog(
     val safeGroupIndex = groupIndex.coerceIn(0, (groups.size - 1).coerceAtLeast(0))
     val currentGroup = groups[safeGroupIndex]
 
-    var itemIndex by remember(currentGroup.ownerUid) { mutableIntStateOf(0) }
+    var itemIndex by remember(currentGroup.ownerUid, initialItemId) {
+        val initialIdx = if (!initialItemId.isNullOrBlank()) {
+            currentGroup.statuses.indexOfFirst { it.statusId == initialItemId }.coerceAtLeast(0)
+        } else {
+            0
+        }
+        mutableIntStateOf(initialIdx)
+    }
     val safeItemIndex = itemIndex.coerceIn(0, (currentGroup.statuses.size - 1).coerceAtLeast(0))
     val currentItem = currentGroup.statuses.getOrNull(safeItemIndex)
 
@@ -133,13 +141,18 @@ fun StatusViewerDialog(
     var isMuted by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var isMediaBuffering by remember(currentItem.statusId) {
-        mutableStateOf(currentItem.mediaType == StatusMediaType.VIDEO && currentItem.mediaUrl.isNotBlank())
+        mutableStateOf(
+            (currentItem.mediaType == StatusMediaType.VIDEO && currentItem.mediaUrl.isNotBlank()) ||
+                (currentItem.mediaType == StatusMediaType.AUDIO && currentItem.musicUrl.isNotBlank())
+        )
     }
     var progress by remember(currentItem.statusId) { mutableFloatStateOf(0f) }
     var videoDurationMs by remember(currentItem.statusId) {
         mutableLongStateOf((currentItem.durationSec.coerceIn(3, 60) * 1000L))
     }
-    var musicDurationMs by remember(currentItem.statusId) { mutableLongStateOf(30_000L) }
+    var musicDurationMs by remember(currentItem.statusId) {
+        mutableLongStateOf((currentItem.durationSec.coerceIn(3, 1800) * 1000L))
+    }
     var videoWidth by remember(currentItem.statusId) { mutableIntStateOf(9) }
     var videoHeight by remember(currentItem.statusId) { mutableIntStateOf(16) }
 
@@ -210,8 +223,11 @@ fun StatusViewerDialog(
                     val vol = if (isMuted) 0f else 1f
                     setVolume(vol, vol)
                     setOnPreparedListener { p ->
+                        if (currentItem.mediaType == StatusMediaType.AUDIO) {
+                            isMediaBuffering = false
+                        }
                         if (p.duration > 0) {
-                            musicDurationMs = p.duration.toLong().coerceIn(5_000L, 60_000L)
+                            musicDurationMs = p.duration.toLong().coerceAtLeast(1_000L)
                         }
                         val v = if (isMuted) 0f else 1f
                         p.setVolume(v, v)
@@ -223,7 +239,12 @@ fun StatusViewerDialog(
                             goNext()
                         }
                     }
-                    setOnErrorListener { _, _, _ -> true }
+                    setOnErrorListener { _, _, _ ->
+                        if (currentItem.mediaType == StatusMediaType.AUDIO) {
+                            isMediaBuffering = false
+                        }
+                        true
+                    }
                     prepareAsync()
                 }
                 created = mp
@@ -241,11 +262,11 @@ fun StatusViewerDialog(
     }
 
     // Sync mute / pause state to video & music players
-    LaunchedEffect(isPaused, isMuted, currentItem.hasMusic, videoPlayer, musicPlayer) {
+    LaunchedEffect(isPaused, isMuted, currentItem.hasMusic, currentItem.muteVideoAudio, videoPlayer, musicPlayer) {
         val vp = videoPlayer
         if (vp != null) {
             runCatching {
-                val vVol = if (isMuted || currentItem.hasMusic) 0f else 1f
+                val vVol = if (isMuted || currentItem.hasMusic || currentItem.muteVideoAudio) 0f else 1f
                 vp.setVolume(vVol, vVol)
                 if (isPaused) {
                     if (vp.isPlaying) vp.pause()
@@ -280,24 +301,37 @@ fun StatusViewerDialog(
         }
     }
 
-    // Auto-advance progress bar ticker
+    // Auto-advance progress bar ticker (full native MP3 duration without 60s cap)
     val effectiveDurationMs = when (currentItem.mediaType) {
-        StatusMediaType.AUDIO -> musicDurationMs.coerceIn(10_000L, 60_000L)
+        StatusMediaType.AUDIO -> musicDurationMs.coerceAtLeast(3_000L)
         StatusMediaType.PHOTO -> if (currentItem.hasMusic) 15_000L else 6_000L
         StatusMediaType.VIDEO -> videoDurationMs.coerceIn(3_000L, 60_000L)
     }
     LaunchedEffect(currentItem.statusId, isPaused, isMediaBuffering, effectiveDurationMs) {
         if (isPaused) return@LaunchedEffect
-        if (currentItem.mediaType == StatusMediaType.VIDEO && isMediaBuffering) return@LaunchedEffect
+        if ((currentItem.mediaType == StatusMediaType.VIDEO || currentItem.mediaType == StatusMediaType.AUDIO) && isMediaBuffering) {
+            return@LaunchedEffect
+        }
         val tickMs = 50L
         while (progress < 1f) {
             delay(tickMs)
             val vp = videoPlayer
+            val mp = musicPlayer
             if (currentItem.mediaType == StatusMediaType.VIDEO && vp != null) {
                 val posOk = runCatching {
                     val dur = vp.duration.toLong().coerceAtLeast(1000L)
                     videoDurationMs = dur
                     progress = (vp.currentPosition.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                    true
+                }.getOrDefault(false)
+                if (!posOk) {
+                    progress = (progress + tickMs.toFloat() / effectiveDurationMs.toFloat()).coerceAtMost(1f)
+                }
+            } else if (currentItem.mediaType == StatusMediaType.AUDIO && mp != null) {
+                val posOk = runCatching {
+                    val dur = mp.duration.toLong().coerceAtLeast(1000L)
+                    musicDurationMs = dur
+                    progress = (mp.currentPosition.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
                     true
                 }.getOrDefault(false)
                 if (!posOk) {
@@ -474,7 +508,7 @@ fun StatusViewerDialog(
                                                 )
                                                 mp.setDataSource(currentItem.mediaUrl)
                                                 mp.setSurface(s)
-                                                val vVol = if (isMuted || currentItem.hasMusic) 0f else 1f
+                                                val vVol = if (isMuted || currentItem.hasMusic || currentItem.muteVideoAudio) 0f else 1f
                                                 mp.setVolume(vVol, vVol)
                                                 mp.setOnVideoSizeChangedListener { _, w, h ->
                                                     if (w > 0 && h > 0) {
@@ -742,7 +776,7 @@ fun StatusViewerDialog(
                         )
                     }
 
-                    if (currentItem.hasMusic || currentItem.mediaType == StatusMediaType.VIDEO) {
+                    if (currentItem.hasMusic || (currentItem.mediaType == StatusMediaType.VIDEO && !currentItem.muteVideoAudio)) {
                         IconButton(
                             onClick = { isMuted = !isMuted },
                             modifier = Modifier.testTag("status_viewer_mute_btn")

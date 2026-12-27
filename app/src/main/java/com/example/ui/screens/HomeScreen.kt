@@ -173,6 +173,8 @@ fun HomeScreen(
     onStartVoiceCallFromLog: (TellmeUser) -> Unit = {},
     onStartVideoCallFromLog: (TellmeUser) -> Unit = {},
     onDeleteCallLog: (String) -> Unit = {},
+    onDeleteCallLogs: (Set<String>) -> Unit = {},
+    onDeleteAllCallLogs: () -> Unit = {},
     onDeleteRecentChats: (Set<String>) -> Unit = {},
     onPinOrUnpinChat: (String) -> Unit = {},
     onDeleteRecentChatsWithOption: (Set<String>, Boolean) -> Unit = { uids, _ -> onDeleteRecentChats(uids) },
@@ -505,6 +507,8 @@ fun HomeScreen(
                     onStartVideoCallFromLog = onStartVideoCallFromLog,
                     onBlockedCallAttempt = onBlockedCallAttempt,
                     onDeleteCallLog = onDeleteCallLog,
+                    onDeleteCallLogs = onDeleteCallLogs,
+                    onDeleteAllCallLogs = onDeleteAllCallLogs,
                     onPinOrUnpinChat = onPinOrUnpinChat,
                     onDeleteRecentChats = onDeleteRecentChatsWithOption
                 )
@@ -595,6 +599,8 @@ private fun ChatsTabContent(
     onStartVideoCallFromLog: (TellmeUser) -> Unit,
     onBlockedCallAttempt: (TellmeUser) -> Unit = {},
     onDeleteCallLog: (String) -> Unit,
+    onDeleteCallLogs: (Set<String>) -> Unit,
+    onDeleteAllCallLogs: () -> Unit,
     onPinOrUnpinChat: (String) -> Unit = {},
     onDeleteRecentChats: (Set<String>, Boolean) -> Unit
 ) {
@@ -607,6 +613,11 @@ private fun ChatsTabContent(
     var deleteMediaWithChat by remember { mutableStateOf(false) }
     var longPressActionFriend by remember { mutableStateOf<TellmeUser?>(null) }
     var callLogPopupPeer by remember { mutableStateOf<TellmeUser?>(null) }
+    var isCallLogSelectionMode by remember { mutableStateOf(false) }
+    var selectedCallLogIds by remember { mutableStateOf(setOf<String>()) }
+    var longPressCallLog by remember { mutableStateOf<CallLogEntry?>(null) }
+    var showDeleteAllCallLogsConfirm by remember { mutableStateOf(false) }
+    var showDeleteSelectedCallLogsConfirm by remember { mutableStateOf(false) }
 
     val recentFriends = remember(friends, hiddenRecentChatUids, lastMessageTimestamps) {
         val visible = if (hiddenRecentChatUids.isEmpty()) friends
@@ -664,6 +675,21 @@ private fun ChatsTabContent(
     BackHandler(enabled = isSelectionMode && !showCallLogs) {
         isSelectionMode = false
         selectedRecentUids = emptySet()
+    }
+
+    LaunchedEffect(callLogs) {
+        val validIds = callLogs.map { it.id }.toSet()
+        if (isCallLogSelectionMode) {
+            selectedCallLogIds = selectedCallLogIds.intersect(validIds)
+            if (validIds.isEmpty()) {
+                isCallLogSelectionMode = false
+            }
+        }
+    }
+
+    BackHandler(enabled = showCallLogs && isCallLogSelectionMode) {
+        isCallLogSelectionMode = false
+        selectedCallLogIds = emptySet()
     }
 
     val missedCount = remember(callLogs) {
@@ -843,6 +869,72 @@ private fun ChatsTabContent(
                     }
                 }
             } else {
+                if (isCallLogSelectionMode) {
+                    item(key = "call_logs_selection_bar") {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = TellmeThemeColors.softMint,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .border(1.dp, TellmeSendGreen.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                                .testTag("call_logs_selection_bar")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        isCallLogSelectionMode = false
+                                        selectedCallLogIds = emptySet()
+                                    },
+                                    modifier = Modifier.testTag("call_logs_cancel_select")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Batal pilih",
+                                        tint = TellmeThemeColors.textPrimary
+                                    )
+                                }
+                                Text(
+                                    text = "${selectedCallLogIds.size} dipilih",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = TellmeThemeColors.textPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = {
+                                        val allIds = callLogs.map { it.id }.toSet()
+                                        selectedCallLogIds = if (allIds.isNotEmpty() && selectedCallLogIds.containsAll(allIds)) {
+                                            emptySet()
+                                        } else {
+                                            allIds
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("call_logs_select_all")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SelectAll,
+                                        contentDescription = "Pilih semua",
+                                        tint = TellmeThemeColors.accentDarkOrMint
+                                    )
+                                }
+                                IconButton(
+                                    enabled = selectedCallLogIds.isNotEmpty(),
+                                    onClick = { showDeleteSelectedCallLogsConfirm = true },
+                                    modifier = Modifier.testTag("call_logs_delete_selected")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Hapus terpilih",
+                                        tint = if (selectedCallLogIds.isNotEmpty()) TellmeErrorRed else TellmeThemeColors.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 items(items = callLogs, key = { "call_log_${it.id}" }) { log ->
                     val peerFriend = friends.firstOrNull { it.uid == log.peerUid }
                         ?: blockedUsers.firstOrNull { it.uid == log.peerUid }
@@ -853,10 +945,37 @@ private fun ChatsTabContent(
                             foto = log.peerFoto
                         )
                     val isPeerBlocked = blockedUsers.any { it.uid == log.peerUid }
+                    val isLogSelected = log.id in selectedCallLogIds
                     CallLogListRow(
                         entry = log,
+                        isSelectionMode = isCallLogSelectionMode,
+                        isSelected = isLogSelected,
+                        onToggleSelect = {
+                            selectedCallLogIds = if (isLogSelected) {
+                                selectedCallLogIds - log.id
+                            } else {
+                                selectedCallLogIds + log.id
+                            }
+                        },
+                        onLongClick = {
+                            if (isCallLogSelectionMode) {
+                                selectedCallLogIds = if (isLogSelected) {
+                                    selectedCallLogIds - log.id
+                                } else {
+                                    selectedCallLogIds + log.id
+                                }
+                            } else {
+                                longPressCallLog = log
+                            }
+                        },
                         onAvatarClick = {
-                            if (log.peerUid.isNotBlank()) {
+                            if (isCallLogSelectionMode) {
+                                selectedCallLogIds = if (isLogSelected) {
+                                    selectedCallLogIds - log.id
+                                } else {
+                                    selectedCallLogIds + log.id
+                                }
+                            } else if (log.peerUid.isNotBlank()) {
                                 callLogPopupPeer = peerFriend
                             }
                         },
@@ -1780,11 +1899,149 @@ private fun ChatsTabContent(
             }
         )
     }
+
+    val pressedLog = longPressCallLog
+    if (pressedLog != null) {
+        AlertDialog(
+            onDismissRequest = { longPressCallLog = null },
+            title = {
+                Text(
+                    text = pressedLog.peerName.ifBlank { "Log Panggilan" },
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                longPressCallLog = null
+                                isCallLogSelectionMode = true
+                                selectedCallLogIds = setOf(pressedLog.id)
+                            }
+                            .padding(horizontal = 8.dp, vertical = 10.dp)
+                            .testTag("call_log_longpress_multiselect_button"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = TellmeTealGreen,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = "Pilih beberapa",
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = TellmeThemeColors.textPrimary
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                longPressCallLog = null
+                                showDeleteAllCallLogsConfirm = true
+                            }
+                            .padding(horizontal = 8.dp, vertical = 10.dp)
+                            .testTag("call_log_longpress_delete_all_button"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = null,
+                            tint = TellmeErrorRed,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = "Hapus semua",
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = TellmeErrorRed
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { longPressCallLog = null }) {
+                    Text("Tutup")
+                }
+            }
+        )
+    }
+
+    if (showDeleteSelectedCallLogsConfirm) {
+        val countToDelete = selectedCallLogIds.size
+        AlertDialog(
+            onDismissRequest = { showDeleteSelectedCallLogsConfirm = false },
+            title = { Text("Hapus $countToDelete Log Panggilan?") },
+            text = { Text("Log panggilan yang dipilih akan dihapus secara permanen.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val toDelete = selectedCallLogIds
+                        showDeleteSelectedCallLogsConfirm = false
+                        isCallLogSelectionMode = false
+                        selectedCallLogIds = emptySet()
+                        onDeleteCallLogs(toDelete)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TellmeErrorRed),
+                    modifier = Modifier.testTag("call_logs_confirm_delete_selected")
+                ) {
+                    Text("Hapus", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteSelectedCallLogsConfirm = false }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    if (showDeleteAllCallLogsConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAllCallLogsConfirm = false },
+            title = { Text("Hapus Semua Log Panggilan?") },
+            text = { Text("Seluruh riwayat panggilan akan dihapus secara permanen.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteAllCallLogsConfirm = false
+                        isCallLogSelectionMode = false
+                        selectedCallLogIds = emptySet()
+                        onDeleteAllCallLogs()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TellmeErrorRed),
+                    modifier = Modifier.testTag("call_logs_confirm_delete_all")
+                ) {
+                    Text("Hapus Semua", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAllCallLogsConfirm = false }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CallLogListRow(
     entry: CallLogEntry,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: () -> Unit = {},
+    onLongClick: () -> Unit = {},
     onAvatarClick: () -> Unit,
     onCallback: () -> Unit,
     onDelete: () -> Unit
@@ -1826,10 +2083,34 @@ private fun CallLogListRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(
+                if (isSelected) {
+                    Modifier.background(TellmeSendGreen.copy(alpha = 0.14f))
+                } else {
+                    Modifier
+                }
+            )
+            .combinedClickable(
+                onClick = {
+                    if (isSelectionMode) onToggleSelect()
+                },
+                onLongClick = onLongClick
+            )
             .padding(horizontal = 14.dp, vertical = 10.dp)
             .testTag("call_log_row_${entry.id}"),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        if (isSelectionMode) {
+            Icon(
+                imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                contentDescription = if (isSelected) "Terpilih" else "Pilih log",
+                tint = if (isSelected) TellmeSendGreen else TellmeThemeColors.textSecondary,
+                modifier = Modifier
+                    .padding(end = 10.dp)
+                    .size(22.dp)
+                    .testTag("call_log_checkbox_${entry.id}")
+            )
+        }
         Box(
             modifier = Modifier
                 .clip(CircleShape)
@@ -1893,24 +2174,26 @@ private fun CallLogListRow(
                 )
             }
         }
-        IconButton(
-            onClick = onCallback,
-            modifier = Modifier.testTag("call_log_callback_${entry.id}")
-        ) {
-            Icon(
-                imageVector = if (isVideoEntry) Icons.Rounded.Videocam else Icons.Rounded.Call,
-                contentDescription = if (isVideoEntry) "Panggil balik Video Call" else "Panggil balik suara",
-                tint = if (isVideoEntry) TellmeTealGreen else TellmeSendGreen,
-                modifier = Modifier.size(22.dp)
-            )
-        }
-        IconButton(onClick = onDelete) {
-            Icon(
-                imageVector = Icons.Rounded.DeleteOutline,
-                contentDescription = "Hapus log",
-                tint = TellmeThemeColors.textSecondary,
-                modifier = Modifier.size(19.dp)
-            )
+        if (!isSelectionMode) {
+            IconButton(
+                onClick = onCallback,
+                modifier = Modifier.testTag("call_log_callback_${entry.id}")
+            ) {
+                Icon(
+                    imageVector = if (isVideoEntry) Icons.Rounded.Videocam else Icons.Rounded.Call,
+                    contentDescription = if (isVideoEntry) "Panggil balik Video Call" else "Panggil balik suara",
+                    tint = if (isVideoEntry) TellmeTealGreen else TellmeSendGreen,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "Hapus log",
+                    tint = TellmeThemeColors.textSecondary,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
         }
     }
 }

@@ -46,6 +46,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.CameraAlt
@@ -130,7 +132,8 @@ fun StatusComposerDialog(
         trimEndMs: Long,
         musicUri: Uri?,
         musicTitle: String,
-        fitMode: String
+        fitMode: String,
+        muteVideoAudio: Boolean
     ) -> Unit
 ) {
     val context = LocalContext.current
@@ -155,6 +158,7 @@ fun StatusComposerDialog(
     var trimStartSec by remember(mediaUri) { mutableFloatStateOf(0f) }
     var trimEndSec by remember(mediaUri) { mutableFloatStateOf(15f) }
     var isVideoPlaying by remember(mediaUri) { mutableStateOf(true) }
+    var muteVideoAudio by remember(mediaUri) { mutableStateOf(false) }
     var isVideoPrepared by remember(mediaUri) { mutableStateOf(false) }
     var videoPlayer by remember(mediaUri) { mutableStateOf<MediaPlayer?>(null) }
     var latestTrimStartMs by remember { mutableLongStateOf(0L) }
@@ -371,11 +375,11 @@ fun StatusComposerDialog(
         }
     }
 
-    // Mute original video audio whenever user attaches MP3 music
-    LaunchedEffect(videoPlayer, musicUri, isVideoPrepared) {
+    // Mute original video audio whenever user attaches MP3 music or taps Mute toggle
+    LaunchedEffect(videoPlayer, musicUri, muteVideoAudio, isVideoPrepared) {
         val mp = videoPlayer ?: return@LaunchedEffect
         if (!isVideoPrepared) return@LaunchedEffect
-        val vol = if (musicUri != null) 0f else 1f
+        val vol = if (musicUri != null || muteVideoAudio) 0f else 1f
         runCatching { mp.setVolume(vol, vol) }
     }
 
@@ -699,7 +703,7 @@ fun StatusComposerDialog(
                                                     runCatching {
                                                         mp.setDataSource(ctx, activeUri)
                                                         mp.setSurface(s)
-                                                        val vol = if (musicUri != null) 0f else 1f
+                                                        val vol = if (musicUri != null || muteVideoAudio) 0f else 1f
                                                         mp.setVolume(vol, vol)
                                                         mp.setOnPreparedListener { p ->
                                                             isVideoPrepared = true
@@ -738,6 +742,44 @@ fun StatusComposerDialog(
                                     update = { _ -> },
                                     modifier = fitMod
                                 )
+                            }
+
+                            // Mute / Unmute original video audio toggle overlay (bottom-start)
+                            val effectivelyMuted = musicUri != null || muteVideoAudio
+                            Surface(
+                                shape = CircleShape,
+                                color = if (effectivelyMuted) {
+                                    TellmeErrorRed.copy(alpha = 0.80f)
+                                } else {
+                                    Color.Black.copy(alpha = 0.60f)
+                                },
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(10.dp)
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        if (musicUri == null) {
+                                            muteVideoAudio = !muteVideoAudio
+                                        }
+                                    },
+                                    enabled = musicUri == null && !isUploading,
+                                    modifier = Modifier.testTag("status_video_mute_toggle_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = if (effectivelyMuted) {
+                                            Icons.AutoMirrored.Rounded.VolumeOff
+                                        } else {
+                                            Icons.AutoMirrored.Rounded.VolumeUp
+                                        },
+                                        contentDescription = when {
+                                            musicUri != null -> "Audio video dibisukan karena ada musik MP3"
+                                            muteVideoAudio -> "Nyalakan audio video"
+                                            else -> "Bisukan audio video"
+                                        },
+                                        tint = Color.White
+                                    )
+                                }
                             }
 
                             // Play / Pause toggle overlay
@@ -1083,7 +1125,8 @@ fun StatusComposerDialog(
                                 (trimEndSec * 1000f).toLong(),
                                 musicUri,
                                 musicTitle,
-                                fitMode
+                                fitMode,
+                                muteVideoAudio
                             )
                         },
                         enabled = canPublish,
