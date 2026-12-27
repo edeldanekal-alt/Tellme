@@ -6473,23 +6473,39 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     fun publishStatus(
-        mediaUri: Uri,
+        mediaUri: Uri?,
         mediaType: StatusMediaType,
         caption: String,
         trimStartMs: Long,
         trimEndMs: Long,
         musicUri: Uri?,
-        musicTitle: String
+        musicTitle: String,
+        fitMode: String = "FULL"
     ) {
         val owner = _uiState.value.currentUser ?: return
         if (_uiState.value.isUploadingStatus) return
+        if (mediaUri == null && musicUri == null) {
+            _uiState.update {
+                it.copy(statusUploadError = "Pilih foto, video, atau musik MP3 terlebih dahulu.")
+            }
+            return
+        }
         val appCtx = getApplication<Application>().applicationContext
+        val effectiveType = when {
+            mediaUri == null && musicUri != null -> StatusMediaType.AUDIO
+            else -> mediaType
+        }
+        val safeFitMode = if (fitMode.equals("CROP", ignoreCase = true)) "CROP" else "FULL"
 
         _uiState.update {
             it.copy(
                 isUploadingStatus = true,
                 statusUploadProgress = 5,
-                statusUploadLabel = if (mediaType == StatusMediaType.VIDEO) "Menyiapkan video…" else "Mengompres foto…",
+                statusUploadLabel = when (effectiveType) {
+                    StatusMediaType.VIDEO -> "Menyiapkan video…"
+                    StatusMediaType.AUDIO -> "Menyiapkan musik MP3…"
+                    StatusMediaType.PHOTO -> "Mengompres foto…"
+                },
                 statusUploadError = null
             )
         }
@@ -6499,10 +6515,10 @@ class ChatViewModel @JvmOverloads constructor(
             var tempMusicFile: File? = null
             try {
                 val hasMusic = musicUri != null
-                val durationSec: Int
-                val mediaUrl: String
+                var durationSec = if (hasMusic) 30 else 6
+                var mediaUrl = ""
 
-                if (mediaType == StatusMediaType.VIDEO) {
+                if (mediaUri != null && effectiveType == StatusMediaType.VIDEO) {
                     val prepRes = VideoCompressor.trimAndPrepareVideo(
                         context = appCtx,
                         uri = mediaUri,
@@ -6536,7 +6552,7 @@ class ChatViewModel @JvmOverloads constructor(
                     mediaUrl = upRes.getOrElse { err ->
                         throw IllegalStateException(err.message ?: "Gagal mengunggah video status")
                     }
-                } else {
+                } else if (mediaUri != null && effectiveType == StatusMediaType.PHOTO) {
                     val prepRes = MediaAttachmentHelper.prepareImageFileForUpload(appCtx, mediaUri)
                     val prep = prepRes.getOrElse { err ->
                         throw IllegalStateException(err.message ?: "Gagal memproses foto status")
@@ -6564,20 +6580,27 @@ class ChatViewModel @JvmOverloads constructor(
                 var uploadedMusicUrl = ""
                 val cleanMusicTitle = musicTitle.trim().take(80)
                 if (musicUri != null) {
+                    val musicBase = if (effectiveType == StatusMediaType.AUDIO) 10 else 72
+                    val musicSpan = if (effectiveType == StatusMediaType.AUDIO) 82f else 22f
                     _uiState.update {
-                        it.copy(statusUploadProgress = 72, statusUploadLabel = "Menyiapkan musik MP3…")
+                        it.copy(statusUploadProgress = musicBase, statusUploadLabel = "Menyiapkan musik MP3…")
                     }
                     val musicPrepRes = MediaAttachmentHelper.copyUriToTempFile(appCtx, musicUri, AttachmentType.AUDIO)
                     val musicPrep = musicPrepRes.getOrElse { err ->
                         throw IllegalStateException(err.message ?: "Gagal membaca file musik MP3")
                     }
                     tempMusicFile = musicPrep.file
+                    val safeAudioName = musicPrep.fileName.ifBlank { "status_music.mp3" }.let { raw ->
+                        if (raw.contains('.')) raw else "$raw.mp3"
+                    }
+                    val safeAudioMime = musicPrep.mimeType.takeIf { it.startsWith("audio/", ignoreCase = true) }
+                        ?: "audio/mpeg"
                     val musicUpRes = CloudinaryUploader.uploadFile(
                         file = musicPrep.file,
-                        fileName = musicPrep.fileName.ifBlank { "status_music.mp3" },
-                        mimeType = musicPrep.mimeType.ifBlank { "audio/mpeg" },
+                        fileName = safeAudioName,
+                        mimeType = safeAudioMime,
                         onProgress = { pct ->
-                            val mapped = (72 + pct * 0.22f).toInt().coerceIn(72, 94)
+                            val mapped = (musicBase + pct * (musicSpan / 100f)).toInt().coerceIn(musicBase, 94)
                             _uiState.update {
                                 it.copy(statusUploadProgress = mapped, statusUploadLabel = "Mengunggah musik MP3…")
                             }
@@ -6585,6 +6608,9 @@ class ChatViewModel @JvmOverloads constructor(
                     )
                     uploadedMusicUrl = musicUpRes.getOrElse { err ->
                         throw IllegalStateException(err.message ?: "Gagal mengunggah musik MP3")
+                    }
+                    if (effectiveType == StatusMediaType.AUDIO) {
+                        durationSec = 30
                     }
                 }
 
@@ -6594,11 +6620,12 @@ class ChatViewModel @JvmOverloads constructor(
 
                 val saveRes = TellmeStatusRepository.publishStatus(
                     owner = owner,
-                    mediaType = mediaType,
+                    mediaType = effectiveType,
                     mediaUrl = mediaUrl,
                     caption = caption,
                     musicUrl = uploadedMusicUrl,
                     musicTitle = cleanMusicTitle,
+                    fitMode = safeFitMode,
                     durationSec = durationSec
                 )
                 saveRes.getOrElse { err ->
@@ -6629,6 +6656,62 @@ class ChatViewModel @JvmOverloads constructor(
                 runCatching { tempMusicFile?.delete() }
             }
         }
+    }
+
+    fun replyToStatus(statusItem: TellmeStatusItem, replyText: String) {
+        val me = _uiState.value.currentUser ?: return
+        val cleanReply = replyText.trim()
+        if (cleanReply.isEmpty()) return
+        if (statusItem.ownerUid.isBlank() || statusItem.ownerUid == me.uid) return
+
+        val friend = _uiState.value.friends.firstOrNull { it.uid == statusItem.ownerUid }
+        val statusSummary = when (statusItem.mediaType) {
+            StatusMediaType.AUDIO -> buildString {
+                append("Status MP3")
+                if (statusItem.musicTitle.isNotBlank()) append(": ").append(statusItem.musicTitle)
+                if (statusItem.caption.isNotBlank()) append(" — ").append(statusItem.caption)
+            }
+            StatusMediaType.VIDEO -> buildString {
+                append("Status Video")
+                if (statusItem.caption.isNotBlank()) append(": ").append(statusItem.caption)
+                else if (statusItem.musicTitle.isNotBlank()) append(" • ").append(statusItem.musicTitle)
+            }
+            StatusMediaType.PHOTO -> buildString {
+                append("Status Foto")
+                if (statusItem.caption.isNotBlank()) append(": ").append(statusItem.caption)
+                else if (statusItem.musicTitle.isNotBlank()) append(" • ").append(statusItem.musicTitle)
+            }
+        }.take(120)
+
+        val ownerLabel = statusItem.ownerName.ifBlank {
+            friend?.nama?.ifBlank { friend.username } ?: "Teman"
+        }
+        val msgId = "msg_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+
+        repository.enqueuePrivateMessageOfflineSafe(
+            myUid = me.uid,
+            myUsername = me.nama.ifBlank { me.username },
+            friendUid = statusItem.ownerUid,
+            text = cleanReply,
+            attachment = null,
+            friendVisibleOnline = friend?.isVisibleOnline == true,
+            presetMessageId = msgId,
+            replyToMessageId = statusItem.statusId,
+            replyToText = statusSummary,
+            replyToSender = ownerLabel,
+            onServerAck = { },
+            onServerResult = { ok, err ->
+                if (ok) {
+                    _uiState.update {
+                        it.copy(toastFeedback = "Balasan status terkirim ke $ownerLabel")
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(toastFeedback = err ?: "Gagal mengirim balasan status")
+                    }
+                }
+            }
+        )
     }
 
     fun deleteStatus(item: TellmeStatusItem) {

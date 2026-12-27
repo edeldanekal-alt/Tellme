@@ -5,6 +5,12 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.view.Surface
 import android.view.TextureView
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -18,18 +24,25 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredHeight
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -37,6 +50,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -53,12 +68,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -72,6 +93,7 @@ import com.example.data.UserStatusGroup
 import com.example.data.formatStatusTimeAgo
 import com.example.ui.theme.TellmeErrorRed
 import com.example.ui.theme.TellmeMintOnline
+import com.example.ui.theme.TellmeSendGreen
 import kotlinx.coroutines.delay
 
 @Composable
@@ -81,6 +103,7 @@ fun StatusViewerDialog(
     myUid: String,
     onMarkViewed: (String) -> Unit,
     onDeleteStatus: (TellmeStatusItem) -> Unit,
+    onReplyStatus: (TellmeStatusItem, String) -> Unit = { _, _ -> },
     onDismiss: () -> Unit
 ) {
     if (groups.isEmpty()) {
@@ -88,6 +111,7 @@ fun StatusViewerDialog(
         return
     }
 
+    val focusManager = LocalFocusManager.current
     var groupIndex by remember(groups.size) {
         mutableIntStateOf(initialGroupIndex.coerceIn(0, (groups.size - 1).coerceAtLeast(0)))
     }
@@ -104,24 +128,39 @@ fun StatusViewerDialog(
     }
 
     var isPausedByHold by remember { mutableStateOf(false) }
+    var isReplyFocused by remember { mutableStateOf(false) }
+    var replyDraft by remember(currentItem.statusId) { mutableStateOf("") }
     var isMuted by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var isMediaBuffering by remember(currentItem.statusId) {
-        mutableStateOf(currentItem.mediaType == StatusMediaType.VIDEO)
+        mutableStateOf(currentItem.mediaType == StatusMediaType.VIDEO && currentItem.mediaUrl.isNotBlank())
     }
     var progress by remember(currentItem.statusId) { mutableFloatStateOf(0f) }
     var videoDurationMs by remember(currentItem.statusId) {
         mutableLongStateOf((currentItem.durationSec.coerceIn(3, 60) * 1000L))
     }
+    var musicDurationMs by remember(currentItem.statusId) { mutableLongStateOf(30_000L) }
     var videoWidth by remember(currentItem.statusId) { mutableIntStateOf(9) }
     var videoHeight by remember(currentItem.statusId) { mutableIntStateOf(16) }
 
     var videoPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var musicPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
 
-    val isPaused = isPausedByHold || showDeleteConfirm
+    val isPaused = isPausedByHold || showDeleteConfirm || isReplyFocused || replyDraft.isNotBlank()
+    val canReply = currentItem.ownerUid != myUid && currentItem.ownerUid.isNotBlank()
+
+    fun sendReply() {
+        val text = replyDraft.trim()
+        if (text.isEmpty() || !canReply) return
+        onReplyStatus(currentItem, text)
+        replyDraft = ""
+        isReplyFocused = false
+        focusManager.clearFocus()
+    }
 
     fun goNext() {
+        focusManager.clearFocus()
+        isReplyFocused = false
         if (safeItemIndex < currentGroup.statuses.lastIndex) {
             itemIndex = safeItemIndex + 1
         } else if (safeGroupIndex < groups.lastIndex) {
@@ -133,6 +172,8 @@ fun StatusViewerDialog(
     }
 
     fun goPrev() {
+        focusManager.clearFocus()
+        isReplyFocused = false
         if (safeItemIndex > 0) {
             itemIndex = safeItemIndex - 1
         } else if (safeGroupIndex > 0) {
@@ -165,13 +206,22 @@ fun StatusViewerDialog(
                             .build()
                     )
                     setDataSource(url)
-                    isLooping = true
+                    isLooping = currentItem.mediaType != StatusMediaType.AUDIO
                     val vol = if (isMuted) 0f else 1f
                     setVolume(vol, vol)
                     setOnPreparedListener { p ->
+                        if (p.duration > 0) {
+                            musicDurationMs = p.duration.toLong().coerceIn(5_000L, 60_000L)
+                        }
                         val v = if (isMuted) 0f else 1f
                         p.setVolume(v, v)
                         if (!isPaused) p.start()
+                    }
+                    setOnCompletionListener {
+                        if (currentItem.mediaType == StatusMediaType.AUDIO) {
+                            progress = 1f
+                            goNext()
+                        }
                     }
                     setOnErrorListener { _, _, _ -> true }
                     prepareAsync()
@@ -232,6 +282,7 @@ fun StatusViewerDialog(
 
     // Auto-advance progress bar ticker
     val effectiveDurationMs = when (currentItem.mediaType) {
+        StatusMediaType.AUDIO -> musicDurationMs.coerceIn(10_000L, 60_000L)
         StatusMediaType.PHOTO -> if (currentItem.hasMusic) 15_000L else 6_000L
         StatusMediaType.VIDEO -> videoDurationMs.coerceIn(3_000L, 60_000L)
     }
@@ -289,128 +340,200 @@ fun StatusViewerDialog(
                 .testTag("status_viewer_dialog")
         ) {
             // Media Canvas
-            if (currentItem.mediaType == StatusMediaType.PHOTO) {
-                AsyncImage(
-                    model = currentItem.mediaUrl,
-                    contentDescription = currentItem.caption.ifBlank { "Status foto ${currentItem.ownerName}" },
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                BoxWithConstraints(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val vw = videoWidth.toFloat().coerceAtLeast(1f)
-                    val vh = videoHeight.toFloat().coerceAtLeast(1f)
-                    val aspect = vw / vh
-                    val fitModifier = if (maxWidth / maxHeight > aspect) {
-                        Modifier
-                            .height(maxHeight)
-                            .width(maxHeight * aspect)
-                    } else {
-                        Modifier
-                            .width(maxWidth)
-                            .height(maxWidth / aspect)
-                    }
-
-                    DisposableEffect(currentItem.statusId) {
-                        onDispose {
-                            val vp = videoPlayer
-                            videoPlayer = null
-                            runCatching {
-                                vp?.setSurface(null)
-                                vp?.release()
+            when (currentItem.mediaType) {
+                StatusMediaType.AUDIO -> {
+                    val pulseTransition = rememberInfiniteTransition(label = "audio_status_pulse")
+                    val pulse by pulseTransition.animateFloat(
+                        initialValue = 0.94f,
+                        targetValue = 1.07f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(950, easing = LinearEasing),
+                            repeatMode = RepeatMode.Reverse
+                        ),
+                        label = "pulse"
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color(0xFF071D1A), Color(0xFF0F4036), Color(0xFF07131E))
+                                )
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(18.dp),
+                            modifier = Modifier.padding(horizontal = 32.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(132.dp)
+                                    .scale(if (!isPaused && !isMuted) pulse else 1f)
+                                    .clip(CircleShape)
+                                    .background(TellmeSendGreen.copy(alpha = 0.20f))
+                                    .border(2.5.dp, TellmeMintOnline.copy(alpha = 0.8f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MusicNote,
+                                    contentDescription = "Status musik MP3",
+                                    tint = TellmeMintOnline,
+                                    modifier = Modifier.size(64.dp)
+                                )
+                            }
+                            Text(
+                                text = currentItem.musicTitle.ifBlank { "Status Musik MP3" },
+                                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                                color = Color.White,
+                                textAlign = TextAlign.Center,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (currentItem.caption.isNotBlank()) {
+                                Text(
+                                    text = currentItem.caption,
+                                    style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 22.sp),
+                                    color = Color.White.copy(alpha = 0.88f),
+                                    textAlign = TextAlign.Center
+                                )
                             }
                         }
                     }
+                }
 
-                    AndroidView(
-                        factory = { ctx ->
-                            TextureView(ctx).apply {
-                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                    private var surface: Surface? = null
-                                    override fun onSurfaceTextureAvailable(
-                                        st: SurfaceTexture,
-                                        width: Int,
-                                        height: Int
-                                    ) {
-                                        val s = Surface(st)
-                                        surface = s
-                                        val old = videoPlayer
-                                        videoPlayer = null
-                                        runCatching { old?.setSurface(null); old?.release() }
-                                        val mp = MediaPlayer()
-                                        videoPlayer = mp
-                                        isMediaBuffering = true
-                                        runCatching {
-                                            mp.setAudioAttributes(
-                                                AudioAttributes.Builder()
-                                                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                                                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                                                    .build()
-                                            )
-                                            mp.setDataSource(currentItem.mediaUrl)
-                                            mp.setSurface(s)
-                                            val vVol = if (isMuted || currentItem.hasMusic) 0f else 1f
-                                            mp.setVolume(vVol, vVol)
-                                            mp.setOnVideoSizeChangedListener { _, w, h ->
-                                                if (w > 0 && h > 0) {
-                                                    videoWidth = w
-                                                    videoHeight = h
-                                                }
-                                            }
-                                            mp.setOnPreparedListener { p ->
-                                                isMediaBuffering = false
-                                                if (p.duration > 0) {
-                                                    videoDurationMs = p.duration.toLong()
-                                                }
-                                                if (p.videoWidth > 0 && p.videoHeight > 0) {
-                                                    videoWidth = p.videoWidth
-                                                    videoHeight = p.videoHeight
-                                                }
-                                                if (!isPaused) p.start()
-                                            }
-                                            mp.setOnCompletionListener {
-                                                progress = 1f
-                                                goNext()
-                                            }
-                                            mp.setOnErrorListener { _, _, _ ->
-                                                isMediaBuffering = false
-                                                true
-                                            }
-                                            mp.prepareAsync()
-                                        }
-                                    }
+                StatusMediaType.PHOTO -> {
+                    AsyncImage(
+                        model = currentItem.mediaUrl,
+                        contentDescription = currentItem.caption.ifBlank { "Status foto ${currentItem.ownerName}" },
+                        contentScale = if (currentItem.isCropMode) ContentScale.Crop else ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
 
-                                    override fun onSurfaceTextureSizeChanged(
-                                        st: SurfaceTexture,
-                                        width: Int,
-                                        height: Int
-                                    ) = Unit
+                StatusMediaType.VIDEO -> {
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clipToBounds(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val vw = videoWidth.toFloat().coerceAtLeast(1f)
+                        val vh = videoHeight.toFloat().coerceAtLeast(1f)
+                        val aspect = vw / vh
+                        val videoMod = if (currentItem.isCropMode) {
+                            if (maxWidth / maxHeight > aspect) {
+                                Modifier.requiredWidth(maxWidth).requiredHeight(maxWidth / aspect)
+                            } else {
+                                Modifier.requiredHeight(maxHeight).requiredWidth(maxHeight * aspect)
+                            }
+                        } else {
+                            if (maxWidth / maxHeight > aspect) {
+                                Modifier.height(maxHeight).width(maxHeight * aspect)
+                            } else {
+                                Modifier.width(maxWidth).height(maxWidth / aspect)
+                            }
+                        }
 
-                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                        val mp = videoPlayer
-                                        videoPlayer = null
-                                        runCatching { mp?.setSurface(null); mp?.release() }
-                                        runCatching { surface?.release() }
-                                        surface = null
-                                        return true
-                                    }
-
-                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                        DisposableEffect(currentItem.statusId) {
+                            onDispose {
+                                val vp = videoPlayer
+                                videoPlayer = null
+                                runCatching {
+                                    vp?.setSurface(null)
+                                    vp?.release()
                                 }
                             }
-                        },
-                        modifier = fitModifier
-                    )
+                        }
 
-                    if (isMediaBuffering) {
-                        CircularProgressIndicator(
-                            color = TellmeMintOnline,
-                            strokeWidth = 3.dp,
-                            modifier = Modifier.size(40.dp)
+                        AndroidView(
+                            factory = { ctx ->
+                                TextureView(ctx).apply {
+                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                        private var surface: Surface? = null
+                                        override fun onSurfaceTextureAvailable(
+                                            st: SurfaceTexture,
+                                            width: Int,
+                                            height: Int
+                                        ) {
+                                            val s = Surface(st)
+                                            surface = s
+                                            val old = videoPlayer
+                                            videoPlayer = null
+                                            runCatching { old?.setSurface(null); old?.release() }
+                                            val mp = MediaPlayer()
+                                            videoPlayer = mp
+                                            isMediaBuffering = true
+                                            runCatching {
+                                                mp.setAudioAttributes(
+                                                    AudioAttributes.Builder()
+                                                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                                                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                                        .build()
+                                                )
+                                                mp.setDataSource(currentItem.mediaUrl)
+                                                mp.setSurface(s)
+                                                val vVol = if (isMuted || currentItem.hasMusic) 0f else 1f
+                                                mp.setVolume(vVol, vVol)
+                                                mp.setOnVideoSizeChangedListener { _, w, h ->
+                                                    if (w > 0 && h > 0) {
+                                                        videoWidth = w
+                                                        videoHeight = h
+                                                    }
+                                                }
+                                                mp.setOnPreparedListener { p ->
+                                                    isMediaBuffering = false
+                                                    if (p.duration > 0) {
+                                                        videoDurationMs = p.duration.toLong()
+                                                    }
+                                                    if (p.videoWidth > 0 && p.videoHeight > 0) {
+                                                        videoWidth = p.videoWidth
+                                                        videoHeight = p.videoHeight
+                                                    }
+                                                    if (!isPaused) p.start()
+                                                }
+                                                mp.setOnCompletionListener {
+                                                    progress = 1f
+                                                    goNext()
+                                                }
+                                                mp.setOnErrorListener { _, _, _ ->
+                                                    isMediaBuffering = false
+                                                    true
+                                                }
+                                                mp.prepareAsync()
+                                            }
+                                        }
+
+                                        override fun onSurfaceTextureSizeChanged(
+                                            st: SurfaceTexture,
+                                            width: Int,
+                                            height: Int
+                                        ) = Unit
+
+                                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                            val mp = videoPlayer
+                                            videoPlayer = null
+                                            runCatching { mp?.setSurface(null); mp?.release() }
+                                            runCatching { surface?.release() }
+                                            surface = null
+                                            return true
+                                        }
+
+                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                                    }
+                                }
+                            },
+                            modifier = videoMod
                         )
+
+                        if (isMediaBuffering) {
+                            CircularProgressIndicator(
+                                color = TellmeMintOnline,
+                                strokeWidth = 3.dp,
+                                modifier = Modifier.size(40.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -431,8 +554,10 @@ fun StatusViewerDialog(
                     )
             )
 
-            // Bottom gradient scrim + caption
-            if (currentItem.caption.isNotBlank() || currentItem.hasMusic) {
+            // Bottom gradient scrim: Music pill + Caption + WhatsApp-style Reply bar
+            val showBottomCaption = currentItem.mediaType != StatusMediaType.AUDIO &&
+                (currentItem.caption.isNotBlank() || currentItem.hasMusic)
+            if (showBottomCaption || canReply) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -441,18 +566,19 @@ fun StatusViewerDialog(
                             Brush.verticalGradient(
                                 colors = listOf(
                                     Color.Transparent,
-                                    Color.Black.copy(alpha = 0.80f)
+                                    Color.Black.copy(alpha = 0.84f)
                                 )
                             )
                         )
                         .navigationBarsPadding()
-                        .padding(horizontal = 20.dp, vertical = 22.dp)
+                        .imePadding()
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        if (currentItem.hasMusic) {
+                        if (showBottomCaption && currentItem.hasMusic) {
                             Surface(
                                 shape = RoundedCornerShape(99.dp),
                                 color = Color.Black.copy(alpha = 0.55f),
@@ -483,7 +609,7 @@ fun StatusViewerDialog(
                                 }
                             }
                         }
-                        if (currentItem.caption.isNotBlank()) {
+                        if (showBottomCaption && currentItem.caption.isNotBlank()) {
                             Text(
                                 text = currentItem.caption,
                                 style = MaterialTheme.typography.bodyLarge.copy(
@@ -492,6 +618,63 @@ fun StatusViewerDialog(
                                 ),
                                 color = Color.White
                             )
+                        }
+                        if (canReply) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = replyDraft,
+                                    onValueChange = { replyDraft = it.take(300) },
+                                    placeholder = {
+                                        Text(
+                                            text = "Balas status ${currentGroup.ownerName}…",
+                                            color = Color.White.copy(alpha = 0.68f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(24.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedTextColor = Color.White,
+                                        unfocusedTextColor = Color.White,
+                                        focusedContainerColor = Color.Black.copy(alpha = 0.55f),
+                                        unfocusedContainerColor = Color.Black.copy(alpha = 0.45f),
+                                        focusedBorderColor = TellmeMintOnline,
+                                        unfocusedBorderColor = Color.White.copy(alpha = 0.42f),
+                                        cursorColor = TellmeMintOnline
+                                    ),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                    keyboardActions = KeyboardActions(onSend = { sendReply() }),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .onFocusChanged { isReplyFocused = it.isFocused }
+                                        .testTag("status_reply_input")
+                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (replyDraft.trim().isNotEmpty()) {
+                                        TellmeSendGreen
+                                    } else {
+                                        Color.White.copy(alpha = 0.22f)
+                                    }
+                                ) {
+                                    IconButton(
+                                        onClick = { sendReply() },
+                                        enabled = replyDraft.trim().isNotEmpty(),
+                                        modifier = Modifier.testTag("status_reply_send_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                                            contentDescription = "Kirim balasan status",
+                                            tint = Color.White
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -565,7 +748,11 @@ fun StatusViewerDialog(
                             modifier = Modifier.testTag("status_viewer_mute_btn")
                         ) {
                             Icon(
-                                imageVector = if (isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                                imageVector = if (isMuted) {
+                                    Icons.AutoMirrored.Rounded.VolumeOff
+                                } else {
+                                    Icons.AutoMirrored.Rounded.VolumeUp
+                                },
                                 contentDescription = if (isMuted) "Nyalakan suara" else "Bisukan suara",
                                 tint = Color.White
                             )

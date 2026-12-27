@@ -1100,6 +1100,7 @@ class MainActivity : ComponentActivity() {
                                     myUid = meUid,
                                     onMarkViewed = viewModel::markStatusViewed,
                                     onDeleteStatus = viewModel::deleteStatus,
+                                    onReplyStatus = viewModel::replyToStatus,
                                     onDismiss = { statusViewerGroups = null }
                                 )
                             }

@@ -82,6 +82,7 @@ enum class ChatBackgroundStyle(
     val isDarkArtwork: Boolean = false
 ) {
     DEFAULT("default", "Polos Bawaan", "Kanvas kaca lembut khas Tellme", false),
+    PLAIN_WHITE("plain_white", "Putih Polos", "Latar belakang putih bersih minimalis", false),
     CRYSTAL_MIST("crystal_mist", "Crystal Mist", "Faset kristal mint & biru es lembut", false),
     AURORA_SILK("aurora_silk", "Aurora Silk", "Gelombang sutra pastel cyan & hijau laut", false),
     BOTANICAL_DEW("botanical_dew", "Botanical Dew", "Siluet daun sage lembut bernuansa teduh", false),
@@ -90,6 +91,7 @@ enum class ChatBackgroundStyle(
 
     companion object {
         val WALLPAPER_CHOICES: List<ChatBackgroundStyle> = listOf(
+            PLAIN_WHITE,
             CRYSTAL_MIST,
             AURORA_SILK,
             BOTANICAL_DEW,

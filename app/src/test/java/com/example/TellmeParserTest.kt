@@ -375,9 +375,11 @@ class TellmeParserTest {
     }
 
     @Test
-    fun `chatBackgroundStyle provides 5 curated wallpapers and safe fallback`() {
-        assertEquals(5, ChatBackgroundStyle.WALLPAPER_CHOICES.size)
+    fun `chatBackgroundStyle provides curated wallpapers including plain white and safe fallback`() {
+        assertEquals(6, ChatBackgroundStyle.WALLPAPER_CHOICES.size)
+        assertTrue(ChatBackgroundStyle.WALLPAPER_CHOICES.contains(ChatBackgroundStyle.PLAIN_WHITE))
         assertFalse(ChatBackgroundStyle.WALLPAPER_CHOICES.contains(ChatBackgroundStyle.DEFAULT))
+        assertEquals(ChatBackgroundStyle.PLAIN_WHITE, ChatBackgroundStyle.fromId("plain_white"))
         assertEquals(ChatBackgroundStyle.CRYSTAL_MIST, ChatBackgroundStyle.fromId("crystal_mist"))
         assertEquals(ChatBackgroundStyle.OBSIDIAN_NEBULA, ChatBackgroundStyle.fromId("OBSIDIAN_NEBULA"))
         assertEquals(ChatBackgroundStyle.DEFAULT, ChatBackgroundStyle.fromId("unknown_bg"))

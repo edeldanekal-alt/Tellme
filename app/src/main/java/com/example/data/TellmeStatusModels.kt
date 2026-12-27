@@ -5,11 +5,16 @@ import java.util.Locale
 
 enum class StatusMediaType {
     PHOTO,
-    VIDEO;
+    VIDEO,
+    AUDIO;
 
     companion object {
         fun fromWire(raw: String?): StatusMediaType {
-            return if (raw.equals("VIDEO", ignoreCase = true)) VIDEO else PHOTO
+            return when {
+                raw.equals("VIDEO", ignoreCase = true) -> VIDEO
+                raw.equals("AUDIO", ignoreCase = true) -> AUDIO
+                else -> PHOTO
+            }
         }
     }
 }
@@ -24,6 +29,7 @@ data class TellmeStatusItem(
     val caption: String = "",
     val musicUrl: String = "",
     val musicTitle: String = "",
+    val fitMode: String = "FULL",
     val durationSec: Int = 6,
     val createdAt: Long = 0L,
     val expiresAt: Long = 0L
@@ -31,8 +37,16 @@ data class TellmeStatusItem(
     val hasMusic: Boolean
         get() = musicUrl.isNotBlank()
 
+    val isCropMode: Boolean
+        get() = fitMode.equals("CROP", ignoreCase = true)
+
     fun isActive(nowMillis: Long = System.currentTimeMillis()): Boolean {
-        if (mediaUrl.isBlank()) return false
+        val hasPayload = if (mediaType == StatusMediaType.AUDIO) {
+            musicUrl.isNotBlank()
+        } else {
+            mediaUrl.isNotBlank() || musicUrl.isNotBlank()
+        }
+        if (!hasPayload) return false
         return expiresAt <= 0L || expiresAt > nowMillis
     }
 }

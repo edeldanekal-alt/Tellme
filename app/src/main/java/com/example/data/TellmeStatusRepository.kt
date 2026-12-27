@@ -23,21 +23,26 @@ object TellmeStatusRepository {
     private fun parseStatusSnapshot(ownerUidFallback: String, snap: DataSnapshot): TellmeStatusItem? {
         val statusId = snap.key?.trim().orEmpty()
         if (statusId.isBlank()) return null
+        val mediaType = StatusMediaType.fromWire(snap.child("mediaType").value?.toString())
         val mediaUrl = snap.child("mediaUrl").value?.toString()?.trim().orEmpty()
-        if (mediaUrl.isBlank()) return null
+        val musicUrl = snap.child("musicUrl").value?.toString()?.trim().orEmpty()
+        if (mediaType == StatusMediaType.AUDIO && musicUrl.isBlank()) return null
+        if (mediaType != StatusMediaType.AUDIO && mediaUrl.isBlank() && musicUrl.isBlank()) return null
         val createdAt = (snap.child("createdAt").value as? Number)?.toLong() ?: 0L
         val expiresAt = (snap.child("expiresAt").value as? Number)?.toLong()
             ?: if (createdAt > 0L) createdAt + STORY_TTL_MS else 0L
+        val rawFit = snap.child("fitMode").value?.toString()?.trim().orEmpty()
         val item = TellmeStatusItem(
             statusId = statusId,
             ownerUid = snap.child("ownerUid").value?.toString()?.trim().orEmpty().ifBlank { ownerUidFallback },
             ownerName = snap.child("ownerName").value?.toString()?.trim().orEmpty(),
             ownerFoto = snap.child("ownerFoto").value?.toString()?.trim().orEmpty(),
-            mediaType = StatusMediaType.fromWire(snap.child("mediaType").value?.toString()),
+            mediaType = mediaType,
             mediaUrl = mediaUrl,
             caption = snap.child("caption").value?.toString().orEmpty(),
-            musicUrl = snap.child("musicUrl").value?.toString()?.trim().orEmpty(),
+            musicUrl = musicUrl,
             musicTitle = snap.child("musicTitle").value?.toString()?.trim().orEmpty(),
+            fitMode = if (rawFit.equals("CROP", ignoreCase = true)) "CROP" else "FULL",
             durationSec = ((snap.child("durationSec").value as? Number)?.toInt() ?: 6).coerceIn(3, 60),
             createdAt = createdAt,
             expiresAt = expiresAt
@@ -52,6 +57,7 @@ object TellmeStatusRepository {
         caption: String,
         musicUrl: String = "",
         musicTitle: String = "",
+        fitMode: String = "FULL",
         durationSec: Int = 6
     ): Result<TellmeStatusItem> = withContext(Dispatchers.IO) {
         try {
@@ -59,16 +65,18 @@ object TellmeStatusRepository {
             val expiresAt = now + STORY_TTL_MS
             val statusId = "st_${now}_${UUID.randomUUID().toString().take(6)}"
             val safeDuration = durationSec.coerceIn(3, 60)
+            val safeFitMode = if (fitMode.equals("CROP", ignoreCase = true)) "CROP" else "FULL"
             val ownerName = owner.nama.ifBlank { owner.username }.ifBlank { "Tellme User" }
             val payload = mapOf(
                 "ownerUid" to owner.uid,
                 "ownerName" to ownerName,
                 "ownerFoto" to owner.foto,
                 "mediaType" to mediaType.name,
-                "mediaUrl" to mediaUrl,
+                "mediaUrl" to mediaUrl.trim(),
                 "caption" to caption.trim().take(240),
                 "musicUrl" to musicUrl.trim(),
                 "musicTitle" to musicTitle.trim().take(80),
+                "fitMode" to safeFitMode,
                 "durationSec" to safeDuration,
                 "createdAt" to now,
                 "expiresAt" to expiresAt
@@ -88,10 +96,11 @@ object TellmeStatusRepository {
                     ownerName = ownerName,
                     ownerFoto = owner.foto,
                     mediaType = mediaType,
-                    mediaUrl = mediaUrl,
+                    mediaUrl = mediaUrl.trim(),
                     caption = caption.trim().take(240),
                     musicUrl = musicUrl.trim(),
                     musicTitle = musicTitle.trim().take(80),
+                    fitMode = safeFitMode,
                     durationSec = safeDuration,
                     createdAt = now,
                     expiresAt = expiresAt

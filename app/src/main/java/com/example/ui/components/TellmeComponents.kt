@@ -4181,7 +4181,7 @@ private fun AttachOptionTile(
 
 fun chatBackgroundDrawableRes(style: ChatBackgroundStyle): Int? {
     return when (style) {
-        ChatBackgroundStyle.DEFAULT -> null
+        ChatBackgroundStyle.DEFAULT, ChatBackgroundStyle.PLAIN_WHITE -> null
         ChatBackgroundStyle.CRYSTAL_MIST -> R.drawable.img_chat_bg_crystal_mist_1797542095044
         ChatBackgroundStyle.AURORA_SILK -> R.drawable.img_chat_bg_aurora_silk_1797542095687
         ChatBackgroundStyle.BOTANICAL_DEW -> R.drawable.img_chat_bg_botanical_dew_1797542094559
@@ -4195,6 +4195,10 @@ fun WhatsAppWallpaperCanvas(
     chatBackground: ChatBackgroundStyle = ChatBackgroundStyle.DEFAULT,
     modifier: Modifier = Modifier
 ) {
+    if (chatBackground == ChatBackgroundStyle.PLAIN_WHITE) {
+        Box(modifier = modifier.background(Color.White))
+        return
+    }
     val isDark = TellmeThemeColors.isDark
     val bgRes = chatBackgroundDrawableRes(chatBackground)
     if (bgRes != null) {

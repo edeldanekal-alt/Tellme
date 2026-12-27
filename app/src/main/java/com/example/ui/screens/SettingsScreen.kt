@@ -1651,6 +1651,12 @@ private fun ChatBackgroundPickerCard(
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
                                 )
+                            } else if (style == ChatBackgroundStyle.PLAIN_WHITE) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color.White)
+                                )
                             } else {
                                 Box(
                                     modifier = Modifier
